@@ -1,3 +1,25 @@
+export interface ExpenditureAttachment {
+  id: string;
+  name: string;
+  type: string;
+  dataUrl: string;
+  uploadedAt: string;
+}
+
+export interface DailyExpenditure {
+  id: string;
+  date: string;
+  amount: number;
+  whereItGoes: string;
+  materialsUsed: string;
+  contractorName: string;
+  contractorContact?: string;
+  attachments?: ExpenditureAttachment[];
+  notes?: string;
+  recordedBy: string;
+  recordedAt: string;
+}
+
 export interface Project {
   id: string;
   name: string;
@@ -6,10 +28,19 @@ export interface Project {
   sector: string;
   budget: number;
   spent: number;
+  baseSpent?: number;
+  remaining?: number;
   pct: number;
+  transparencyPct?: number;
   status: 'planned' | 'ongoing' | 'stalled' | 'complete';
   mp: string;
+  contractor?: string;
+  dailyLogs?: DailyExpenditure[];
   lastUpdated?: string;
+  lat?: number;
+  lng?: number;
+  flagged?: boolean;
+  flaggedAt?: string;
 }
 
 export interface Report {

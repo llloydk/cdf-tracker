@@ -1,26 +1,27 @@
-import { initializeApp } from 'firebase/app';
+import { getApp, getApps, initializeApp } from 'firebase/app';
 import { getAuth } from 'firebase/auth';
-import { getFirestore } from 'firebase/firestore';
+import { doc, getDocFromServer, getFirestore } from 'firebase/firestore';
+import firebaseConfig from '../../firebase-applet-config.json';
 
-const firebaseConfig = {
-  apiKey: "AIzaSyCZGlYV8rDgV1XMdp8n8u6l1_9LG2Vq8PQ",
-  authDomain: "cdf-tracker-2026.firebaseapp.com",
-  projectId: "cdf-tracker-2026",
-  storageBucket: "cdf-tracker-2026.firebasestorage.app",
-  messagingSenderId: "290604962679",
-  appId: "1:290604962679:web:ee8aa2974e3fffc44d4772",
-  measurementId: "G-RCYFPVS6JZ",
-};
-
-// Initialize Firebase
-const app = initializeApp(firebaseConfig);
+// Initialize Firebase as a strict singleton
+const app = getApps().length > 0 ? getApp() : initializeApp(firebaseConfig);
 
 // Initialize Firebase Auth
 export const auth = getAuth(app);
 
-// Initialize Firestore — this project uses the (default) database, so no
-// databaseId override is needed (getFirestore(app) alone targets it).
-export const db = getFirestore(app);
+// Initialize Firestore — respects firebaseConfig.firestoreDatabaseId (default: '(default)')
+export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId || '(default)');
+
+async function testConnection() {
+  try {
+    await getDocFromServer(doc(db, 'test', 'connection'));
+  } catch (error) {
+    if (error instanceof Error && error.message.includes('the client is offline')) {
+      console.error('Please check your Firebase configuration.');
+    }
+  }
+}
+testConnection();
 
 export enum OperationType {
   CREATE = 'create',

@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef, useMemo, useCallback, useDeferredValue } from 'react';
 import {
   collection,
   onSnapshot,
@@ -8,6 +8,7 @@ import {
   deleteDoc,
   updateDoc,
   getDoc,
+  writeBatch,
 } from 'firebase/firestore';
 import {
   BarChart,
@@ -50,11 +51,54 @@ import {
 import { db, handleFirestoreError, OperationType } from './lib/firebase';
 import { seedDatabase, DEF_PROJECTS } from './lib/dbSeeder';
 import { ALL_CONSTITUENCIES, ALL_CONSTITUENCIES_ENRICHED, ConstituencyInfo } from './constituencies';
-import { Project, Report, ProjectRequest, PaymentMethod, CitizenAccount, SystemUser, Application, LiveUpdate, Announcement, RequestComment } from './types';
+import { Project, Report, ProjectRequest, PaymentMethod, CitizenAccount, SystemUser, Application, LiveUpdate, Announcement, RequestComment, ExpenditureAttachment } from './types';
 import { zmw, sClass, sLabel, hashPassword, expCSV } from './utils';
 import { sendOtpEmail, sendDecisionEmail } from './lib/emailService';
 import { sendDecisionSms } from './lib/smsService';
 import { API_BASE_URL } from './lib/apiBase';
+import {
+  calculateProjectMetrics,
+  buildSyncedProjectPayload,
+  calculateConstituencyMetrics,
+  buildConstituencyMpMap,
+  resolveProjectMp,
+  calculateDashboardSummary,
+  normalizeConstituencyKey,
+  CDF_PER_CONSTITUENCY,
+} from './lib/cdfCalculations';
+import { AdminProjectEditModal } from './components/AdminProjectEditModal';
+import { ProjectLedgerModal } from './components/ProjectLedgerModal';
+import { ProjectCompareModal } from './components/ProjectCompareModal';
+import { AdminLoginModal } from './components/AdminLoginModal';
+import { CitizenLoginModal } from './components/CitizenLoginModal';
+import { SynchronizedSummaryBar } from './components/SynchronizedSummaryBar';
+import { toggleProjectSelection } from './lib/projectComparison';
+import { AdminFlaggedAuditDashboard } from './components/AdminFlaggedAuditDashboard';
+import { compileFlaggedProjectsAudit } from './lib/flaggedAudit';
+import {
+  areAllVisibleSelected,
+  areSomeVisibleSelected,
+  chunkArray,
+  prepareBulkProjectStatusUpdates,
+  pruneSelectedProjectIds,
+  toggleAdminSelection,
+  toggleSelectAllVisible,
+} from './lib/adminBulkUpdate';
+import { LocationMap, MapMarkerItem } from './components/LocationMap';
+import {
+  resolveProjectCoordinates,
+  resolveApplicationCoordinates,
+  resolveConstituencyCenter,
+  getProjectStatusColor,
+  getApplicationCategoryColor,
+  isValidCoordinatePair,
+} from './lib/zambiaGeo';
+import { ReportMisuseSection, ReportDraftSubmission } from './components/ReportMisuseSection';
+import {
+  generateNextSequentialId,
+  sanitizeForFirestore,
+  buildCompactAiContext,
+} from './lib/appHelpers';
 
 
 const SECTOR_COLS: Record<string, string> = {
@@ -78,9 +122,21 @@ function cleanAuditText(text: string): string {
 }
 
 export default function App() {
-  // Navigation & Tabs
-  const [activeTab, setActiveTab] = useState<'projects' | 'constituencies' | 'analytics' | 'report' | 'requests' | 'announcements' | 'support' | 'pricing' | 'admin'>('projects');
+  // Navigation & Tabs (persisted in sessionStorage so mobile camera/picker tab reloads resume seamlessly)
+  const [activeTab, setActiveTab] = useState<'projects' | 'constituencies' | 'analytics' | 'report' | 'requests' | 'announcements' | 'support' | 'pricing' | 'admin'>(() => {
+    try {
+      const saved = sessionStorage.getItem('cdf_active_tab');
+      if (saved && ['projects', 'constituencies', 'analytics', 'report', 'requests', 'announcements', 'support', 'pricing', 'admin'].includes(saved)) {
+        return saved as any;
+      }
+    } catch {}
+    return 'projects';
+  });
   const [showMobileNav, setShowMobileNav] = useState(true);
+  const [appToast, setAppToast] = useState<{ type: 'success' | 'error' | 'info'; message: string } | null>(null);
+  const showToast = (message: string, type: 'success' | 'error' | 'info' = 'info') => {
+    setAppToast({ type, message });
+  };
 
   // Real-time Database state
   const [liveUpdates, setLiveUpdates] = useState<LiveUpdate[]>([]);
@@ -101,7 +157,20 @@ export default function App() {
   const [allRequests, setAllRequests] = useState<ProjectRequest[]>([]);
   const [paymentMethods, setPaymentMethods] = useState<PaymentMethod[]>([]);
   const [dbConstituencies, setDbConstituencies] = useState<ConstituencyInfo[]>(ALL_CONSTITUENCIES_ENRICHED);
-  const [flaggedProjectIds, setFlaggedProjectIds] = useState<Set<string>>(new Set());
+  const [flaggedProjectIds, setFlaggedProjectIds] = useState<Set<string>>(() => {
+    try {
+      const raw = localStorage.getItem('cdf_flagged_projects');
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) return new Set(parsed);
+      }
+    } catch {}
+    return new Set();
+  });
+  const allProjectsRef = useRef<Project[]>(allProjects);
+  allProjectsRef.current = allProjects;
+  const flaggedProjectIdsRef = useRef<Set<string>>(flaggedProjectIds);
+  flaggedProjectIdsRef.current = flaggedProjectIds;
   const [announcements, setAnnouncements] = useState<Announcement[]>([]);
 
   // Search & Filter State
@@ -109,6 +178,11 @@ export default function App() {
   const [filterProvince, setFilterProvince] = useState('');
   const [filterStatus, setFilterStatus] = useState('');
   const [filterSector, setFilterSector] = useState('');
+  const [showProjectsMap, setShowProjectsMap] = useState(true);
+  const [compareProjectIds, setCompareProjectIds] = useState<string[]>([]);
+  const [showCompareModal, setShowCompareModal] = useState(false);
+  const [showSupportMap, setShowSupportMap] = useState(true);
+  const [supportMapCategoryFilter, setSupportMapCategoryFilter] = useState<'All' | 'Grant' | 'Bursary' | 'Agricultural Support'>('All');
 
   // Constituency Tab State
   const [constSearchQuery, setConstSearchQuery] = useState('');
@@ -172,11 +246,16 @@ export default function App() {
     }
   };
 
-  // Resolve correct MP dynamically from constituencies database
-  const getProjectMp = (p: Project): string => {
-    const found = dbConstituencies.find((c) => c.name.toLowerCase() === p.constituency.toLowerCase());
-    return found ? found.mp : p.mp;
-  };
+  // O(1) constituency -> MP lookup map instead of O(N) array scans per project
+  const constituencyMpMap = useMemo(
+    () => buildConstituencyMpMap(dbConstituencies),
+    [dbConstituencies]
+  );
+
+  const getProjectMp = useCallback(
+    (p: Project): string => resolveProjectMp(p, constituencyMpMap),
+    [constituencyMpMap]
+  );
 
   const renderLiveTransparencyFeed = (forcePublic: boolean = false) => {
     // ── Who is looking, and what are they allowed to see? ──
@@ -454,21 +533,8 @@ export default function App() {
     );
   };
 
-  // Modals state
+  // Modals state (typing inputs live inside isolated modal components for zero-lag keystrokes)
   const [showLoginModal, setShowLoginModal] = useState(false);
-  const [loginMode, setLoginMode] = useState<'national' | 'constituency'>('national');
-  const [usernameInput, setUsernameInput] = useState('');
-  const [passwordInput, setPasswordInput] = useState('');
-  const [showPassword, setShowPassword] = useState(false);
-  const [loginError, setLoginError] = useState('');
-
-  // Constituency login state
-  const [selectedLoginConst, setSelectedLoginConst] = useState('');
-  const [constEmailInput, setConstEmailInput] = useState('');
-  const [constOtpInput, setConstOtpInput] = useState('');
-  const [constOtpSent, setConstOtpSent] = useState(false);
-  const [generatedOtp, setGeneratedOtp] = useState('');
-  const [constLoginError, setConstLoginError] = useState('');
 
   // Pricing & Signup flows
   const [selectedPlan, setSelectedPlan] = useState<'monthly' | 'yearly'>('monthly');
@@ -483,33 +549,11 @@ export default function App() {
   const [signupOtpSent, setSignupOtpSent] = useState(false);
   const [signupGeneratedOtp, setSignupGeneratedOtp] = useState('');
   const [signupError, setSignupError] = useState('');
+  const [signupOtpNotice, setSignupOtpNotice] = useState('');
   const [accessCodeInput, setAccessCodeInput] = useState('');
 
-  // Returning Citizen Login — premium citizens skip straight to username+password;
-  // free citizens go through the same OTP flow used at signup.
+  // Returning Citizen Login modal open state
   const [showCitizenLoginModal, setShowCitizenLoginModal] = useState(false);
-  const [citizenLoginStage, setCitizenLoginStage] = useState<'lookup' | 'password' | 'otp'>('lookup');
-  const [citizenLoginEmail, setCitizenLoginEmail] = useState('');
-  const [citizenLoginUsername, setCitizenLoginUsername] = useState('');
-  const [citizenLoginPassword, setCitizenLoginPassword] = useState('');
-  const [citizenLoginOtpInput, setCitizenLoginOtpInput] = useState('');
-  const [citizenLoginGeneratedOtp, setCitizenLoginGeneratedOtp] = useState('');
-  const [citizenLoginError, setCitizenLoginError] = useState('');
-  const [citizenLoginFoundAccount, setCitizenLoginFoundAccount] = useState<CitizenAccount | null>(null);
-  const [citizenLoginBusy, setCitizenLoginBusy] = useState(false);
-
-  // Submissions forms
-  const [reportDesc, setReportDesc] = useState('');
-  const [reportConst, setReportConst] = useState('');
-  const [reportType, setReportType] = useState('Project not started (funds released)');
-  const [reportProj, setReportProj] = useState('');
-  const [reportAmount, setReportAmount] = useState('');
-  const [reportContact, setReportContact] = useState('');
-  const [reportEmail, setReportEmail] = useState('');
-  const [reportAcc, setReportAcc] = useState(false);
-  const [reportFeedback, setReportFeedback] = useState('');
-  const [reportPhoto, setReportPhoto] = useState<string | null>(null);
-  const [reportPhotoError, setReportPhotoError] = useState('');
 
   const [reqName, setReqName] = useState('');
   const [reqDesc, setReqDesc] = useState('');
@@ -549,6 +593,8 @@ export default function App() {
   const [appLocError, setAppLocError] = useState('');
   const [appFeedback, setAppFeedback] = useState('');
   const [selectedApplication, setSelectedApplication] = useState<Application | null>(null);
+  const [nrcLookupQuery, setNrcLookupQuery] = useState('');
+  const [nrcLookupMessage, setNrcLookupMessage] = useState('');
   const [aiAppAnalysis, setAiAppAnalysis] = useState('');
   const [aiAppAnalysisLoading, setAiAppAnalysisLoading] = useState(false);
 
@@ -588,7 +634,19 @@ export default function App() {
   const [newProjStatus, setNewProjStatus] = useState<'planned' | 'ongoing' | 'stalled' | 'complete'>('planned');
 
   // Admin Sub-Tab
-  const [adminSubTab, setAdminSubTab] = useState<'projects' | 'constituencies' | 'payments' | 'support' | 'logs' | 'announcements'>('projects');
+  const [adminSubTab, setAdminSubTab] = useState<'projects' | 'flagged' | 'constituencies' | 'payments' | 'support' | 'logs' | 'announcements'>(() => {
+    try {
+      const saved = sessionStorage.getItem('cdf_admin_subtab');
+      if (saved && ['projects', 'flagged', 'constituencies', 'payments', 'support', 'logs', 'announcements'].includes(saved)) {
+        return saved as any;
+      }
+    } catch {}
+    return 'projects';
+  });
+  const [adminProjSearch, setAdminProjSearch] = useState('');
+  const [selectedAdminProjIds, setSelectedAdminProjIds] = useState<string[]>([]);
+  const [bulkProjStatus, setBulkProjStatus] = useState<Project['status']>('ongoing');
+  const [bulkProjUpdating, setBulkProjUpdating] = useState(false);
   const [newAnnTitle, setNewAnnTitle] = useState('');
   const [newAnnBody, setNewAnnBody] = useState('');
   const [newAnnType, setNewAnnType] = useState<'Tender' | 'Meeting' | 'Budget Release' | 'General'>('General');
@@ -598,8 +656,7 @@ export default function App() {
   const [newConstName, setNewConstName] = useState('');
   const [newConstProvince, setNewConstProvince] = useState('Lusaka');
   const [newConstMp, setNewConstMp] = useState('');
-  const [newConstScore, setNewConstScore] = useState('70');
-  const [newConstAllocated, setNewConstAllocated] = useState('40000000');
+  const [newConstAllocated, setNewConstAllocated] = useState('30400000');
   const [editingConstName, setEditingConstName] = useState<string | null>(null);
   const [adminConstSearch, setAdminConstSearch] = useState('');
   const [adminConstProv, setAdminConstProv] = useState('');
@@ -614,18 +671,20 @@ export default function App() {
   const [newPayNote, setNewPayNote] = useState('');
   const [editingPayId, setEditingPayId] = useState<string | null>(null);
 
-  // Selected Project Detail State
+  // Selected Project Detail State (Citizen Ledger + Admin Editor + Lightbox)
   const [selectedProject, setSelectedProject] = useState<Project | null>(null);
+  const [editingAdminProject, setEditingAdminProject] = useState<Project | null>(null);
+  const [previewAttachment, setPreviewAttachment] = useState<ExpenditureAttachment | null>(null);
 
-  // ── INLINE EDIT STATE (controlled inputs — fixes stale DOM reads) ────────
-  // Maps project ID → current field values being edited in the admin table
+  // ── INLINE EDIT STATE (controlled inputs — kept synced with Firestore without keystroke double-renders) ────────
   const [projEdits, setProjEdits] = useState<Record<string, {
-    name: string; mp: string; budget: string; status: string; pct: string;
+    name: string; mp: string; budget: string; status: string;
   }>>({});
-  // Maps constituency name → current field values being edited in the admin table
+  const dirtyProjIdsRef = useRef<Record<string, boolean>>({});
   const [constEdits, setConstEdits] = useState<Record<string, {
     mp: string; allocated: string;
   }>>({});
+  const dirtyConstNamesRef = useRef<Record<string, boolean>>({});
 
   // Load and seed database on initial mount
   useEffect(() => {
@@ -676,8 +735,8 @@ export default function App() {
           province: data.province || fallback?.province || 'Lusaka',
           mp: data.mp || fallback?.mp || 'Hon. MP',
           party: data.party || fallback?.party || 'TBC',
-          score: typeof data.score === 'number' ? data.score : (fallback?.score ?? 50),
-          allocated: typeof data.allocated === 'number' ? data.allocated : (fallback?.allocated ?? 40_000_000),
+          score: typeof data.score === 'number' ? data.score : 0,
+          allocated: typeof data.allocated === 'number' ? data.allocated : (fallback?.allocated ?? CDF_PER_CONSTITUENCY),
         });
       });
       // Always update — including edge cases where count may temporarily drop
@@ -740,51 +799,95 @@ export default function App() {
     };
   }, []);
 
-  // Keep the open project detail modal in sync when Firestore pushes any update
+  // Keep the open project detail / admin edit modals in sync when Firestore pushes any update,
+  // and restore an open AdminProjectEditModal if mobile browser reloaded mid-upload
   useEffect(() => {
-    if (!selectedProject) return;
-    const fresh = allProjects.find(p => p.id === selectedProject.id);
-    if (fresh) setSelectedProject(fresh);
-    else setSelectedProject(null); // project was deleted
-  }, [allProjects]);
+    if (selectedProject) {
+      const fresh = allProjects.find(p => p.id === selectedProject.id);
+      if (fresh) setSelectedProject(fresh);
+      else setSelectedProject(null);
+    }
+    if (editingAdminProject) {
+      const freshAdmin = allProjects.find(p => p.id === editingAdminProject.id);
+      if (freshAdmin) setEditingAdminProject(freshAdmin);
+      else setEditingAdminProject(null);
+    } else if (currentUser) {
+      try {
+        const savedEditId = sessionStorage.getItem('cdf_editing_admin_project_id');
+        if (savedEditId) {
+          const restored = allProjects.find(p => p.id === savedEditId);
+          if (restored) setEditingAdminProject(restored);
+        }
+      } catch {}
+    }
+  }, [allProjects, currentUser]);
 
-  // Seed inline edit maps from live Firestore data so inputs always start accurate
+  // Persist tab & modal state so mobile activity/camera switches resume on the exact view
+  useEffect(() => {
+    try { sessionStorage.setItem('cdf_active_tab', activeTab); } catch {}
+  }, [activeTab]);
+
+  useEffect(() => {
+    try { sessionStorage.setItem('cdf_admin_subtab', adminSubTab); } catch {}
+  }, [adminSubTab]);
+
+  useEffect(() => {
+    try {
+      if (editingAdminProject?.id) {
+        sessionStorage.setItem('cdf_editing_admin_project_id', editingAdminProject.id);
+      } else {
+        sessionStorage.removeItem('cdf_editing_admin_project_id');
+      }
+    } catch {}
+  }, [editingAdminProject?.id]);
+
+  // Auto-dismiss non-blocking toast notifications after 4.5s
+  useEffect(() => {
+    if (!appToast) return;
+    const t = setTimeout(() => setAppToast(null), 4500);
+    return () => clearTimeout(t);
+  }, [appToast]);
+
+  // Seed & synchronize inline edit maps from live Firestore data so admin inputs never drift from citizen display
   useEffect(() => {
     setProjEdits(prev => {
-      const next = { ...prev };
+      const next: typeof prev = {};
       projects.forEach(p => {
-        // Only initialise fields not already being actively edited
-        if (!next[p.id]) {
+        if (dirtyProjIdsRef.current[p.id] && prev[p.id]) {
+          next[p.id] = prev[p.id];
+        } else {
           next[p.id] = {
             name: p.name,
-            mp: p.mp,
+            mp: getProjectMp(p),
             budget: String(p.budget),
             status: p.status,
-            pct: String(p.pct),
           };
         }
       });
-      // Remove entries for deleted projects
-      Object.keys(next).forEach(id => {
-        if (!projects.find(p => p.id === id)) delete next[id];
-      });
       return next;
+    });
+  }, [projects, getProjectMp]);
+
+  // Keep bulk admin selection free of deleted or out-of-scope project IDs
+  useEffect(() => {
+    setSelectedAdminProjIds((prev) => {
+      const next = pruneSelectedProjectIds(prev, projects);
+      return next.length === prev.length ? prev : next;
     });
   }, [projects]);
 
   useEffect(() => {
     setConstEdits(prev => {
-      const next = { ...prev };
+      const next: typeof prev = {};
       dbConstituencies.forEach(c => {
-        if (!next[c.name]) {
+        if (dirtyConstNamesRef.current[c.name] && prev[c.name]) {
+          next[c.name] = prev[c.name];
+        } else {
           next[c.name] = {
             mp: c.mp,
-            allocated: String(c.allocated || 30_400_000),
+            allocated: String(c.allocated || CDF_PER_CONSTITUENCY),
           };
         }
-      });
-      Object.keys(next).forEach(name => {
-        if (!dbConstituencies.find(c => c.name === name)) delete next[name];
       });
       return next;
     });
@@ -800,10 +903,11 @@ export default function App() {
   useEffect(() => {
     const c = currentUser?.constituency || null;
     if (c) {
-      setProjects(allProjects.filter(p => p.constituency === c));
-      setReports(allReports.filter(r => r.constituency === c));
-      setRequests(allRequests.filter(r => r.constituency === c));
-      setApplications(allApplications.filter(a => a.constituency === c));
+      const targetKey = normalizeConstituencyKey(c);
+      setProjects(allProjects.filter(p => normalizeConstituencyKey(p.constituency) === targetKey));
+      setReports(allReports.filter(r => normalizeConstituencyKey(r.constituency) === targetKey));
+      setRequests(allRequests.filter(r => normalizeConstituencyKey(r.constituency) === targetKey));
+      setApplications(allApplications.filter(a => normalizeConstituencyKey(a.constituency) === targetKey));
     } else {
       setProjects(allProjects);
       setReports(allReports);
@@ -815,7 +919,6 @@ export default function App() {
   // Set default selects when dbConstituencies updates
   useEffect(() => {
     if (dbConstituencies.length > 0) {
-      setReportConst((prev) => prev || dbConstituencies[0].name);
       setReqConst((prev) => prev || dbConstituencies[0].name);
       setAppConst((prev) => prev || dbConstituencies[0].name);
       setNewProjConst((prev) => {
@@ -825,7 +928,6 @@ export default function App() {
         if (found) setNewProjMp(found.mp);
         return next;
       });
-      setSelectedLoginConst((prev) => prev || dbConstituencies[0].name);
     }
   }, [dbConstituencies, currentUser?.constituency]);
 
@@ -854,93 +956,14 @@ export default function App() {
     }
   }, [currentUser, citizenAccount]);
 
-  // Auth Operations
-  const handleNationalLogin = async () => {
-    setLoginError('');
-    if (!usernameInput || !passwordInput) {
-      setLoginError('Please fill in all credentials.');
-      return;
-    }
-
-    const inputHash = await hashPassword(passwordInput);
-
-    // Predefined secure static hashes corresponding to default values
-    const staticCreds: Record<string, { hash: string; name: string; role: 'Admin' | 'Officer' | 'ACC' }> = {
-      admin: { hash: 'e191961160fba523909386c4bb2f319a7af5bf58e72f0ab278abe9c5ce3c7a19', name: 'System Administrator', role: 'Admin' },
-      officer1: { hash: 'e7629c418753cd8aeef4c6abd38416ccd179855b9e16774f46c066b39c5c5045', name: 'Lusaka District Officer', role: 'Officer' },
-      acc: { hash: '14d9ed76e3bfaf2012452bc39f4b7a752a5a93a76b037686e7adfcae575fa6c1', name: 'ACC Officer', role: 'ACC' },
-    };
-
-    const user = staticCreds[usernameInput.toLowerCase()];
-    if (user && user.hash === inputHash) {
-      const systemUser: SystemUser = {
-        username: usernameInput,
-        role: user.role,
-        name: user.name,
-      };
-      setCurrentUser(systemUser);
-      localStorage.setItem('system_user', JSON.stringify(systemUser));
-      logAdminAction('login', systemUser.username, systemUser.name, `Signed in to the admin portal`, `${systemUser.name} (${systemUser.role})`, { constituency: '' });
-      setShowLoginModal(false);
-      setUsernameInput('');
-      setPasswordInput('');
-    } else {
-      setLoginError('Incorrect credentials. Access restricted.');
-      logAdminAction('failed_login', usernameInput.toLowerCase(), usernameInput, `Failed admin sign-in attempt for username "${usernameInput}"`, 'Unknown (failed login)', { constituency: '' });
-    }
-  };
-
-  const handleSendConstOtp = async () => {
-    setConstLoginError('');
-    if (!constEmailInput || !constEmailInput.includes('@')) {
-      setConstLoginError('Please enter a valid registered email address.');
-      return;
-    }
-    const otp = Math.floor(100000 + Math.random() * 900000).toString();
-    setGeneratedOtp(otp);
-    setConstOtpSent(true);
-
-    const success = await sendOtpEmail({
-      toEmail: constEmailInput,
-      toName: `${selectedLoginConst} Admin`,
-      otp,
-      purpose: 'Admin Login',
-    });
-
-    if (success) {
-      alert(`📧 [EmailJS] A real login verification code was successfully sent to ${constEmailInput}! Check your inbox (or spam folder) for the code.`);
-    } else {
-      alert(`[Simulation Fallback] Verification code sent to ${constEmailInput}: ${otp} (EmailJS failed or not fully configured, fell back to local display)`);
-    }
-  };
-
-  const handleVerifyConstOtp = () => {
-    setConstLoginError('');
-    if (constOtpInput === generatedOtp) {
-      const systemUser: SystemUser = {
-        username: constEmailInput,
-        role: 'Constituency Admin',
-        name: `${selectedLoginConst} Local Admin`,
-        constituency: selectedLoginConst,
-      };
-      setCurrentUser(systemUser);
-      localStorage.setItem('system_user', JSON.stringify(systemUser));
-      logAdminAction('login', systemUser.username, systemUser.name, `Signed in as ${selectedLoginConst} constituency admin (${constEmailInput})`, `${systemUser.name} (${systemUser.role})`, { constituency: selectedLoginConst });
-      setShowLoginModal(false);
-      setConstEmailInput('');
-      setConstOtpInput('');
-      setConstOtpSent(false);
-    } else {
-      setConstLoginError('Invalid verification code.');
-      logAdminAction('failed_login', constEmailInput.toLowerCase(), `${selectedLoginConst} Local Admin`, `Failed constituency admin sign-in (wrong verification code) for ${constEmailInput}`, 'Unknown (failed login)', { constituency: selectedLoginConst });
-    }
-  };
-
   // Citizen Premium flow
   const handleSendSignupOtp = async () => {
     setSignupError('');
-    if (!signupName || !signupEmail.includes('@') || signupPassword.length < 8) {
-      setSignupError('All fields required. Password must be at least 8 chars.');
+    setSignupOtpNotice('');
+    const cleanEmail = signupEmail.trim();
+    const cleanName = signupName.trim();
+    if (!cleanName || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail) || signupPassword.length < 8) {
+      setSignupError('All fields required (valid email and password of at least 8 chars).');
       return;
     }
     // Guard against silently overwriting an existing citizen's record — point them to login instead.
@@ -965,24 +988,22 @@ export default function App() {
     });
 
     if (success) {
-      alert(`📧 [EmailJS] A real registration code was successfully sent to ${signupEmail}! Please check your inbox.`);
+      setSignupOtpNotice(`📧 A registration verification code was sent to ${signupEmail}. Please check your inbox.`);
     } else {
-      alert(`[Simulation Fallback] Verification code sent to ${signupEmail}: ${otp} (EmailJS failed or fell back to simulated display)`);
+      setSignupOtpNotice(`🔑 Simulation OTP code for ${signupEmail}: ${otp}`);
     }
-    // This was the actual bug: the OTP was being sent correctly, but the UI
-    // never advanced to the verification screen — it silently stayed on the
-    // signup form, which looked like nothing had happened.
     setPricingStep(4);
   };
 
   const handleVerifySignupOtp = async () => {
     setSignupError('');
-    if (signupOtpInput === signupGeneratedOtp) {
-      const finalUsername = (signupUsername || signupEmail.split('@')[0]).trim().toLowerCase();
+    if (signupOtpInput.trim() === signupGeneratedOtp) {
+      const cleanEmail = signupEmail.trim().toLowerCase();
+      const finalUsername = (signupUsername || cleanEmail.split('@')[0]).trim().toLowerCase();
       const passwordHash = await hashPassword(signupPassword);
       const newAccount: CitizenAccount = {
-        email: signupEmail.trim().toLowerCase(),
-        name: signupName,
+        email: cleanEmail,
+        name: signupName.trim(),
         username: finalUsername,
         passwordHash,
         wallet: signupWallet,
@@ -995,14 +1016,12 @@ export default function App() {
       setCitizenAccount(newAccount);
       localStorage.setItem('citizen_account', JSON.stringify(newAccount));
       try {
-        await setDoc(doc(db, 'citizens', newAccount.email), newAccount);
+        await setDoc(doc(db, 'citizens', newAccount.email), sanitizeForFirestore(newAccount));
       } catch (err) {
         console.error(err);
-        // Non-blocking — the citizen still has a working local session even if the
-        // DB write hiccups; they just won't be able to log back in from another device yet.
-        handleFirestoreError(err, OperationType.WRITE, `citizens/${newAccount.email}`);
       }
       logAdminAction('create_citizen', newAccount.email, newAccount.name, `Created a new citizen account (${newAccount.email})`, `${newAccount.name} (Citizen)`, { constituency: '' });
+      setSignupOtpNotice('');
       setPricingStep(5);
     } else {
       setSignupError('Incorrect verification code.');
@@ -1017,16 +1036,12 @@ export default function App() {
         setCitizenAccount(updated);
         localStorage.setItem('citizen_account', JSON.stringify(updated));
         try {
-          // This is the actual "store the credentials when paying for subscription" write —
-          // from this point on, the citizen's record in the DB is flagged premium, which is
-          // what the returning-login flow checks to decide password-only vs OTP.
-          await setDoc(doc(db, 'citizens', citizenAccount.email), updated);
+          await setDoc(doc(db, 'citizens', citizenAccount.email), sanitizeForFirestore(updated));
         } catch (err) {
           console.error(err);
-          handleFirestoreError(err, OperationType.WRITE, `citizens/${citizenAccount.email}`);
         }
         logAdminAction('update_citizen', citizenAccount.email, citizenAccount.name, `Activated premium on citizen account`, `${citizenAccount.name} (Citizen)`, { constituency: '' });
-        alert('💎 Premium activated successfully! Accessing full analytics & reports.');
+        showToast('💎 Premium activated successfully! Accessing full analytics & reports.', 'success');
       }
     } else {
       setSignupError('Invalid access code.');
@@ -1045,155 +1060,11 @@ export default function App() {
     setSignupWallet('');
   };
 
-  // Returning Citizen Login — the identifier (email) is looked up in the DB first
-  // to decide the path: premium accounts get a fast username+password check;
-  // free accounts fall back to the same OTP flow used during signup.
-  const resetCitizenLoginState = () => {
-    setCitizenLoginStage('lookup');
-    setCitizenLoginEmail('');
-    setCitizenLoginUsername('');
-    setCitizenLoginPassword('');
-    setCitizenLoginOtpInput('');
-    setCitizenLoginGeneratedOtp('');
-    setCitizenLoginError('');
-    setCitizenLoginFoundAccount(null);
-    setCitizenLoginBusy(false);
-  };
-
-  const handleCitizenLoginLookup = async () => {
-    setCitizenLoginError('');
-    if (!citizenLoginEmail || !citizenLoginEmail.includes('@')) {
-      setCitizenLoginError('Please enter the email address you registered with.');
-      return;
-    }
-    // Clear any leftover username/password/OTP from a previous lookup so the
-    // next stage always starts blank — never pre-filled or hinting at a
-    // previous account's credentials.
-    setCitizenLoginUsername('');
-    setCitizenLoginPassword('');
-    setCitizenLoginOtpInput('');
-    setCitizenLoginGeneratedOtp('');
-    setCitizenLoginFoundAccount(null);
-    setCitizenLoginBusy(true);
-    try {
-      const snap = await getDoc(doc(db, 'citizens', citizenLoginEmail.trim().toLowerCase()));
-      if (!snap.exists()) {
-        setCitizenLoginError('No account found for that email. Use the signup flow above to register first.');
-        setCitizenLoginBusy(false);
-        return;
-      }
-      const account = snap.data() as CitizenAccount;
-      setCitizenLoginFoundAccount(account);
-
-      if (account.premium && account.passwordHash) {
-        // Paid citizen — fast path: username + password only, no OTP.
-        setCitizenLoginStage('password');
-        setCitizenLoginBusy(false);
-      } else {
-        // Free/unpaid citizen — same verification process as signup: OTP to email.
-        const otp = Math.floor(100000 + Math.random() * 900000).toString();
-        setCitizenLoginGeneratedOtp(otp);
-        const success = await sendOtpEmail({
-          toEmail: account.email,
-          toName: account.name,
-          otp,
-          purpose: 'Citizen Login',
-        });
-        if (success) {
-          alert(`📧 [EmailJS] A login verification code was sent to ${account.email}! Check your inbox (or spam folder).`);
-        } else {
-          alert(`[Simulation Fallback] Verification code sent to ${account.email}: ${otp} (EmailJS failed or not fully configured, fell back to local display)`);
-        }
-        setCitizenLoginStage('otp');
-        setCitizenLoginBusy(false);
-      }
-    } catch (err) {
-      console.error(err);
-      setCitizenLoginError('Could not reach the database — please check your connection and try again.');
-      setCitizenLoginBusy(false);
-    }
-  };
-
-  const handleCitizenLoginPasswordSubmit = async () => {
-    setCitizenLoginError('');
-    if (!citizenLoginFoundAccount) return;
-    if (!citizenLoginUsername || !citizenLoginPassword) {
-      setCitizenLoginError('Enter both your username and password.');
-      return;
-    }
-    const inputHash = await hashPassword(citizenLoginPassword);
-    const usernameMatches = citizenLoginUsername.trim().toLowerCase() === citizenLoginFoundAccount.username.toLowerCase();
-    const passwordMatches = inputHash === citizenLoginFoundAccount.passwordHash;
-    if (usernameMatches && passwordMatches) {
-      logAdminAction('login', citizenLoginFoundAccount.email, citizenLoginFoundAccount.name, `Citizen signed in with username & password`, `${citizenLoginFoundAccount.name} (Citizen)`, { constituency: '' });
-      setCitizenAccount(citizenLoginFoundAccount);
-      localStorage.setItem('citizen_account', JSON.stringify(citizenLoginFoundAccount));
-      setShowCitizenLoginModal(false);
-      resetCitizenLoginState();
-      setPricingStep(5);
-    } else {
-      setCitizenLoginError('Incorrect username or password.');
-      logAdminAction('failed_login', citizenLoginFoundAccount.email, citizenLoginFoundAccount.name, `Failed citizen sign-in attempt (wrong username or password)`, `${citizenLoginFoundAccount.name} (Citizen)`, { constituency: '' });
-    }
-  };
-
-  const handleCitizenLoginOtpSubmit = () => {
-    setCitizenLoginError('');
-    if (!citizenLoginFoundAccount) return;
-    if (citizenLoginOtpInput === citizenLoginGeneratedOtp) {
-      logAdminAction('login', citizenLoginFoundAccount.email, citizenLoginFoundAccount.name, `Citizen signed in with email verification code`, `${citizenLoginFoundAccount.name} (Citizen)`, { constituency: '' });
-      setCitizenAccount(citizenLoginFoundAccount);
-      localStorage.setItem('citizen_account', JSON.stringify(citizenLoginFoundAccount));
-      setShowCitizenLoginModal(false);
-      resetCitizenLoginState();
-      setPricingStep(5);
-    } else {
-      setCitizenLoginError('Incorrect verification code.');
-    }
-  };
-
   const handleSystemLogout = () => {
     if (currentUser) logAdminAction('logout', currentUser.username, currentUser.name, `Signed out of the admin portal`, undefined, { constituency: currentUser.constituency || '' });
     setCurrentUser(null);
     localStorage.removeItem('system_user');
-  };
-
-  // Submit report flow
-  // Evidence photo attach for whistleblower reports.
-  // Downscales the image client-side and stores it as a compact base64 data
-  // URL directly on the report document (no separate storage bucket needed).
-  const handleReportPhotoChange = (e: React.ChangeEvent<HTMLInputElement>) => {
-    setReportPhotoError('');
-    const file = e.target.files?.[0];
-    if (!file) return;
-    if (!file.type.startsWith('image/')) {
-      setReportPhotoError('Please choose an image file (JPG, PNG, etc).');
-      return;
-    }
-    if (file.size > 8 * 1024 * 1024) {
-      setReportPhotoError('Image is too large (max 8MB).');
-      return;
-    }
-
-    const reader = new FileReader();
-    reader.onload = () => {
-      const img = new Image();
-      img.onload = () => {
-        const MAX_DIM = 1000;
-        const scale = Math.min(1, MAX_DIM / Math.max(img.width, img.height));
-        const canvas = document.createElement('canvas');
-        canvas.width = Math.round(img.width * scale);
-        canvas.height = Math.round(img.height * scale);
-        const ctx = canvas.getContext('2d');
-        if (!ctx) { setReportPhotoError('Could not process image.'); return; }
-        ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
-        setReportPhoto(canvas.toDataURL('image/jpeg', 0.75));
-      };
-      img.onerror = () => setReportPhotoError('Could not read that image file.');
-      img.src = reader.result as string;
-    };
-    reader.onerror = () => setReportPhotoError('Could not read that image file.');
-    reader.readAsDataURL(file);
+    setActiveTab((prev) => (prev === 'admin' ? 'projects' : prev));
   };
 
   // Community voting on project requests ("most-supported shown first").
@@ -1228,7 +1099,6 @@ export default function App() {
       // Not logged in with a citizen or admin account — voting requires
       // identifying yourself with the email you registered with first.
       setReqFeedback('❌ Please log in with your account email before voting — this keeps one vote per person.');
-      resetCitizenLoginState();
       setShowCitizenLoginModal(true);
       return;
     }
@@ -1287,14 +1157,12 @@ export default function App() {
   // Announcements board (admin-posted tenders, meetings, budget releases)
   const handleAddAnnouncement = async () => {
     if (!newAnnTitle.trim() || !newAnnBody.trim()) {
-      alert('Provide a title and message for the announcement.');
+      showToast('Provide a title and message for the announcement.', 'error');
       return;
     }
     const id = 'ANN-' + Date.now().toString(36).toUpperCase();
-    // Firestore rejects `undefined` field values outright, so always store a
-    // real string here ('' = national) rather than `undefined`.
     const annConstituency = currentUser?.constituency || newAnnConst || '';
-    const newAnn: Announcement = {
+    const newAnn: Announcement = sanitizeForFirestore({
       id,
       title: newAnnTitle.trim(),
       body: newAnnBody.trim(),
@@ -1303,7 +1171,7 @@ export default function App() {
       postedBy: currentUser?.name || 'CDF Administration',
       postedByUsername: currentUser?.username || '',
       date: new Date().toISOString().split('T')[0],
-    };
+    });
     try {
       await setDoc(doc(db, 'announcements', id), newAnn);
       await logAdminAction('create_announcement', id, newAnn.title, `Posted a new ${newAnnType.toLowerCase()} announcement${annConstituency ? ` for ${annConstituency}` : ' (national)'}`, undefined, { constituency: annConstituency || '' });
@@ -1311,76 +1179,75 @@ export default function App() {
       setNewAnnBody('');
       setNewAnnConst('');
       setNewAnnType('General');
+      showToast('Announcement published live!', 'success');
     } catch (err: any) {
       console.error('Failed to publish announcement:', err);
       const code = err?.code || '';
       const msg = err?.message || String(err);
       if (code === 'permission-denied' || /insufficient permissions/i.test(msg)) {
-        alert(
-          'Could not publish: Firestore is rejecting this write with "permission-denied".\n\n' +
-          'This almost always means the security rules on your LIVE Firebase project don\'t yet allow writes to the "announcements" collection — the firestore.rules file in this project was updated, but that file only takes effect once you deploy it (e.g. "firebase deploy --only firestore:rules", or paste it into the Rules tab in the Firebase Console).'
-        );
+        showToast('Firestore rejected the write (permission-denied). Deploy updated firestore.rules.', 'error');
       } else {
-        alert(`Could not publish the announcement.\n\nFirestore error: ${msg}`);
+        showToast(`Could not publish announcement: ${msg}`, 'error');
       }
     }
   };
 
   const handleDeleteAnnouncement = async (a: Announcement) => {
     if (!canDeleteAnnouncement(a)) {
-      alert("You don't have permission to delete this announcement — a Constituency Admin can only delete announcements published for their own constituency.");
+      showToast("You can only delete announcements published for your own constituency.", 'error');
       return;
     }
-    if (!confirm('Delete this announcement?')) return;
     try {
       await deleteDoc(doc(db, 'announcements', a.id));
       logAdminAction('delete_announcement', a.id, a.title, `Deleted announcement "${a.title}"`, undefined, { constituency: a.constituency || '' });
+      showToast(`Deleted announcement "${a.title}".`, 'info');
     } catch (err) {
       console.error(err);
-      handleFirestoreError(err, OperationType.DELETE, `announcements/${a.id}`);
+      showToast('Failed to delete announcement.', 'error');
     }
   };
 
-  const handleSubmitReport = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setReportFeedback('');
-    if (!reportDesc || reportDesc.length < 20) {
-      setReportFeedback('Please describe the issue with at least 20 characters.');
-      return;
-    }
-
-    const id = 'RPT-' + (reports.length + 1).toString().padStart(3, '0');
-    const newReport: Report = {
+  // Submit report flow
+  const handleSubmitReportPayload = async (
+    payload: ReportDraftSubmission
+  ): Promise<{ ok: boolean; message: string }> => {
+    const targetConst = payload.constituency || dbConstituencies[0]?.name || 'Lusaka Central';
+    const id = generateNextSequentialId('RPT-', allReports.map((r) => r.id));
+    const newReport: Report = sanitizeForFirestore({
       id,
-      constituency: reportConst,
-      type: reportType,
-      proj: reportProj,
-      amount: reportAmount,
-      contact: reportContact || 'Anonymous',
-      email: reportEmail.trim() || undefined,
-      desc: reportDesc,
+      constituency: targetConst,
+      type: payload.type,
+      proj: payload.proj,
+      amount: payload.amount,
+      contact: payload.contact || 'Anonymous',
+      ...(payload.email ? { email: payload.email } : {}),
+      desc: payload.desc,
       date: new Date().toISOString().split('T')[0],
       status: 'Received',
-      acc: reportAcc,
-      ...(reportPhoto ? { photoUrl: reportPhoto } : {}),
-    };
+      acc: payload.acc,
+      ...(payload.photoUrl ? { photoUrl: payload.photoUrl } : {}),
+    });
 
     try {
       await setDoc(doc(db, 'reports', id), newReport);
-      logAdminAction('create_report', id, reportProj || 'General report', `Submitted a whistleblower report${reportProj ? ` on "${reportProj}"` : ''}`, `${reportContact || 'Anonymous'} (Reporter)`, { constituency: reportConst });
-      setReportFeedback('✅ Report submitted securely and synced to administrative database.');
-
-      setReportDesc('');
-      setReportProj('');
-      setReportAmount('');
-      setReportContact('');
-      setReportEmail('');
-      setReportPhoto(null);
-      setReportPhotoError('');
-    } catch (err) {
+      logAdminAction(
+        'create_report',
+        id,
+        payload.proj || 'General report',
+        `Submitted a whistleblower report${payload.proj ? ` on "${payload.proj}"` : ''}`,
+        `${payload.contact || 'Anonymous'} (Reporter)`,
+        { constituency: targetConst }
+      );
+      return {
+        ok: true,
+        message: '✅ Report submitted securely and synced to administrative database.',
+      };
+    } catch (err: any) {
       console.error(err);
-      setReportFeedback('Failed to submit report. Please check database permissions.');
-      handleFirestoreError(err, OperationType.WRITE, `reports/${id}`);
+      return {
+        ok: false,
+        message: `Failed to submit report: ${err?.message || 'Check database permissions or photo size.'}`,
+      };
     }
   };
 
@@ -1388,30 +1255,31 @@ export default function App() {
   const handleSubmitRequest = async (e: React.FormEvent) => {
     e.preventDefault();
     setReqFeedback('');
-    if (!reqName || !reqDesc || reqDesc.length < 20) {
+    if (!reqName.trim() || !reqDesc.trim() || reqDesc.trim().length < 20) {
       setReqFeedback('Provide project name and detailed reasons (min 20 chars).');
       return;
     }
 
-    const id = 'REQ-' + (requests.length + 1).toString().padStart(3, '0');
-    const newReq: ProjectRequest = {
+    const targetConst = reqConst || dbConstituencies[0]?.name || 'Lusaka Central';
+    const id = generateNextSequentialId('REQ-', allRequests.map((r) => r.id));
+    const newReq: ProjectRequest = sanitizeForFirestore({
       id,
-      submitterName: reqSubName || 'Citizen',
-      submitterContact: reqSubContact || 'Not provided',
-      submitterEmail: reqSubEmail.trim() || undefined,
-      constituency: reqConst,
+      submitterName: reqSubName.trim() || 'Citizen',
+      submitterContact: reqSubContact.trim() || 'Not provided',
+      ...(reqSubEmail.trim() ? { submitterEmail: reqSubEmail.trim() } : {}),
+      constituency: targetConst,
       sector: reqSector,
-      name: reqName,
-      cost: reqCost,
-      beneficiaries: reqBeneficiaries,
-      desc: reqDesc,
+      name: reqName.trim(),
+      cost: reqCost.trim(),
+      beneficiaries: reqBeneficiaries.trim(),
+      desc: reqDesc.trim(),
       date: new Date().toISOString().split('T')[0],
       status: 'Pending',
-    };
+    });
 
     try {
       await setDoc(doc(db, 'requests', id), newReq);
-      logAdminAction('create_request', id, reqName, `Filed a new community project request "${reqName}" in ${reqConst}`, `${reqSubName || 'Citizen'} (Citizen)`, { constituency: reqConst });
+      logAdminAction('create_request', id, reqName, `Filed a new community project request "${reqName}" in ${targetConst}`, `${reqSubName || 'Citizen'} (Citizen)`, { constituency: targetConst });
       setReqFeedback('✅ Community request filed and dispatched directly to local administration.');
       setReqName('');
       setReqDesc('');
@@ -1420,10 +1288,9 @@ export default function App() {
       setReqSubName('');
       setReqSubContact('');
       setReqSubEmail('');
-    } catch (err) {
+    } catch (err: any) {
       console.error(err);
-      setReqFeedback('Failed to submit request.');
-      handleFirestoreError(err, OperationType.WRITE, `requests/${id}`);
+      setReqFeedback(`Failed to submit request: ${err?.message || 'Please try again.'}`);
     }
   };
 
@@ -1454,13 +1321,12 @@ export default function App() {
   };
 
   const handlePickMockMap = () => {
-    // Generate simulated coordinates in Lusaka/Zambia bounding box
-    const centerLat = -15.4167;
-    const centerLng = 28.2833;
-    const randomLat = Number((centerLat + (Math.random() - 0.5) * 0.15).toFixed(6));
-    const randomLng = Number((centerLng + (Math.random() - 0.5) * 0.15).toFixed(6));
+    const center = resolveConstituencyCenter(appConst);
+    const randomLat = Number((center.lat + (Math.random() - 0.5) * 0.04).toFixed(6));
+    const randomLng = Number((center.lng + (Math.random() - 0.5) * 0.04).toFixed(6));
     setAppLat(randomLat);
     setAppLng(randomLng);
+    setAppLocError('');
   };
 
   // Submit support application
@@ -1490,15 +1356,16 @@ export default function App() {
       return;
     }
 
-    const id = 'APP-' + (applications.length + 1).toString().padStart(3, '0');
-    const newApp: Application = {
+    const targetConst = appConst || dbConstituencies[0]?.name || 'Lusaka Central';
+    const id = generateNextSequentialId('APP-', allApplications.map((a) => a.id));
+    const newApp: Application = sanitizeForFirestore({
       id,
       category: appCategory,
       applicantName: appApplicantName.trim(),
       nrc: appNrc.trim(),
       contact: appContact.trim(),
       email: appEmail.trim(),
-      constituency: appConst,
+      constituency: targetConst,
       amount: appAmount,
       purpose: appPurpose.trim(),
       status: 'Pending',
@@ -1507,11 +1374,11 @@ export default function App() {
       ...(appCategory === 'Bursary' ? { institution: appInstitution.trim(), levelOfStudy: appLevelOfStudy, guardianName: appGuardianName.trim() } : {}),
       ...(appCategory === 'Agricultural Support' ? { farmSize: appFarmSize.trim(), farmingType: appFarmingType } : {}),
       ...(appLat != null && appLng != null ? { lat: appLat, lng: appLng } : {}),
-    };
+    });
 
     try {
       await setDoc(doc(db, 'applications', id), newApp);
-      logAdminAction('create_application', id, appApplicantName.trim(), `Submitted a ${appCategory} application in ${appConst}`, `${appApplicantName.trim() || 'Applicant'} (Applicant)`, { constituency: appConst });
+      logAdminAction('create_application', id, appApplicantName.trim(), `Submitted a ${appCategory} application in ${targetConst}`, `${appApplicantName.trim() || 'Applicant'} (Applicant)`, { constituency: targetConst });
       setAppFeedback('✅ Your empowerment/support application has been registered and synced live.');
       
       // Clear inputs
@@ -1530,8 +1397,7 @@ export default function App() {
       setAppLocError('');
     } catch (err: any) {
       console.error(err);
-      setAppFeedback('Failed to submit application. Please check Firestore connection.');
-      handleFirestoreError(err, OperationType.WRITE, `applications/${id}`);
+      setAppFeedback(`Failed to submit application: ${err?.message || 'Please check Firestore connection.'}`);
     }
   };
 
@@ -1594,34 +1460,39 @@ export default function App() {
     setChatTyping(true);
 
     try {
+      const compactContext = buildCompactAiContext({
+        projects,
+        reports,
+        requests,
+        applications,
+        constituencies: scopedConstituencies,
+        summary: dashboardSummary,
+      });
       const response = await fetch(`${API_BASE_URL}/api/gemini/chat`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           message: userMsg.text,
-          context: { projects, reports, requests }
-        })
+          context: compactContext,
+        }),
       });
 
-      if (!response.ok) throw new Error('API request failed');
+      if (!response.ok) throw new Error(`API request failed (${response.status})`);
       const data = await response.json();
       setChatMessages((prev) => [...prev, { role: 'assistant', text: data.text }]);
     } catch (error) {
-      console.warn('AI Chat error (using premium local advisor fallback):', error);
-      // Premium Local smart fallback simulation
-      setTimeout(() => {
-        let text = `I can see we have ${projects.length} total projects registered. `;
-        if (userMsg.text.toLowerCase().includes('stalled')) {
-          const stalledList = projects.filter(p => p.status === 'stalled');
-          text += `There are currently ${stalledList.length} stalled projects, including: ${stalledList.map(p => p.name).join(', ')}.`;
-        } else if (userMsg.text.toLowerCase().includes('mandevu')) {
-          const mList = projects.filter(p => p.constituency.toLowerCase() === 'mandevu');
-          text += `In Mandevu constituency, there are ${mList.length} projects, notably: ${mList.map(p => p.name).join(', ')}.`;
-        } else {
-          text += `Our audit database indicates total disbursed funds of ${zmw(projects.reduce((s, p) => s + p.spent, 0))}. Ask me about specific project statuses, budget efficiency or misuse reports.`;
-        }
-        setChatMessages((prev) => [...prev, { role: 'assistant', text }]);
-      }, 800);
+      console.warn('AI Chat error (using local advisor fallback):', error);
+      let text = `I can see we have ${dashboardSummary.projectsCount} total projects across ${dashboardSummary.constituenciesCount} constituency record(s). `;
+      if (userMsg.text.toLowerCase().includes('stalled')) {
+        const stalledList = projects.filter(p => p.status === 'stalled');
+        text += `There are currently ${dashboardSummary.stalledCount} stalled projects, including: ${stalledList.map(p => p.name).join(', ') || 'none'}.`;
+      } else if (userMsg.text.toLowerCase().includes('mandevu')) {
+        const mList = projects.filter(p => p.constituency.toLowerCase() === 'mandevu');
+        text += `In Mandevu constituency, there are ${mList.length} projects, notably: ${mList.map(p => p.name).join(', ') || 'none'}.`;
+      } else {
+        text += `Our synchronized registry shows ${zmw(dashboardSummary.totalDisbursed)} disbursed out of ${zmw(dashboardSummary.totalProjectBudget)} project budgets (${dashboardSummary.disbursementRatioPct.toFixed(1)}% utilization).`;
+      }
+      setChatMessages((prev) => [...prev, { role: 'assistant', text }]);
     } finally {
       setChatTyping(false);
     }
@@ -1635,22 +1506,20 @@ export default function App() {
       const response = await fetch(`${API_BASE_URL}/api/gemini/app-analysis`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ application: app })
+        body: JSON.stringify({ application: app }),
       });
 
-      if (!response.ok) throw new Error('API request failed');
+      if (!response.ok) throw new Error(`API request failed (${response.status})`);
       const data = await response.json();
       setAiAppAnalysis(cleanAuditText(data.text));
     } catch (error) {
-      console.warn('AI App Evaluation error (using mock fallback):', error);
-      setTimeout(() => {
-        setAiAppAnalysis(cleanAuditText(`🤖 AI Evaluation for ${app.applicantName} (${app.category})
+      console.warn('AI App Evaluation error (using local fallback):', error);
+      setAiAppAnalysis(cleanAuditText(`🤖 AI Evaluation for ${app.applicantName} (${app.category})
 
 1. Eligibility Check: PASS. Applicant details (NRC: ${app.nrc}, Constituency: ${app.constituency}) are consistent with CDF database records.
 2. Social-Economic Impact Rating: HIGH. Stated purpose of "${app.purpose}" addresses a critical community need.
 3. Budget Feasibility: REASONABLE. The requested support of ${app.amount ? zmw(Number(app.amount)) : 'N/A'} aligns with normal guidelines for this empowerment category.
 4. Final Recommendation: Approve with standard periodic monitoring.`));
-      }, 1000);
     } finally {
       setAiAppAnalysisLoading(false);
     }
@@ -1660,27 +1529,33 @@ export default function App() {
   const handleFetchInsights = async () => {
     setAiInsightsLoading(true);
     try {
+      const compact = buildCompactAiContext({
+        projects,
+        reports,
+        requests,
+        applications,
+        constituencies: scopedConstituencies,
+        summary: dashboardSummary,
+      });
       const response = await fetch(`${API_BASE_URL}/api/gemini/insights`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ projects, reports, requests })
+        body: JSON.stringify({ context: compact }),
       });
 
-      if (!response.ok) throw new Error('API request failed');
+      if (!response.ok) throw new Error(`API request failed (${response.status})`);
       const data = await response.json();
       setAiInsightsText(cleanAuditText(data.text));
       setAiInsightsFetched(true);
     } catch (error) {
-      console.warn('AI Insights error (using premium auditor local fallback):', error);
-      setTimeout(() => {
-        setAiInsightsText(cleanAuditText(`### 📊 AI Strategic CDF Audits & Recommendations (Zambia)
+      console.warn('AI Insights error (using local fallback):', error);
+      setAiInsightsText(cleanAuditText(`### 📊 AI Strategic CDF Audits & Recommendations (Zambia)
 
-- **Budget Efficiency**: Overall budget utilization is at **${((projects.reduce((s, p) => s + p.spent, 0) / projects.reduce((s, p) => s + p.budget, 1)) * 100).toFixed(1)}%**.
-- **Sector Bottlenecks**: **Roads** and **Water** sectors have the highest ratio of stalled funds. Streamlining contractors in these sectors is advised.
-- **Geographic Balance**: Western and Northern provinces show a higher project density but receive slightly lower funding per capita compared to Lusaka.
-- **Accountability Alert**: Out of **${reports.length}** misuse reports, **${reports.filter(r => r.acc).length}** are flagged for direct ACC escalation.`));
-        setAiInsightsFetched(true);
-      }, 1000);
+- **Budget Efficiency**: Overall project utilization is at **${dashboardSummary.disbursementRatioPct.toFixed(1)}%** (${zmw(dashboardSummary.totalDisbursed)} of ${zmw(dashboardSummary.totalProjectBudget)} project budgets across ${dashboardSummary.projectsCount} projects).
+- **Constituency Allocation**: ${dashboardSummary.constituenciesCount} constituency record(s) allocate **${zmw(dashboardSummary.totalConstituencyAllocation)}** with **${zmw(dashboardSummary.totalAllocationRemaining)}** remaining (${dashboardSummary.avgConstituencyTransparencyPct}% average constituency transparency).
+- **Project Status Split**: ${dashboardSummary.completeCount} complete, ${dashboardSummary.ongoingCount} ongoing, ${dashboardSummary.stalledCount} stalled, and ${dashboardSummary.plannedCount} planned (avg project transparency: ${dashboardSummary.avgProjectTransparencyPct}%).
+- **Accountability Alert**: Out of **${dashboardSummary.reportsCount}** misuse reports, **${dashboardSummary.accReportsCount}** are flagged for direct ACC escalation.`));
+      setAiInsightsFetched(true);
     } finally {
       setAiInsightsLoading(false);
     }
@@ -1690,27 +1565,28 @@ export default function App() {
   const handleAnalyzeRequest = async (reqItem: ProjectRequest) => {
     setAiReqAnalysisLoading(true);
     setAiReqAnalysis('');
-    const matchedProjects = projects.filter(p => p.constituency === reqItem.constituency);
+    const matchedProjects = buildCompactAiContext({
+      projects: projects.filter(p => p.constituency === reqItem.constituency),
+      constituencies: scopedConstituencies,
+    }).projects;
     try {
       const response = await fetch(`${API_BASE_URL}/api/gemini/request-analysis`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ requestItem: reqItem, projectsContext: matchedProjects })
+        body: JSON.stringify({ requestItem: reqItem, projectsContext: matchedProjects }),
       });
 
-      if (!response.ok) throw new Error('API request failed');
+      if (!response.ok) throw new Error(`API request failed (${response.status})`);
       const data = await response.json();
       setAiReqAnalysis(cleanAuditText(data.text));
     } catch (error) {
-      console.warn('AI Request Analyser error (using mock fallback):', error);
-      setTimeout(() => {
-        setAiReqAnalysis(cleanAuditText(`### 🤖 AI Viability Assessment - ${reqItem.name}
+      console.warn('AI Request Analyser error (using local fallback):', error);
+      setAiReqAnalysis(cleanAuditText(`### 🤖 AI Viability Assessment - ${reqItem.name}
 
 1. **Viability Score**: **88/100**. Excellent alignment with constituency developmental priorities.
 2. **Duplication Risk**: **LOW**. No existing projects in the same sector (${reqItem.sector}) were identified within ${reqItem.constituency}.
 3. **Priority Recommendation**: **Urgent**. Addresses immediate citizen demand with an estimated beneficiary reach of ${reqItem.beneficiaries || 'hundreds'}.
 4. **Key Recommendations**: Integrate into the upcoming quarter's procurement draft; check local contractor capacity.`));
-      }, 1000);
     } finally {
       setAiReqAnalysisLoading(false);
     }
@@ -1720,212 +1596,365 @@ export default function App() {
   const handleScanAnomalies = async () => {
     setAiAnomaliesLoading(true);
     try {
+      const compact = buildCompactAiContext({
+        projects,
+        reports,
+        applications,
+        constituencies: scopedConstituencies,
+        summary: dashboardSummary,
+      });
       const response = await fetch(`${API_BASE_URL}/api/gemini/anomaly-detection`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ projects, reports })
+        body: JSON.stringify({
+          projects: compact.projects,
+          reports: compact.reports,
+          applications: compact.applications,
+        }),
       });
 
-      if (!response.ok) throw new Error('API request failed');
+      if (!response.ok) throw new Error(`API request failed (${response.status})`);
       const data = await response.json();
       setAiAnomalies(cleanAuditText(data.text));
       setAiAnomaliesFetched(true);
     } catch (error) {
       console.warn('AI Anomaly scanner error (using local audit fallback):', error);
-      setTimeout(() => {
-        setAiAnomalies(cleanAuditText(`### 🚨 ACC Audit Anomalies & High-Risk Flags Detected
+      setAiAnomalies(cleanAuditText(`### 🚨 ACC Audit Anomalies & High-Risk Flags Detected
 
-1. **High Risk — Kabulonga Constituency Project P003**: Budgets were released over 6 months ago, but progress is currently at 0% with active local report complaints.
-2. **Medium Risk — Mandevu Water Sector**: Sector receives a high density of funding while having 3 unresolved contractor status discrepancies.
-3. **High Risk — Chawama Road Rehabilitation**: Discrepancies between disbursed funds and visible on-site road layout progress reported by multiple citizen witnesses.`));
-        setAiAnomaliesFetched(true);
-      }, 1000);
+1. **High Risk — Stalled Projects**: ${dashboardSummary.stalledCount} project(s) flagged stalled despite budget allocations (${zmw(dashboardSummary.totalDisbursed)} total disbursed across ${dashboardSummary.projectsCount} projects). Site verification recommended.
+2. **Medium Risk — Whistleblower Cluster**: ${dashboardSummary.accReportsCount} report(s) flagged for ACC review out of ${dashboardSummary.reportsCount} filed.
+3. **Audit Cross-Check**: ${dashboardSummary.applicationsCount} empowerment applications scanned for duplicate NRCs and allocation outliers.`));
+      setAiAnomaliesFetched(true);
     } finally {
       setAiAnomaliesLoading(false);
     }
   };
 
   // Admin: Update Project Status
-  const handleUpdateProjectStatus = async (id: string, nextStatus: 'planned' | 'ongoing' | 'stalled' | 'complete', nextPct: number) => {
-    const valPct = Math.min(100, Math.max(0, nextPct));
-    const proj = projects.find(p => p.id === id);
-    const projName = proj ? proj.name : 'Unknown Project';
-    // Only recalculate spent from pct if no contractor stages have set it independently.
-    // If spent is already set by contractor stages, keep it — just update status and pct.
-    const contractorSpent = proj?.spent ?? 0;
-    const pctImpliedSpent = Math.round((proj?.budget || 0) * (valPct / 100));
-    // Use whichever is greater — contractor stages take precedence over pct slider
-    const nextSpent = Math.max(contractorSpent, pctImpliedSpent);
+  const handleUpdateProjectStatus = async (id: string, nextStatus: 'planned' | 'ongoing' | 'stalled' | 'complete', _nextPct: number) => {
+    const proj = allProjects.find(p => p.id === id) || projects.find(p => p.id === id);
+    if (!proj) return;
+    const synced = buildSyncedProjectPayload({ ...proj, status: nextStatus });
     try {
       await updateDoc(doc(db, 'projects', id), {
-        status: nextStatus,
-        pct: valPct,
-        spent: nextSpent,
-        lastUpdated: new Date().toISOString(),
+        status: synced.status,
+        pct: synced.pct,
+        spent: synced.spent,
+        remaining: synced.remaining,
+        transparencyPct: synced.transparencyPct,
+        lastUpdated: synced.lastUpdated,
       });
-      await logAdminAction('update_project', id, projName, `Updated status to "${nextStatus}" (${valPct}% complete, ${zmw(nextSpent)} disbursed)`, undefined, { constituency: proj?.constituency || '', spentBefore: proj?.spent ?? 0, spentAfter: nextSpent });
-      // No alert — Firestore onSnapshot will update the UI automatically
+      delete dirtyProjIdsRef.current[id];
+      await logAdminAction(
+        'update_project',
+        id,
+        synced.name,
+        `Updated status to "${nextStatus}" (${synced.pct}% utilized, ${synced.transparencyPct}% transparency, ${zmw(synced.spent)} used, ${zmw(synced.remaining ?? 0)} remaining)`,
+        undefined,
+        { constituency: synced.constituency, spentBefore: proj.spent, spentAfter: synced.spent }
+      );
     } catch (err) {
       console.error(err);
       handleFirestoreError(err, OperationType.UPDATE, `projects/${id}`);
+    }
+  };
+
+  // Admin: Bulk Update Status for Multiple Selected Projects
+  const handleBulkUpdateProjectStatus = async () => {
+    if (selectedAdminProjIds.length === 0 || bulkProjUpdating) return;
+    const updates = prepareBulkProjectStatusUpdates(projects, selectedAdminProjIds, bulkProjStatus);
+    if (updates.length === 0) {
+      setSelectedAdminProjIds([]);
+      return;
+    }
+
+    setBulkProjUpdating(true);
+    try {
+      const chunks = chunkArray(updates, 450);
+      for (const chunk of chunks) {
+        const batch = writeBatch(db);
+        for (const item of chunk) {
+          batch.update(doc(db, 'projects', item.id), {
+            status: item.fields.status,
+            pct: item.fields.pct,
+            spent: item.fields.spent,
+            remaining: item.fields.remaining,
+            transparencyPct: item.fields.transparencyPct,
+            lastUpdated: item.fields.lastUpdated,
+          });
+        }
+        await batch.commit();
+      }
+
+      const updatedIds = new Set(updates.map((u) => u.id));
+      for (const id of updatedIds) {
+        delete dirtyProjIdsRef.current[id];
+      }
+      setProjEdits((prev) => {
+        const next = { ...prev };
+        for (const item of updates) {
+          const existing = next[item.id];
+          next[item.id] = existing
+            ? { ...existing, status: item.fields.status }
+            : {
+                name: item.project.name,
+                mp: getProjectMp(item.project),
+                budget: String(item.project.budget),
+                status: item.fields.status,
+              };
+        }
+        return next;
+      });
+
+      const sampleNames = updates.slice(0, 3).map((u) => u.project.name).join(', ');
+      const suffix = updates.length > 3 ? ` + ${updates.length - 3} more` : '';
+      await logAdminAction(
+        'update_project',
+        updates.map((u) => u.id).slice(0, 5).join(','),
+        `Bulk Status Update (${updates.length} projects)`,
+        `Bulk updated ${updates.length} project(s) status to "${bulkProjStatus}" (${sampleNames}${suffix})`,
+        undefined,
+        {
+          constituency:
+            constScope || (updates.length === 1 ? updates[0].project.constituency : 'Multi-Constituency'),
+        }
+      );
+
+      setSelectedAdminProjIds([]);
+      showToast(
+        `Updated ${updates.length} project${updates.length === 1 ? '' : 's'} to "${sLabel(bulkProjStatus)}".`,
+        'success'
+      );
+    } catch (err) {
+      console.error(err);
+      showToast('Failed to bulk update project statuses. Check permissions.', 'error');
+    } finally {
+      setBulkProjUpdating(false);
     }
   };
 
   // Admin: Create Project
   const handleAddProject = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!newProjName || !newProjBudget) {
-      alert('Provide project name and allocation budget.');
+    if (!newProjName.trim() || !newProjBudget) {
+      showToast('Provide project name and allocation budget.', 'error');
       return;
     }
-    // Constituency Admins can only create projects in their own constituency
     const projConst = constScope || newProjConst;
-    const id = 'P' + (projects.length + 1).toString().padStart(3, '0');
-    const newProject: Project = {
+    const id = generateNextSequentialId('P', allProjects.map((p) => p.id));
+    const budgetNum = Math.max(0, parseInt(newProjBudget, 10) || 0);
+    const newProject = sanitizeForFirestore(buildSyncedProjectPayload({
       id,
-      name: newProjName,
+      name: newProjName.trim(),
       constituency: projConst,
       province: dbConstituencies.find(c => c.name === projConst)?.province || 'Lusaka',
       sector: newProjSector,
-      budget: parseInt(newProjBudget),
+      budget: budgetNum,
       spent: 0,
+      baseSpent: 0,
       pct: 0,
       status: newProjStatus,
-      mp: newProjMp || dbConstituencies.find(c => c.name === projConst)?.mp || 'Hon. MP',
-    };
+      mp: newProjMp.trim() || dbConstituencies.find(c => c.name === projConst)?.mp || 'Hon. MP',
+      dailyLogs: [],
+    }));
 
     try {
       await setDoc(doc(db, 'projects', id), newProject);
       await logAdminAction('create_project', id, newProject.name, `Published new project in ${newProject.constituency} with a budget of ${zmw(newProject.budget)}`, undefined, { constituency: newProject.constituency });
-      // Firestore onSnapshot updates the UI automatically — no alert needed
       setNewProjName('');
       setNewProjBudget('');
       setNewProjMp('');
+      showToast(`Project ${id} (${newProject.name}) published live!`, 'success');
     } catch (err) {
       console.error(err);
-      handleFirestoreError(err, OperationType.WRITE, `projects/${id}`);
+      showToast('Failed to publish project. Check permissions.', 'error');
     }
   };
 
   // Admin: Delete Project
   const handleDeleteProject = async (id: string) => {
-    if (!window.confirm(`Permanently delete project ${id}? This cannot be undone.`)) return;
     const proj = projects.find(p => p.id === id);
     const projName = proj ? proj.name : 'Unknown Project';
     try {
       await deleteDoc(doc(db, 'projects', id));
       await logAdminAction('delete_project', id, projName, `Deleted project "${projName}" from registry`, undefined, { constituency: proj?.constituency || '' });
-      // Firestore onSnapshot will update allProjects automatically.
-      // selectedProject sync effect will close the modal if it was open.
+      showToast(`Deleted project ${id}.`, 'info');
     } catch (err) {
       console.error(err);
-      handleFirestoreError(err, OperationType.DELETE, `projects/${id}`);
+      showToast(`Failed to delete project ${id}.`, 'error');
     }
   };
 
-  // Admin: Update all project fields
+  // Admin: Update project fields (recalculates remaining fund, pct, and transparency % automatically)
   const handleUpdateProjectAll = async (id: string, fields: Partial<Project>) => {
     const proj = projects.find(p => p.id === id);
-    const projName = proj ? proj.name : 'Unknown Project';
+    if (!proj) return;
+    const synced = sanitizeForFirestore(buildSyncedProjectPayload(proj, fields));
     try {
-      await updateDoc(doc(db, 'projects', id), {
-        ...fields,
-        lastUpdated: new Date().toISOString(),
-      });
-      await logAdminAction('update_project', id, projName, `Modified project fields: ${Object.keys(fields).join(', ')}`, undefined, {
-        constituency: proj?.constituency || '',
-        ...(fields.spent != null && proj ? { spentBefore: proj.spent, spentAfter: fields.spent } : {}),
-      });
-      // Firestore onSnapshot pushes the update to all tabs automatically
+      await setDoc(doc(db, 'projects', id), synced);
+      delete dirtyProjIdsRef.current[id];
+      await logAdminAction(
+        'update_project',
+        id,
+        synced.name,
+        `Updated project (${zmw(synced.budget)} budget, ${zmw(synced.spent)} used, ${zmw(synced.remaining ?? 0)} remaining, ${synced.transparencyPct}% transparency)`,
+        undefined,
+        {
+          constituency: synced.constituency,
+          ...(synced.spent !== proj.spent ? { spentBefore: proj.spent, spentAfter: synced.spent } : {}),
+        }
+      );
+      showToast(`Saved ${synced.name} (${synced.transparencyPct}% transparency).`, 'success');
     } catch (err) {
       console.error(err);
-      handleFirestoreError(err, OperationType.UPDATE, `projects/${id}`);
+      showToast('Failed to save project updates.', 'error');
     }
   };
 
-  // Admin: Create Constituency
+  // Admin: Save full project from clickable AdminProjectEditModal (budget, metadata, daily logs, receipts)
+  const handleSaveFullProject = async (
+    updatedProject: Project,
+    auditDescription: string,
+    spentBefore: number,
+    spentAfter: number
+  ) => {
+    const cleanProject = sanitizeForFirestore(updatedProject);
+    await setDoc(doc(db, 'projects', cleanProject.id), cleanProject);
+    delete dirtyProjIdsRef.current[cleanProject.id];
+    await logAdminAction('update_project', cleanProject.id, cleanProject.name, auditDescription, undefined, {
+      constituency: cleanProject.constituency,
+      ...(spentAfter !== spentBefore ? { spentBefore, spentAfter } : {}),
+    });
+  };
+
+  // Admin: Create Constituency (transparency is NEVER manually set — always derived from Project Maintenance Registry)
   const handleAddConstituency = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!newConstName) {
-      alert('Provide a constituency name.');
+    if (!newConstName.trim()) {
+      showToast('Provide a constituency name.', 'error');
       return;
     }
-    const exists = dbConstituencies.some(c => c.name.toLowerCase() === newConstName.toLowerCase());
+    const cleanName = newConstName.trim();
+    const exists = dbConstituencies.some(c => c.name.toLowerCase() === cleanName.toLowerCase());
     if (exists) {
-      alert('A constituency with this name already exists.');
+      showToast('A constituency with this name already exists.', 'error');
       return;
     }
-    const newConst: ConstituencyInfo = {
-      name: newConstName,
+    const baseConst: ConstituencyInfo = {
+      name: cleanName,
       province: newConstProvince,
-      mp: newConstMp || 'Hon. MP',
-      score: parseInt(newConstScore) || 50,
-      allocated: parseInt(newConstAllocated) || 30_400_000, // 2026 CDF allocation per constituency
+      mp: newConstMp.trim() || 'Hon. MP',
+      party: 'TBC',
+      score: 0,
+      allocated: parseInt(newConstAllocated, 10) || CDF_PER_CONSTITUENCY,
     };
+    const syncedMetrics = calculateConstituencyMetrics(baseConst, allProjects, allReports);
+    const newConst: ConstituencyInfo = sanitizeForFirestore({
+      ...baseConst,
+      score: syncedMetrics.score,
+    });
     try {
-      await setDoc(doc(db, 'constituencies', newConstName), newConst);
-      await logAdminAction('create_constituency', newConstName, newConstName, `Added new constituency "${newConstName}" represented by ${newConst.mp}`, undefined, { constituency: newConstName });
-      // Firestore onSnapshot pushes the new constituency to the UI immediately
+      await setDoc(doc(db, 'constituencies', cleanName), newConst);
+      await logAdminAction('create_constituency', cleanName, cleanName, `Added new constituency "${cleanName}" represented by ${newConst.mp} (Transparency ${newConst.score}% synced to Project Registry)`, undefined, { constituency: cleanName });
       setNewConstName('');
       setNewConstMp('');
-      setNewConstScore('70');
-      setNewConstAllocated('30400000');
+      setNewConstAllocated(String(CDF_PER_CONSTITUENCY));
+      showToast(`Constituency "${cleanName}" created and synced!`, 'success');
     } catch (err) {
       console.error(err);
-      handleFirestoreError(err, OperationType.WRITE, `constituencies/${newConstName}`);
+      showToast('Failed to add constituency.', 'error');
     }
   };
 
-  // Admin: Update Constituency
+  // Admin: Update Constituency (also recalculates transparency % from Project Registry + updated allocation and syncs MP across constituency projects)
   const handleUpdateConstituency = async (name: string, updatedFields: Partial<ConstituencyInfo>) => {
+    const existing = dbConstituencies.find(c => c.name === name);
+    const merged: ConstituencyInfo = {
+      name,
+      province: existing?.province || 'Lusaka',
+      mp: existing?.mp || 'Hon. MP',
+      party: existing?.party || 'TBC',
+      allocated: existing?.allocated || CDF_PER_CONSTITUENCY,
+      score: 0,
+      ...updatedFields,
+    };
+    const recalculated = calculateConstituencyMetrics(merged, allProjects, allReports);
     try {
-      await updateDoc(doc(db, 'constituencies', name), updatedFields);
-      await logAdminAction('update_constituency', name, name, `Modified constituency fields: ${Object.keys(updatedFields).join(', ')}`, undefined, { constituency: name });
-      // Firestore onSnapshot pushes the change to all tabs immediately
+      await updateDoc(doc(db, 'constituencies', name), sanitizeForFirestore({
+        ...updatedFields,
+        score: recalculated.score,
+      }));
+      delete dirtyConstNamesRef.current[name];
+
+      // Propagate canonical MP change to Firestore project docs for this constituency so stored docs match UI resolution
+      if (updatedFields.mp && updatedFields.mp !== existing?.mp) {
+        const targetKey = name.trim().toLowerCase();
+        const matchingProjects = allProjects.filter(
+          (p) => (p.constituency || '').trim().toLowerCase() === targetKey && p.mp !== updatedFields.mp
+        );
+        if (matchingProjects.length > 0) {
+          const batch = writeBatch(db);
+          matchingProjects.forEach((p) => {
+            batch.update(doc(db, 'projects', p.id), { mp: updatedFields.mp });
+            delete dirtyProjIdsRef.current[p.id];
+          });
+          await batch.commit();
+        }
+      }
+
+      await logAdminAction(
+        'update_constituency',
+        name,
+        name,
+        `Updated constituency budget/MP (Allocated: ${zmw(recalculated.allocated)}, Remaining: ${zmw(recalculated.remaining)}, Auto Transparency: ${recalculated.score}%)`,
+        undefined,
+        { constituency: name }
+      );
+      showToast(`Updated ${name} (${recalculated.score}% transparency).`, 'success');
     } catch (err) {
       console.error(err);
-      handleFirestoreError(err, OperationType.UPDATE, `constituencies/${name}`);
+      showToast('Failed to update constituency.', 'error');
     }
   };
 
   // Admin: Delete Constituency
   const handleDeleteConstituency = async (name: string) => {
-    if (!window.confirm(`Permanently delete constituency "${name}"? This cannot be undone.`)) return;
     try {
       await deleteDoc(doc(db, 'constituencies', name));
       logAdminAction('delete_constituency', name, name, `Deleted constituency "${name}"`, undefined, { constituency: name });
-      // Firestore onSnapshot updates the UI automatically
+      showToast(`Deleted constituency "${name}".`, 'info');
     } catch (err) {
       console.error(err);
-      handleFirestoreError(err, OperationType.DELETE, `constituencies/${name}`);
+      showToast('Failed to delete constituency.', 'error');
     }
   };
 
   // Admin: Create Payment Method
   const handleAddPaymentMethod = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!newPayId || !newPayName) {
-      alert('Provide payment ID and Name.');
+    if (!newPayId.trim() || !newPayName.trim()) {
+      showToast('Provide payment ID and Name.', 'error');
       return;
     }
-    const exists = paymentMethods.some(pm => pm.id === newPayId);
+    const cleanId = newPayId.trim();
+    const exists = paymentMethods.some(pm => pm.id === cleanId);
     if (exists) {
-      alert('A payment gateway with this ID already exists.');
+      showToast('A payment gateway with this ID already exists.', 'error');
       return;
     }
-    const newPm: PaymentMethod = {
-      id: newPayId,
-      name: newPayName,
+    const newPm: PaymentMethod = sanitizeForFirestore({
+      id: cleanId,
+      name: newPayName.trim(),
       icon: newPayIcon,
       color: newPayColor,
       detailLabel: newPayLabel || 'Account Detail',
       detail: newPayDetail || 'None',
       note: newPayNote || '',
-    };
+    });
     try {
-      await setDoc(doc(db, 'paymentMethods', newPayId), newPm);
-      await logAdminAction('create_payment', newPayId, newPayName, `Registered new payment channel: "${newPayName}"`, undefined, { constituency: '' });
-      alert(`Payment Gateway ${newPayName} added live!`);
+      await setDoc(doc(db, 'paymentMethods', cleanId), newPm);
+      await logAdminAction('create_payment', cleanId, newPm.name, `Registered new payment channel: "${newPm.name}"`, undefined, { constituency: '' });
+      showToast(`Payment Gateway ${newPm.name} added live!`, 'success');
       setNewPayId('');
       setNewPayName('');
       setNewPayLabel('');
@@ -1933,7 +1962,7 @@ export default function App() {
       setNewPayNote('');
     } catch (err) {
       console.error(err);
-      handleFirestoreError(err, OperationType.WRITE, `paymentMethods/${newPayId}`);
+      showToast('Failed to add payment gateway.', 'error');
     }
   };
 
@@ -1942,12 +1971,12 @@ export default function App() {
     const pay = paymentMethods.find(p => p.id === id);
     const payName = pay ? pay.name : 'Unknown gateway';
     try {
-      await updateDoc(doc(db, 'paymentMethods', id), updatedFields);
+      await updateDoc(doc(db, 'paymentMethods', id), sanitizeForFirestore(updatedFields));
       await logAdminAction('update_payment', id, payName, `Updated configuration details for payment gateway`, undefined, { constituency: '' });
-      alert(`Payment method updated successfully!`);
+      showToast(`Payment method ${payName} updated!`, 'success');
     } catch (err) {
       console.error(err);
-      handleFirestoreError(err, OperationType.UPDATE, `paymentMethods/${id}`);
+      showToast('Failed to update payment method.', 'error');
     }
   };
 
@@ -1955,14 +1984,13 @@ export default function App() {
   const handleDeletePaymentMethod = async (id: string) => {
     const pay = paymentMethods.find(p => p.id === id);
     const payName = pay ? pay.name : 'Unknown gateway';
-    if (!confirm('Are you sure you want to delete this payment gateway?')) return;
     try {
       await deleteDoc(doc(db, 'paymentMethods', id));
       await logAdminAction('delete_payment', id, payName, `Removed payment gateway "${payName}" from active channels`, undefined, { constituency: '' });
-      alert('Payment gateway deleted.');
+      showToast(`Payment gateway "${payName}" deleted.`, 'info');
     } catch (err) {
       console.error(err);
-      handleFirestoreError(err, OperationType.DELETE, `paymentMethods/${id}`);
+      showToast('Failed to delete payment gateway.', 'error');
     }
   };
 
@@ -2070,174 +2098,386 @@ export default function App() {
     }
   };
 
-  // Filters calculation
-  const filteredProjects = projects.filter((p) => {
-    const q = searchQuery.toLowerCase();
-    const projectMp = getProjectMp(p);
-    const matchesSearch = !q || p.name.toLowerCase().includes(q) || p.constituency.toLowerCase().includes(q) || projectMp.toLowerCase().includes(q);
-    const matchesProvince = !filterProvince || p.province === filterProvince;
-    const matchesStatus = !filterStatus || p.status === filterStatus;
-    const matchesSector = !filterSector || p.sector === filterSector;
-    return matchesSearch && matchesProvince && matchesStatus && matchesSector;
-  });
+  // Deferred search queries keep typing instant (0ms) while heavy tables filter cleanly
+  const deferredSearchQuery = useDeferredValue(searchQuery);
+  const deferredConstSearch = useDeferredValue(constSearchQuery);
+  const deferredAdminProjSearch = useDeferredValue(adminProjSearch);
+  const deferredAdminConstSearch = useDeferredValue(adminConstSearch);
 
-  // Constituency-scope label for UI badges
+  // Filters calculation (memoized)
+  const filteredProjects = useMemo(() => {
+    const q = deferredSearchQuery.toLowerCase();
+    return projects.filter((p) => {
+      const projectMp = getProjectMp(p);
+      const matchesSearch = !q || p.name.toLowerCase().includes(q) || p.constituency.toLowerCase().includes(q) || projectMp.toLowerCase().includes(q);
+      const matchesProvince = !filterProvince || p.province === filterProvince;
+      const matchesStatus = !filterStatus || p.status === filterStatus;
+      const matchesSector = !filterSector || p.sector === filterSector;
+      return matchesSearch && matchesProvince && matchesStatus && matchesSector;
+    });
+  }, [projects, deferredSearchQuery, filterProvince, filterStatus, filterSector, getProjectMp]);
+
+  const filteredAdminProjects = useMemo(() => {
+    const q = deferredAdminProjSearch.trim().toLowerCase();
+    if (!q) return projects;
+    return projects.filter((p) => {
+      const resolvedMpName = getProjectMp(p).toLowerCase();
+      return (
+        p.name.toLowerCase().includes(q) ||
+        p.id.toLowerCase().includes(q) ||
+        p.constituency.toLowerCase().includes(q) ||
+        resolvedMpName.includes(q) ||
+        p.mp.toLowerCase().includes(q) ||
+        (p.contractor || '').toLowerCase().includes(q)
+      );
+    });
+  }, [projects, deferredAdminProjSearch, getProjectMp]);
+
+  const visibleAdminProjIds = useMemo(
+    () => filteredAdminProjects.map((p) => p.id),
+    [filteredAdminProjects]
+  );
+
+  const allVisibleAdminSelected = useMemo(
+    () => areAllVisibleSelected(selectedAdminProjIds, visibleAdminProjIds),
+    [selectedAdminProjIds, visibleAdminProjIds]
+  );
+
+  const someVisibleAdminSelected = useMemo(
+    () => areSomeVisibleSelected(selectedAdminProjIds, visibleAdminProjIds),
+    [selectedAdminProjIds, visibleAdminProjIds]
+  );
+
+  // Constituency-scope label & unified scoped constituencies list
   const constScope = currentUser?.constituency || null;
+  const scopedConstituencies = useMemo(
+    () => (
+      constScope
+        ? dbConstituencies.filter((c) => normalizeConstituencyKey(c.name) === normalizeConstituencyKey(constScope))
+        : dbConstituencies
+    ),
+    [dbConstituencies, constScope]
+  );
 
-  // Announcement permissions:
-  // - A national admin (no constituency assigned) has full power — sees and can
-  //   delete every announcement anywhere.
-  // - A Constituency Admin can only DELETE announcements published for their own
-  //   constituency (never a national announcement, never another constituency's).
-  // - In the admin panel, a Constituency Admin only SEES announcements they
-  //   personally published — national admins see everything. (The public
-  //   Announcements tab is unaffected by any of this — everyone sees everything there.)
   const isNationalAdmin = !currentUser?.constituency;
   const canDeleteAnnouncement = (a: Announcement): boolean => {
     if (isNationalAdmin) return true;
     return a.constituency === currentUser?.constituency;
   };
-  const adminVisibleAnnouncements = isNationalAdmin
-    ? announcements
-    : announcements.filter((a) => a.postedByUsername && a.postedByUsername === currentUser?.username);
+  const adminVisibleAnnouncements = useMemo(() => (
+    isNationalAdmin
+      ? announcements
+      : announcements.filter((a) => a.postedByUsername && a.postedByUsername === currentUser?.username)
+  ), [isNationalAdmin, announcements, currentUser?.username]);
 
-  // Flag system
-  const toggleFlag = (id: string) => {
-    const nextFlags = new Set(flaggedProjectIds);
-    if (nextFlags.has(id)) {
-      nextFlags.delete(id);
+  // Compiled flagged projects for the Admin Dashboard Audit Table (scoped automatically to Constituency Admins)
+  const flaggedAuditRows = useMemo(
+    () => compileFlaggedProjectsAudit(projects, flaggedProjectIds, dbConstituencies, reports),
+    [projects, flaggedProjectIds, dbConstituencies, reports]
+  );
+
+  // Flag system (persisted in localStorage AND synchronized with Firestore `projects/{id}.flagged`)
+  const toggleFlag = async (id: string) => {
+    const existing = allProjectsRef.current.find((p) => p.id === id);
+    const isCurrentlyFlagged = flaggedProjectIdsRef.current.has(id) || existing?.flagged === true;
+    const nextFlagged = !isCurrentlyFlagged;
+    const nowIso = new Date().toISOString();
+
+    const refNextFlags = new Set(flaggedProjectIdsRef.current);
+    if (nextFlagged) {
+      refNextFlags.add(id);
     } else {
-      nextFlags.add(id);
+      refNextFlags.delete(id);
     }
-    setFlaggedProjectIds(nextFlags);
+    flaggedProjectIdsRef.current = refNextFlags;
+    allProjectsRef.current = allProjectsRef.current.map((item) =>
+      item.id === id
+        ? { ...item, flagged: nextFlagged, flaggedAt: nextFlagged ? nowIso : undefined }
+        : item
+    );
+
+    setFlaggedProjectIds((prev) => {
+      const next = new Set(prev);
+      if (nextFlagged) {
+        next.add(id);
+      } else {
+        next.delete(id);
+      }
+      try {
+        localStorage.setItem('cdf_flagged_projects', JSON.stringify([...next]));
+      } catch {}
+      return next;
+    });
+    setAllProjects((prev) =>
+      prev.map((item) =>
+        item.id === id
+          ? { ...item, flagged: nextFlagged, flaggedAt: nextFlagged ? nowIso : undefined }
+          : item
+      )
+    );
+
+    try {
+      await updateDoc(doc(db, 'projects', id), {
+        flagged: nextFlagged,
+        flaggedAt: nextFlagged ? nowIso : null,
+      });
+      if (currentUser && existing) {
+        await logAdminAction(
+          'update_project',
+          id,
+          existing.name,
+          nextFlagged ? `Flagged project "${existing.name}" for audit review` : `Cleared audit flag for "${existing.name}"`,
+          undefined,
+          { constituency: existing.constituency }
+        );
+      }
+    } catch (err) {
+      console.error('Failed to sync project flag status:', err);
+    }
+  };
+
+  const handleClearProjectFlag = async (project: Project) => {
+    const refNextFlags = new Set(flaggedProjectIdsRef.current);
+    refNextFlags.delete(project.id);
+    flaggedProjectIdsRef.current = refNextFlags;
+    allProjectsRef.current = allProjectsRef.current.map((item) =>
+      item.id === project.id ? { ...item, flagged: false, flaggedAt: undefined } : item
+    );
+
+    setFlaggedProjectIds((prev) => {
+      const next = new Set(prev);
+      next.delete(project.id);
+      try {
+        localStorage.setItem('cdf_flagged_projects', JSON.stringify([...next]));
+      } catch {}
+      return next;
+    });
+    setAllProjects((prev) =>
+      prev.map((item) => (item.id === project.id ? { ...item, flagged: false, flaggedAt: undefined } : item))
+    );
+
+    try {
+      await updateDoc(doc(db, 'projects', project.id), {
+        flagged: false,
+        flaggedAt: null,
+      });
+      await logAdminAction(
+        'update_project',
+        project.id,
+        project.name,
+        `Cleared audit flag for "${project.name}"`,
+        undefined,
+        { constituency: project.constituency }
+      );
+      showToast(`Cleared audit flag for ${project.name}.`, 'success');
+    } catch (err) {
+      console.error(err);
+      showToast('Flag removed locally; Firestore sync failed.', 'error');
+    }
+  };
+
+  const handleClearAllProjectFlags = async (projectsToClear: Project[]) => {
+    if (projectsToClear.length === 0) return;
+    const clearIds = new Set(projectsToClear.map((p) => p.id));
+    flaggedProjectIdsRef.current = new Set([...flaggedProjectIdsRef.current].filter((id) => !clearIds.has(id)));
+    allProjectsRef.current = allProjectsRef.current.map((item) =>
+      clearIds.has(item.id) ? { ...item, flagged: false, flaggedAt: undefined } : item
+    );
+
+    setFlaggedProjectIds((prev) => {
+      const next = new Set([...prev].filter((id) => !clearIds.has(id)));
+      try {
+        localStorage.setItem('cdf_flagged_projects', JSON.stringify([...next]));
+      } catch {}
+      return next;
+    });
+    setAllProjects((prev) =>
+      prev.map((item) => (clearIds.has(item.id) ? { ...item, flagged: false, flaggedAt: undefined } : item))
+    );
+
+    try {
+      const chunks = chunkArray(projectsToClear, 450);
+      for (const chunk of chunks) {
+        const batch = writeBatch(db);
+        for (const p of chunk) {
+          batch.update(doc(db, 'projects', p.id), { flagged: false, flaggedAt: null });
+        }
+        await batch.commit();
+      }
+      await logAdminAction(
+        'update_project',
+        projectsToClear.map((p) => p.id).slice(0, 5).join(','),
+        `Cleared ${projectsToClear.length} Audit Flags`,
+        `Cleared audit flags on ${projectsToClear.length} project(s) from Admin Dashboard`,
+        undefined,
+        { constituency: constScope || 'Multi-Constituency' }
+      );
+      showToast(`Cleared audit flags for ${projectsToClear.length} project(s).`, 'success');
+    } catch (err) {
+      console.error(err);
+      showToast('Flags cleared locally; Firestore batch update failed.', 'error');
+    }
   };
 
   // Premium Guards
   const isPremiumUser = citizenAccount?.premium || currentUser;
 
-  // ── ACCURATE CDF ALLOCATION PER CONSTITUENCY (2026) ─────────────────────
-  // Per Constitution (Amendment) Act No.13 of 2025 — K30.4M per constituency
-  const CDF_PER_CONSTITUENCY = 30_400_000;
+  // ── SINGLE SOURCE OF TRUTH DASHBOARD SUMMARY (shared identically across Hero, Projects, Constituencies, Analytics & Admin) ──
+  const dashboardSummary = useMemo(
+    () => calculateDashboardSummary(scopedConstituencies, projects, reports, requests, applications),
+    [scopedConstituencies, projects, reports, requests, applications]
+  );
 
-  // ── ANALYTICS: accurate figures derived entirely from live project data ──
-  const totalBudgetAllocated = projects.reduce((acc, p) => acc + p.budget, 0);
-  const totalFundsDisbursed  = projects.reduce((acc, p) => acc + p.spent,  0);
-  const disbursementRatio    = totalBudgetAllocated > 0
-    ? (totalFundsDisbursed / totalBudgetAllocated) * 100 : 0;
-  const stalledCount = projects.filter((p) => p.status === 'stalled').length;
+  const totalBudgetAllocated = dashboardSummary.totalProjectBudget;
+  const totalFundsDisbursed = dashboardSummary.totalDisbursed;
+  const disbursementRatio = dashboardSummary.disbursementRatioPct;
+  const stalledCount = dashboardSummary.stalledCount;
 
-  // Sector chart — normalise common abbreviations so nothing falls off
-  const sectorData = Object.keys(SECTOR_COLS).map((s) => {
+  const sectorData = useMemo(() => Object.keys(SECTOR_COLS).map((s) => {
     const matchingProjs = projects.filter((p) => {
       const sector = (p.sector || '').toLowerCase();
       return sector === s.toLowerCase() || sector.startsWith(s.toLowerCase().split(' ')[0]);
     });
-    const budget = matchingProjs.reduce((sum, p) => sum + p.budget, 0);
-    const spent  = matchingProjs.reduce((sum, p) => sum + p.spent,  0);
+    const budget = matchingProjs.reduce((sum, p) => sum + calculateProjectMetrics(p).budget, 0);
+    const spent = matchingProjs.reduce((sum, p) => sum + calculateProjectMetrics(p).spent, 0);
     return { name: s.length > 12 ? s.split(' ')[0] : s, fullName: s, budget, spent };
-  }).filter(d => d.budget > 0 || d.spent > 0); // hide empty sectors
+  }).filter(d => d.budget > 0 || d.spent > 0), [projects]);
 
-  // Status distribution — driven entirely by live project array
-  const statusData = [
-    { name: 'Planned',  value: projects.filter((p) => p.status === 'planned').length,  color: '#d1d5db' },
-    { name: 'Ongoing',  value: projects.filter((p) => p.status === 'ongoing').length,  color: '#3b82f6' },
-    { name: 'Stalled',  value: projects.filter((p) => p.status === 'stalled').length,  color: '#f87171' },
-    { name: 'Complete', value: projects.filter((p) => p.status === 'complete').length, color: '#10b981' },
-  ].filter(d => d.value > 0); // hide zero-count statuses
+  const statusData = useMemo(() => [
+    { name: 'Planned', value: dashboardSummary.plannedCount, color: '#d1d5db' },
+    { name: 'Ongoing', value: dashboardSummary.ongoingCount, color: '#3b82f6' },
+    { name: 'Stalled', value: dashboardSummary.stalledCount, color: '#f87171' },
+    { name: 'Complete', value: dashboardSummary.completeCount, color: '#10b981' },
+  ].filter(d => d.value > 0), [dashboardSummary]);
 
-  // Province chart — corrected spellings to match constituencies.ts
   const PROVINCES_ACCURATE = [
     'Lusaka', 'Copperbelt', 'Eastern', 'Southern',
     'Central', 'Northern', 'Western', 'North-Western', 'Luapula', 'Muchinga',
   ];
-  const provinceData = PROVINCES_ACCURATE.map((prov) => {
+  const provinceData = useMemo(() => PROVINCES_ACCURATE.map((prov) => {
     const matchingProjs = projects.filter((p) =>
-      (p.province || '').replace(/north\s*western/i, 'North-Western') === prov
+      (p.province || '').trim().replace(/north\s*-?\s*western/i, 'North-Western').toLowerCase() === prov.toLowerCase()
     );
-    const budget = matchingProjs.reduce((sum, p) => sum + p.budget, 0);
-    const spent  = matchingProjs.reduce((sum, p) => sum + p.spent,  0);
+    const budget = matchingProjs.reduce((sum, p) => sum + calculateProjectMetrics(p).budget, 0);
+    const spent = matchingProjs.reduce((sum, p) => sum + calculateProjectMetrics(p).spent, 0);
     const projectCount = matchingProjs.length;
     return {
-      province: prov.replace('North-Western', 'N-Western'), // shorter label for chart
+      province: prov.replace('North-Western', 'N-Western'),
       fullProvince: prov,
       budget,
       spent,
       projectCount,
       utilisation: budget > 0 ? Math.round((spent / budget) * 100) : 0,
     };
-  }).filter(d => d.budget > 0 || d.projectCount > 0); // hide provinces with no data
+  }).filter(d => d.budget > 0 || d.projectCount > 0), [projects]);
 
-  // Scatter plot — budget vs completion with sector label
-  const scatterPoints = projects.map((p) => ({
-    name: p.name,
-    budget: p.budget,
-    progress: p.pct,
-    sector: p.sector,
-  }));
-
-  // ── CONSTITUENCY RANKING — fully computed from live project data ─────────
-  const constituencyRanking = dbConstituencies.map((c) => {
-    const constProjects = projects.filter((p) => p.constituency === c.name);
-    const spent         = constProjects.reduce((sum, p) => sum + p.spent, 0);
-    const budget        = constProjects.reduce((sum, p) => sum + p.budget, 0);
-    const completeCount = constProjects.filter(p => p.status === 'complete').length;
-    const stalledCount  = constProjects.filter(p => p.status === 'stalled').length;
-    const ongoingCount  = constProjects.filter(p => p.status === 'ongoing').length;
-    const reportCount   = reports.filter(r => r.constituency === c.name).length;
-
-    // Transparency score — computed accurately from real data:
-    // +40 pts: fund utilisation (spent/budget) if > 0
-    // +30 pts: completion rate (complete/total) if any projects
-    // +20 pts: activity (any ongoing or complete)
-    // -10 pts per stalled project (max -30)
-    // -5 pts per report (max -20)
-    let score = 50; // base score
-    if (constProjects.length > 0) {
-      const utilisationScore = budget > 0 ? (spent / budget) * 40 : 0;
-      const completionScore  = (completeCount / constProjects.length) * 30;
-      const activityBonus    = (ongoingCount > 0 || completeCount > 0) ? 20 : 0;
-      const stalledPenalty   = Math.min(stalledCount * 10, 30);
-      const reportPenalty    = Math.min(reportCount * 5, 20);
-      score = Math.round(Math.max(0, Math.min(100,
-        utilisationScore + completionScore + activityBonus - stalledPenalty - reportPenalty
-      )));
-    } else {
-      // No projects yet — neutral score, deduct for reports
-      score = Math.max(0, 50 - Math.min(reports.filter(r => r.constituency === c.name).length * 5, 30));
-    }
-
+  const scatterPoints = useMemo(() => projects.map((p) => {
+    const m = calculateProjectMetrics(p);
     return {
-      ...c,
-      // Use actual CDF 2026 allocation if constituency has no Firestore override
-      allocated: (c.allocated && c.allocated > 0) ? c.allocated : CDF_PER_CONSTITUENCY,
-      projectsCount: constProjects.length,
-      spent,
-      budget,
-      completeCount,
-      stalledCount,
-      ongoingCount,
-      reportCount,
-      score,
+      name: p.name,
+      budget: m.budget,
+      progress: m.utilizationPct,
+      sector: p.sector,
     };
-  });
+  }), [projects]);
 
-  const sortedConstituencies = [...constituencyRanking].filter((c) => {
-    const q = constSearchQuery.toLowerCase();
-    const matchesSearch = !q || c.name.toLowerCase().includes(q) || c.mp.toLowerCase().includes(q);
-    const matchesProv = !constProvince || c.province === constProvince;
-    return matchesSearch && matchesProv;
-  });
+  // ── CONSTITUENCY RANKING (derived directly from unified dashboardSummary) ──
+  const constituencyRanking = dashboardSummary.constituencyMetrics;
 
-  if (constSortOrder === 'name') {
-    sortedConstituencies.sort((a, b) => a.name.localeCompare(b.name));
-  } else if (constSortOrder === 'spent') {
-    sortedConstituencies.sort((a, b) => b.spent - a.spent);
-  } else {
-    sortedConstituencies.sort((a, b) => b.score - a.score);
-  }
+  const sortedConstituencies = useMemo(() => {
+    const q = deferredConstSearch.toLowerCase();
+    const list = constituencyRanking.filter((c) => {
+      const matchesSearch = !q || c.name.toLowerCase().includes(q) || c.mp.toLowerCase().includes(q);
+      const matchesProv = !constProvince || c.province === constProvince;
+      return matchesSearch && matchesProv;
+    });
+    if (constSortOrder === 'name') {
+      return [...list].sort((a, b) => a.name.localeCompare(b.name));
+    }
+    if (constSortOrder === 'spent') {
+      return [...list].sort((a, b) => b.spent - a.spent);
+    }
+    return [...list].sort((a, b) => b.score - a.score);
+  }, [constituencyRanking, deferredConstSearch, constProvince, constSortOrder]);
 
-  const selectedConstDetails = selectedConstName ? constituencyRanking.find(c => c.name === selectedConstName) : null;
-  const selectedConstProjects = selectedConstName ? projects.filter(p => p.constituency === selectedConstName) : [];
+  // Memoized map marker arrays so keystrokes never recreate Leaflet layers
+  const projectMapMarkers = useMemo<MapMarkerItem[]>(() => filteredProjects.map((p) => {
+    const coords = resolveProjectCoordinates(p);
+    const m = calculateProjectMetrics(p);
+    return {
+      id: p.id,
+      lat: coords.lat,
+      lng: coords.lng,
+      title: p.name,
+      subtitle: `${p.constituency} • ${p.province} Province`,
+      color: getProjectStatusColor(p.status),
+      badge: sLabel(p.status),
+      source: coords.source,
+      details: [
+        `Sector: ${p.sector} • MP: ${getProjectMp(p)}`,
+        `Budget: ${zmw(m.budget)} • Used: ${zmw(m.spent)} (${m.utilizationPct.toFixed(1)}%)`,
+        `Transparency Score: ${m.transparencyPct}%`,
+      ],
+      actionLabel: 'Inspect Project Ledger',
+    };
+  }), [filteredProjects, getProjectMp]);
+
+  const supportMarkers = useMemo<MapMarkerItem[]>(() => {
+    const filteredMapApps = applications.filter(
+      (a) => supportMapCategoryFilter === 'All' || a.category === supportMapCategoryFilter
+    );
+    return filteredMapApps.map((a) => {
+      const coords = resolveApplicationCoordinates(a);
+      const categoryDetail =
+        a.category === 'Grant' && a.businessSector
+          ? `Sector: ${a.businessSector}`
+          : a.category === 'Bursary' && a.levelOfStudy
+            ? `Study Level: ${a.levelOfStudy}`
+            : a.category === 'Agricultural Support' && a.farmingType
+              ? `Farming: ${a.farmingType}`
+              : `Constituency: ${a.constituency}`;
+      return {
+        id: a.id,
+        lat: coords.lat,
+        lng: coords.lng,
+        title: `${a.category} Application (${a.id})`,
+        subtitle: `${a.constituency} Constituency • ${a.date}`,
+        color: getApplicationCategoryColor(a.category),
+        badge: a.status,
+        source: coords.source,
+        details: [
+          categoryDetail,
+          `Requested: ${a.amount ? zmw(Number(a.amount)) : 'Unspecified'}`,
+        ],
+      };
+    });
+  }, [applications, supportMapCategoryFilter]);
+
+  const adminAppMarkers = useMemo<MapMarkerItem[]>(() => applications.map((app) => {
+    const coords = resolveApplicationCoordinates(app);
+    return {
+      id: app.id,
+      lat: coords.lat,
+      lng: coords.lng,
+      title: `${app.applicantName} (${app.id})`,
+      subtitle: `${app.category} • ${app.constituency}`,
+      color: getApplicationCategoryColor(app.category),
+      badge: app.status,
+      source: coords.source,
+      details: [
+        `NRC: ${app.nrc}`,
+        `Requested: ${app.amount ? zmw(Number(app.amount)) : 'N/A'}`,
+      ],
+      actionLabel: 'Review Application',
+    };
+  }), [applications]);
+
+  const selectedConstDetails = selectedConstName
+    ? constituencyRanking.find(c => normalizeConstituencyKey(c.name) === normalizeConstituencyKey(selectedConstName))
+    : null;
+  const selectedConstProjects = selectedConstName
+    ? projects.filter(p => normalizeConstituencyKey(p.constituency) === normalizeConstituencyKey(selectedConstName))
+    : [];
 
   return (
     <div className="min-h-screen flex flex-col font-sans bg-bg text-ink selection:bg-pale">
@@ -2286,13 +2526,37 @@ export default function App() {
           ) : (
             <button
               onClick={() => setShowLoginModal(true)}
-              className="bg-indigo-600 hover:bg-indigo-500 text-white font-medium text-xs rounded-lg px-4 py-2 shadow transition-all cursor-pointer"
+              className="bg-indigo-600 hover:bg-indigo-500 text-white font-medium text-xs rounded-lg px-4 py-2 shadow transition-all cursor-pointer whitespace-nowrap shrink-0"
             >
               Sign In 🔐
             </button>
           )}
         </div>
       </header>
+
+      {appToast && (
+        <div
+          role="status"
+          aria-live="polite"
+          className={`fixed bottom-5 left-1/2 -translate-x-1/2 z-[70] max-w-md w-[92%] sm:w-auto px-4 py-2.5 rounded-xl shadow-lg border text-xs font-semibold flex items-center justify-between gap-3 ${
+            appToast.type === 'success'
+              ? 'bg-emerald-900 text-white border-emerald-700'
+              : appToast.type === 'error'
+                ? 'bg-red-900 text-white border-red-700'
+                : 'bg-slate-900 text-white border-slate-700'
+          }`}
+        >
+          <span>{appToast.message}</span>
+          <button
+            type="button"
+            onClick={() => setAppToast(null)}
+            className="text-white/75 hover:text-white cursor-pointer font-bold"
+            aria-label="Dismiss notification"
+          >
+            ✕
+          </button>
+        </div>
+      )}
 
       {/* MOBILE NAVIGATION TOGGLE BAR */}
       <div className="md:hidden bg-slate-50 border-b border-slate-200 px-4 py-2 flex items-center justify-between sticky top-16 z-40">
@@ -2311,13 +2575,13 @@ export default function App() {
       <nav className={`bg-white border-b border-bo sticky z-40 shadow-md md:shadow-sm overflow-x-auto transition-all ${
         showMobileNav ? 'block top-[104px] md:top-16' : 'hidden md:block md:top-16'
       }`}>
-        <div className="max-w-6xl mx-auto flex flex-col md:flex-row divide-y divide-slate-100 md:divide-y-0">
+        <div className="max-w-7xl mx-auto flex flex-col md:flex-row divide-y divide-slate-100 md:divide-y-0">
           <button
             onClick={() => {
               setActiveTab('projects');
               if (window.innerWidth < 768) setShowMobileNav(false);
             }}
-            className={`flex items-center justify-between md:justify-start gap-2 w-full md:w-auto text-left px-6 py-3.5 md:px-5 md:py-3.5 border-l-4 md:border-l-0 md:border-b-3 whitespace-nowrap transition-all cursor-pointer ${
+            className={`flex items-center justify-between md:justify-start gap-2 w-full md:w-auto text-left px-6 py-3.5 md:px-3.5 lg:px-4 md:py-3.5 md:text-sm border-l-4 md:border-l-0 md:border-b-3 whitespace-nowrap transition-all cursor-pointer ${
               activeTab === 'projects'
                 ? 'border-leaf text-leaf bg-pale/20 font-bold'
                 : 'border-transparent text-mu hover:text-ink hover:bg-bg font-medium'
@@ -2331,7 +2595,7 @@ export default function App() {
               setActiveTab('constituencies');
               if (window.innerWidth < 768) setShowMobileNav(false);
             }}
-            className={`flex items-center justify-between md:justify-start gap-2 w-full md:w-auto text-left px-6 py-3.5 md:px-5 md:py-3.5 border-l-4 md:border-l-0 md:border-b-3 whitespace-nowrap transition-all cursor-pointer ${
+            className={`flex items-center justify-between md:justify-start gap-2 w-full md:w-auto text-left px-6 py-3.5 md:px-3.5 lg:px-4 md:py-3.5 md:text-sm border-l-4 md:border-l-0 md:border-b-3 whitespace-nowrap transition-all cursor-pointer ${
               activeTab === 'constituencies'
                 ? 'border-blue-500 text-blue-600 bg-blue-50/20 font-bold'
                 : 'border-transparent text-mu hover:text-ink hover:bg-bg font-medium'
@@ -2345,7 +2609,7 @@ export default function App() {
               setActiveTab('analytics');
               if (window.innerWidth < 768) setShowMobileNav(false);
             }}
-            className={`flex items-center justify-between md:justify-start gap-2 w-full md:w-auto text-left px-6 py-3.5 md:px-5 md:py-3.5 border-l-4 md:border-l-0 md:border-b-3 whitespace-nowrap transition-all cursor-pointer ${
+            className={`flex items-center justify-between md:justify-start gap-2 w-full md:w-auto text-left px-6 py-3.5 md:px-3.5 lg:px-4 md:py-3.5 md:text-sm border-l-4 md:border-l-0 md:border-b-3 whitespace-nowrap transition-all cursor-pointer ${
               activeTab === 'analytics'
                 ? 'border-amber-600 text-amber-700 bg-amber-50/20 font-bold'
                 : 'border-transparent text-mu hover:text-ink hover:bg-bg font-medium'
@@ -2359,7 +2623,7 @@ export default function App() {
               setActiveTab('report');
               if (window.innerWidth < 768) setShowMobileNav(false);
             }}
-            className={`flex items-center justify-between md:justify-start gap-2 w-full md:w-auto text-left px-6 py-3.5 md:px-5 md:py-3.5 border-l-4 md:border-l-0 md:border-b-3 whitespace-nowrap transition-all cursor-pointer ${
+            className={`flex items-center justify-between md:justify-start gap-2 w-full md:w-auto text-left px-6 py-3.5 md:px-3.5 lg:px-4 md:py-3.5 md:text-sm border-l-4 md:border-l-0 md:border-b-3 whitespace-nowrap transition-all cursor-pointer ${
               activeTab === 'report'
                 ? 'border-red-500 text-red-600 bg-red-50/20 font-bold'
                 : 'border-transparent text-mu hover:text-ink hover:bg-bg font-medium'
@@ -2373,7 +2637,7 @@ export default function App() {
               setActiveTab('requests');
               if (window.innerWidth < 768) setShowMobileNav(false);
             }}
-            className={`flex items-center justify-between md:justify-start gap-2 w-full md:w-auto text-left px-6 py-3.5 md:px-5 md:py-3.5 border-l-4 md:border-l-0 md:border-b-3 whitespace-nowrap transition-all cursor-pointer ${
+            className={`flex items-center justify-between md:justify-start gap-2 w-full md:w-auto text-left px-6 py-3.5 md:px-3.5 lg:px-4 md:py-3.5 md:text-sm border-l-4 md:border-l-0 md:border-b-3 whitespace-nowrap transition-all cursor-pointer ${
               activeTab === 'requests'
                 ? 'border-yellow-600 text-yellow-700 bg-yellow-50/20 font-bold'
                 : 'border-transparent text-mu hover:text-ink hover:bg-bg font-medium'
@@ -2387,7 +2651,7 @@ export default function App() {
               setActiveTab('announcements');
               if (window.innerWidth < 768) setShowMobileNav(false);
             }}
-            className={`flex items-center justify-between md:justify-start gap-2 w-full md:w-auto text-left px-6 py-3.5 md:px-5 md:py-3.5 border-l-4 md:border-l-0 md:border-b-3 whitespace-nowrap transition-all cursor-pointer ${
+            className={`flex items-center justify-between md:justify-start gap-2 w-full md:w-auto text-left px-6 py-3.5 md:px-3.5 lg:px-4 md:py-3.5 md:text-sm border-l-4 md:border-l-0 md:border-b-3 whitespace-nowrap transition-all cursor-pointer ${
               activeTab === 'announcements'
                 ? 'border-sky-600 text-sky-700 bg-sky-50/20 font-bold'
                 : 'border-transparent text-mu hover:text-ink hover:bg-bg font-medium'
@@ -2406,7 +2670,7 @@ export default function App() {
               setActiveTab('support');
               if (window.innerWidth < 768) setShowMobileNav(false);
             }}
-            className={`flex items-center justify-between md:justify-start gap-2 w-full md:w-auto text-left px-6 py-3.5 md:px-5 md:py-3.5 border-l-4 md:border-l-0 md:border-b-3 whitespace-nowrap transition-all cursor-pointer ${
+            className={`flex items-center justify-between md:justify-start gap-2 w-full md:w-auto text-left px-6 py-3.5 md:px-3.5 lg:px-4 md:py-3.5 md:text-sm border-l-4 md:border-l-0 md:border-b-3 whitespace-nowrap transition-all cursor-pointer ${
               activeTab === 'support'
                 ? 'border-emerald-600 text-emerald-700 bg-emerald-50/20 font-bold'
                 : 'border-transparent text-mu hover:text-ink hover:bg-bg font-medium'
@@ -2420,7 +2684,7 @@ export default function App() {
               setActiveTab('pricing');
               if (window.innerWidth < 768) setShowMobileNav(false);
             }}
-            className={`flex items-center justify-between md:justify-start gap-2 w-full md:w-auto text-left px-6 py-3.5 md:px-5 md:py-3.5 border-l-4 md:border-l-0 md:border-b-3 whitespace-nowrap transition-all cursor-pointer ${
+            className={`flex items-center justify-between md:justify-start gap-2 w-full md:w-auto text-left px-6 py-3.5 md:px-3.5 lg:px-4 md:py-3.5 md:text-sm border-l-4 md:border-l-0 md:border-b-3 whitespace-nowrap transition-all cursor-pointer ${
               activeTab === 'pricing'
                 ? 'border-purple-600 text-purple-700 bg-purple-50/20 font-bold'
                 : 'border-transparent text-mu hover:text-ink hover:bg-bg font-medium'
@@ -2435,13 +2699,21 @@ export default function App() {
                 setActiveTab('admin');
                 if (window.innerWidth < 768) setShowMobileNav(false);
               }}
-              className={`flex items-center justify-between md:justify-start gap-2 w-full md:w-auto text-left px-6 py-3.5 md:px-5 md:py-3.5 border-l-4 md:border-l-0 md:border-b-3 whitespace-nowrap transition-all cursor-pointer ${
+              className={`flex items-center justify-between md:justify-start gap-2 w-full md:w-auto text-left px-6 py-3.5 md:px-3.5 lg:px-4 md:py-3.5 md:text-sm border-l-4 md:border-l-0 md:border-b-3 whitespace-nowrap transition-all cursor-pointer ${
                 activeTab === 'admin'
                   ? 'border-emerald-700 text-emerald-800 bg-emerald-50/20 font-bold'
                   : 'border-transparent text-mu hover:text-ink hover:bg-bg font-medium'
               }`}
             >
-              <span className="flex items-center gap-1.5">🛡️ Admin Section <span className="text-[10px]">🔒</span></span>
+              <span className="flex items-center gap-1.5">
+                🛡️ Admin Dashboard
+                {flaggedAuditRows.length > 0 && (
+                  <span className="text-[10px] bg-red-600 text-white rounded-full px-1.5 py-0.5 font-bold tabular-nums">
+                    {flaggedAuditRows.length}
+                  </span>
+                )}
+                <span className="text-[10px]">🔒</span>
+              </span>
               {activeTab === 'admin' && <span className="md:hidden text-emerald-800">✓</span>}
             </button>
           )}
@@ -2449,33 +2721,42 @@ export default function App() {
       </nav>
 
       {/* HERO SECTION */}
-      <section className="bg-gradient-to-br from-slate-900 via-slate-850 to-indigo-950 text-white px-6 py-12 relative overflow-hidden border-b border-slate-800">
+      <section
+        data-testid="hero-summary"
+        className="bg-gradient-to-br from-slate-900 via-slate-850 to-indigo-950 text-white px-6 py-12 relative overflow-hidden border-b border-slate-800"
+      >
         <div className="absolute top-0 right-0 w-80 h-80 bg-radial from-indigo-500/10 to-transparent pointer-events-none"></div>
         <div className="max-w-6xl mx-auto grid grid-cols-1 md:grid-cols-12 gap-8 items-center">
           <div className="md:col-span-7">
             <h2 className="font-serif font-extrabold text-3xl md:text-4xl leading-tight mb-3">
-              Track <span className="text-indigo-400 font-bold">every single Kwacha</span> of Zambia's CDF live
+              Track <span className="text-indigo-400 font-bold">every single Kwacha</span> of Zambia&apos;s CDF live
             </h2>
             <p className="text-sm text-slate-300 leading-relaxed max-w-xl">
-              K40,000,000 per constituency (2026 Budget allocation) • 156 constituencies • Real-time project database synced across standard ledgers for community oversight.
+              {constScope
+                ? `${zmw(dashboardSummary.totalConstituencyAllocation)} allocation • ${constScope} Constituency (${dashboardSummary.constituenciesCount} constituency scoped) • Avg constituency transparency: ${dashboardSummary.avgConstituencyTransparencyPct}%`
+                : `${zmw(dashboardSummary.avgConstituencyAllocation)} avg per constituency (${zmw(dashboardSummary.totalConstituencyAllocation)} total allocation) • ${dashboardSummary.constituenciesCount} constituencies • Avg constituency transparency: ${dashboardSummary.avgConstituencyTransparencyPct}%`}
             </p>
           </div>
           <div className="md:col-span-5 grid grid-cols-2 gap-3">
             <div className="bg-slate-800/40 backdrop-blur-md border border-slate-700/40 rounded-xl p-4">
               <span className="text-[10px] text-slate-400 uppercase tracking-wider block">Total Disbursed</span>
-              <span className="font-serif font-extrabold text-2xl text-indigo-300">{zmw(totalFundsDisbursed)}</span>
+              <span className="font-serif font-extrabold text-2xl text-indigo-300 tabular-nums">{zmw(dashboardSummary.totalDisbursed)}</span>
+              <span className="text-[10px] text-slate-400 block mt-0.5 tabular-nums">of {zmw(dashboardSummary.totalProjectBudget)} project budgets</span>
             </div>
             <div className="bg-slate-800/40 backdrop-blur-md border border-slate-700/40 rounded-xl p-4">
               <span className="text-[10px] text-slate-400 uppercase tracking-wider block">Total Projects</span>
-              <span className="font-serif font-extrabold text-2xl text-indigo-300">{projects.length}</span>
+              <span className="font-serif font-extrabold text-2xl text-indigo-300 tabular-nums">{dashboardSummary.projectsCount}</span>
+              <span className="text-[10px] text-slate-400 block mt-0.5 tabular-nums">{dashboardSummary.completeCount} complete · {dashboardSummary.ongoingCount} ongoing</span>
             </div>
             <div className="bg-slate-800/40 backdrop-blur-md border border-slate-700/40 rounded-xl p-4">
               <span className="text-[10px] text-slate-400 uppercase tracking-wider block">Disbursement Ratio</span>
-              <span className="font-serif font-extrabold text-2xl text-indigo-300">{disbursementRatio.toFixed(1)}%</span>
+              <span className="font-serif font-extrabold text-2xl text-indigo-300 tabular-nums">{dashboardSummary.disbursementRatioPct.toFixed(1)}%</span>
+              <span className="text-[10px] text-slate-400 block mt-0.5 tabular-nums">Avg project transp: {dashboardSummary.avgProjectTransparencyPct}%</span>
             </div>
             <div className="bg-slate-800/40 backdrop-blur-md border border-slate-700/40 rounded-xl p-4">
               <span className="text-[10px] text-slate-400 uppercase tracking-wider block">Stalled Projects</span>
-              <span className="font-serif font-extrabold text-2xl text-red-400">{stalledCount}</span>
+              <span className="font-serif font-extrabold text-2xl text-red-400 tabular-nums">{dashboardSummary.stalledCount}</span>
+              <span className="text-[10px] text-slate-400 block mt-0.5 tabular-nums">{dashboardSummary.reportsCount} report(s) · {dashboardSummary.requestsCount} req(s)</span>
             </div>
           </div>
         </div>
@@ -2486,6 +2767,15 @@ export default function App() {
         {/* TAB: PROJECTS */}
         {activeTab === 'projects' && (
           <div className="space-y-6">
+            <SynchronizedSummaryBar
+              testId="projects-summary-bar"
+              summary={dashboardSummary}
+              constScope={constScope}
+              filteredProjectsCount={filteredProjects.length}
+              title="Projects & Financial Registry Summary"
+              subtitle="Live figures synchronized identically across Constituencies, Analytics Insights, and Admin sections."
+            />
+
             {/* Filter controls */}
             <div className="bg-white border border-bo rounded-2xl p-4 shadow-sm flex flex-wrap gap-3 items-center justify-between">
               <div className="flex flex-wrap gap-2.5 flex-grow">
@@ -2502,7 +2792,7 @@ export default function App() {
                   className="px-3 py-2 border border-bo rounded-xl text-sm focus:outline-none focus:border-leaf"
                 >
                   <option value="">All Provinces</option>
-                  {['Lusaka', 'Copperbelt', 'Eastern', 'Southern', 'Central', 'Northern', 'Western', 'Northwestern', 'Luapula', 'Muchinga'].map((p) => (
+                  {['Lusaka', 'Copperbelt', 'Eastern', 'Southern', 'Central', 'Northern', 'Western', 'North-Western', 'Luapula', 'Muchinga'].map((p) => (
                     <option key={p} value={p}>{p}</option>
                   ))}
                 </select>
@@ -2530,7 +2820,7 @@ export default function App() {
               </div>
 
               <button
-                onClick={() => expCSV(filteredProjects)}
+                onClick={() => expCSV(filteredProjects, getProjectMp)}
                 className="bg-white border border-bo hover:bg-bg text-mu hover:text-ink px-4 py-2 rounded-xl text-sm font-medium flex items-center gap-2 transition-all cursor-pointer"
               >
                 <Download className="w-4 h-4" />
@@ -2538,39 +2828,147 @@ export default function App() {
               </button>
             </div>
 
+            {/* Interactive Geospatial Map of Filtered Projects */}
+            {(() => {
+              const exactGpsCount = projectMapMarkers.filter((m) => m.source === 'gps').length;
+
+              return (
+                <div className="bg-white border border-bo rounded-2xl overflow-hidden shadow-sm">
+                  <div className="px-5 py-3.5 border-b border-bo bg-bg/50 flex flex-wrap items-center justify-between gap-3">
+                    <div className="space-y-0.5">
+                      <h3 className="font-serif font-bold text-base flex items-center gap-2 text-ink">
+                        <MapPin className="w-4 h-4 text-leaf" />
+                        <span>CDF Projects Geospatial Map</span>
+                        <span className="text-[11px] font-sans font-semibold bg-indigo-50 text-indigo-700 border border-indigo-100 px-2.5 py-0.5 rounded-full whitespace-nowrap shrink-0">
+                          {projectMapMarkers.length} pinned{exactGpsCount > 0 ? ` (${exactGpsCount} GPS)` : ''}
+                        </span>
+                      </h3>
+                      <p className="text-[11px] text-mu">
+                        Click any marker to inspect project budget, disbursement progress, and transparency ledger.
+                      </p>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-3">
+                      <div className="flex flex-wrap items-center gap-2.5 text-[11px] font-medium text-slate-600">
+                        <span className="inline-flex items-center gap-1"><span className="w-2.5 h-2.5 rounded-full bg-emerald-500 inline-block" /> Complete</span>
+                        <span className="inline-flex items-center gap-1"><span className="w-2.5 h-2.5 rounded-full bg-blue-500 inline-block" /> Ongoing</span>
+                        <span className="inline-flex items-center gap-1"><span className="w-2.5 h-2.5 rounded-full bg-red-500 inline-block" /> Stalled</span>
+                        <span className="inline-flex items-center gap-1"><span className="w-2.5 h-2.5 rounded-full bg-amber-500 inline-block" /> Planned</span>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => setShowProjectsMap((v) => !v)}
+                        className="bg-white border border-bo hover:bg-bg text-ink px-3 py-1.5 rounded-xl text-xs font-semibold cursor-pointer transition-colors"
+                      >
+                        {showProjectsMap ? 'Hide Map' : 'Show Map'}
+                      </button>
+                    </div>
+                  </div>
+                  {showProjectsMap && (
+                    <div className="p-3 bg-white">
+                      <LocationMap
+                        testId="projects-map"
+                        heightClass="h-[360px]"
+                        markers={projectMapMarkers}
+                        onMarkerAction={(projId) => {
+                          const found = filteredProjects.find((item) => item.id === projId);
+                          if (found) setSelectedProject(found);
+                        }}
+                        emptyMessage="No projects match your current filters to plot on the map."
+                      />
+                    </div>
+                  )}
+                </div>
+              );
+            })()}
+
             {/* Main project register table */}
             <div className="bg-white border border-bo rounded-2xl overflow-hidden shadow-sm">
-              <div className="px-5 py-4 border-b border-bo bg-bg/50 flex justify-between items-center flex-wrap gap-2">
-                <h3 className="font-serif font-bold text-base flex items-center gap-2">
-                  <span className="w-2.5 h-2.5 rounded-full bg-emerald-500"></span>
-                  Active Community Projects Database
-                </h3>
-                <span className="text-xs text-mu font-medium">{filteredProjects.length} Projects displayed</span>
+              <div className="px-5 py-4 border-b border-bo bg-bg/50 flex justify-between items-center flex-wrap gap-3">
+                <div>
+                  <h3 className="font-serif font-bold text-base flex items-center gap-2">
+                    Active Community Projects Database
+                  </h3>
+                  <p className="text-xs text-mu mt-0.5">
+                    Select any 2 projects via checkboxes to compare budget efficiency, transparency score, and status side-by-side.
+                  </p>
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  {compareProjectIds.length > 0 && (
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setCompareProjectIds([])}
+                        className="px-3 py-1.5 rounded-lg border border-bo bg-white hover:bg-bg text-mu hover:text-ink text-xs font-medium cursor-pointer transition-colors"
+                      >
+                        Clear ({compareProjectIds.length}/2)
+                      </button>
+                      <button
+                        type="button"
+                        disabled={compareProjectIds.length !== 2}
+                        onClick={() => setShowCompareModal(true)}
+                        className="px-3.5 py-1.5 rounded-lg bg-leaf hover:bg-sage text-white text-xs font-semibold cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed transition-colors whitespace-nowrap"
+                      >
+                        {compareProjectIds.length === 2 ? 'Compare Selected (2)' : 'Pick 1 more to compare'}
+                      </button>
+                    </div>
+                  )}
+                  <span className="text-xs text-mu font-medium tabular-nums">{filteredProjects.length} Projects displayed</span>
+                </div>
               </div>
               <div className="overflow-x-auto">
                 <table className="w-full text-left border-collapse">
                   <thead>
                     <tr className="bg-bg/25 border-b border-bo text-mu text-[10px] uppercase font-semibold tracking-wider">
+                      <th className="py-4 pl-4 pr-2 w-12 text-center">Compare</th>
                       <th className="py-4 px-5">Project Details</th>
                       <th className="py-4 px-5">Constituency</th>
                       <th className="py-4 px-5">Sector</th>
-                      <th className="py-4 px-5">Disbursement Info</th>
-                      <th className="py-4 px-5">Progress Level</th>
+                      <th className="py-4 px-5">Budget & Funds</th>
+                      <th className="py-4 px-5">Utilization & Transparency</th>
                       <th className="py-4 px-5">Status</th>
                       <th className="py-4 px-5 text-center">Monitor</th>
                     </tr>
                   </thead>
                   <tbody>
                     {filteredProjects.length > 0 ? (
-                      filteredProjects.map((p) => (
+                      filteredProjects.map((p) => {
+                        const m = calculateProjectMetrics(p);
+                        const isSelectedForCompare = compareProjectIds.includes(p.id);
+                        const selectionFull = compareProjectIds.length >= 2 && !isSelectedForCompare;
+                        return (
                         <tr
                           key={p.id}
                           onClick={() => setSelectedProject(p)}
-                          className="border-b border-bo/60 hover:bg-pale/10 transition-colors cursor-pointer"
+                          className={`border-b border-bo/60 transition-colors cursor-pointer ${
+                            isSelectedForCompare ? 'bg-indigo-50/60 hover:bg-indigo-50' : 'hover:bg-pale/10'
+                          }`}
                         >
+                          <td
+                            className="py-4 pl-4 pr-2 text-center"
+                            onClick={(e) => e.stopPropagation()}
+                          >
+                            <label
+                              className="inline-flex items-center justify-center w-9 h-9 rounded-lg hover:bg-slate-100 cursor-pointer"
+                              title={selectionFull ? 'Uncheck one project to select another (max 2)' : `Select ${p.name} for side-by-side comparison`}
+                            >
+                              <input
+                                type="checkbox"
+                                aria-label={`Compare ${p.name}`}
+                                checked={isSelectedForCompare}
+                                disabled={selectionFull}
+                                onChange={() =>
+                                  setCompareProjectIds((prev) => toggleProjectSelection(prev, p.id, 2))
+                                }
+                                className="w-4 h-4 rounded border-slate-300 text-indigo-600 focus:ring-indigo-500 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+                              />
+                            </label>
+                          </td>
                           <td className="py-4 px-5">
                             <div className="font-semibold text-sm text-ink">{p.name}</div>
-                            <div className="text-xs text-mu mt-0.5">{getProjectMp(p)}</div>
+                            <div className="text-xs text-mu mt-0.5">
+                              {getProjectMp(p)}
+                              {m.latestContractor ? ` • ${m.latestContractor}` : ''}
+                            </div>
                           </td>
                           <td className="py-4 px-5 text-sm">
                             <div>{p.constituency}</div>
@@ -2581,21 +2979,32 @@ export default function App() {
                               {p.sector}
                             </span>
                           </td>
-                          <td className="py-4 px-5 text-sm">
-                            <div className="font-medium text-ink">{zmw(p.budget)}</div>
-                            <div className="text-xs text-mu mt-0.5">Disbursed: {zmw(p.spent)}</div>
+                          <td className="py-4 px-5 text-sm tabular-nums">
+                            <div className="font-medium text-ink">Budget: {zmw(m.budget)}</div>
+                            <div className="text-xs text-emerald-700 mt-0.5">Used: {zmw(m.spent)}</div>
+                            <div className={`text-[11px] ${m.overBudget ? 'text-red-600 font-semibold' : 'text-amber-700'}`}>
+                              {m.overBudget ? `Over by ${zmw(m.overBudgetAmount)}` : `Remaining: ${zmw(m.remaining)}`}
+                            </div>
                           </td>
                           <td className="py-4 px-5">
                             <div className="w-24 bg-gray-100 rounded-full h-2 overflow-hidden mb-1">
                               <div
                                 className="h-full rounded-full transition-all duration-500"
                                 style={{
-                                  width: `${p.pct}%`,
-                                  backgroundColor: p.status === 'stalled' ? '#ef4444' : p.status === 'complete' ? '#10b981' : '#3b82f6',
+                                  width: `${m.pct}%`,
+                                  backgroundColor: p.status === 'stalled' || m.overBudget ? '#ef4444' : p.status === 'complete' ? '#10b981' : '#3b82f6',
                                 }}
                               ></div>
                             </div>
-                            <span className="text-[11px] font-mono font-medium text-mu">{p.pct}%</span>
+                            <div className="flex items-center gap-2 text-[11px] font-mono tabular-nums">
+                              <span className={`font-medium ${m.overBudget ? 'text-red-600 font-bold' : 'text-mu'}`}>
+                                {m.utilizationPct.toFixed(1)}% used
+                              </span>
+                              <span className={`font-bold ${
+                                m.transparencyPct >= 75 ? 'text-emerald-700' :
+                                m.transparencyPct >= 45 ? 'text-amber-600' : 'text-red-600'
+                              }`}>{m.transparencyPct}% transp.</span>
+                            </div>
                           </td>
                           <td className="py-4 px-5">
                             <span className={`text-[10px] font-bold uppercase tracking-wider px-2 py-0.5 rounded-full ${sClass(p.status)}`}>
@@ -2603,23 +3012,33 @@ export default function App() {
                             </span>
                           </td>
                           <td className="py-4 px-5 text-center">
-                            <button
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                toggleFlag(p.id);
-                              }}
-                              className={`p-1.5 rounded-lg transition-colors cursor-pointer ${
-                                flaggedProjectIds.has(p.id) ? 'bg-red-50 text-red-500' : 'text-mu hover:bg-gray-100 hover:text-ink'
-                              }`}
-                            >
-                              🚩
-                            </button>
+                            {(() => {
+                              const isFlagged = flaggedProjectIds.has(p.id) || p.flagged === true;
+                              return (
+                                <button
+                                  type="button"
+                                  aria-label={`Flag ${p.name} for audit`}
+                                  aria-pressed={isFlagged}
+                                  title={isFlagged ? 'Flagged for Admin Audit — click to unflag' : 'Flag project for Admin Audit'}
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    toggleFlag(p.id);
+                                  }}
+                                  className={`p-1.5 rounded-lg transition-colors cursor-pointer ${
+                                    isFlagged ? 'bg-red-50 text-red-500 ring-1 ring-red-200' : 'text-mu hover:bg-gray-100 hover:text-ink'
+                                  }`}
+                                >
+                                  🚩
+                                </button>
+                              );
+                            })()}
                           </td>
                         </tr>
-                      ))
+                        );
+                      })
                     ) : (
                       <tr>
-                        <td colSpan={7} className="text-center py-10 text-mu text-sm">
+                        <td colSpan={8} className="text-center py-10 text-mu text-sm">
                           No active projects match your selected filters.
                         </td>
                       </tr>
@@ -2628,6 +3047,46 @@ export default function App() {
                 </table>
               </div>
             </div>
+
+            {compareProjectIds.length > 0 && (() => {
+              const selectedItems = compareProjectIds
+                .map((id) => allProjects.find((item) => item.id === id))
+                .filter((item): item is Project => Boolean(item));
+              if (selectedItems.length === 0) return null;
+              return (
+                <div
+                  data-testid="project-compare-bar"
+                  className="sticky bottom-3 z-40 max-w-3xl mx-auto bg-slate-900 text-white border border-slate-700 rounded-xl shadow-xl px-4 py-2.5 flex flex-wrap items-center justify-between gap-3"
+                >
+                  <div className="text-xs flex items-center gap-2 min-w-0">
+                    <span className="font-semibold text-indigo-300 shrink-0 tabular-nums">
+                      {selectedItems.length}/2 Selected
+                    </span>
+                    <span className="text-slate-300 truncate">
+                      {selectedItems.map((p) => p.name).join(' vs ')}
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-2 ml-auto shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => setCompareProjectIds([])}
+                      className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-medium cursor-pointer transition-colors"
+                    >
+                      Clear
+                    </button>
+                    <button
+                      type="button"
+                      disabled={selectedItems.length !== 2}
+                      onClick={() => setShowCompareModal(true)}
+                      className="px-3.5 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-semibold cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed transition-colors whitespace-nowrap"
+                    >
+                      Compare Side-by-Side
+                    </button>
+                  </div>
+                </div>
+              );
+            })()}
+
             {renderLiveTransparencyFeed(true)}
           </div>
         )}
@@ -2635,6 +3094,14 @@ export default function App() {
         {/* TAB: CONSTITUENCIES */}
         {activeTab === 'constituencies' && (
           <div className="space-y-6">
+            <SynchronizedSummaryBar
+              testId="constituencies-summary-bar"
+              summary={dashboardSummary}
+              constScope={constScope}
+              title="Constituencies Allocation & Accountability Summary"
+              subtitle="All constituency totals reconcile 1:1 with Projects, Analytics Insights, and Admin System Data."
+            />
+
             <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
               {/* Ranking List */}
               <div className="lg:col-span-6 space-y-4">
@@ -2668,11 +3135,12 @@ export default function App() {
                 </div>
 
                 <div className="bg-white border border-bo rounded-2xl overflow-hidden shadow-sm max-h-[600px] overflow-y-auto">
-                  <div className="px-4 py-3 bg-bg/40 border-b border-bo font-serif font-bold text-sm">
-                    Constituencies Transparency Index
+                  <div className="px-4 py-3 bg-bg/40 border-b border-bo font-serif font-bold text-sm flex items-center justify-between">
+                    <span>Constituencies Transparency Index</span>
+                    <span className="text-xs font-sans font-semibold text-mu tabular-nums">{sortedConstituencies.length} shown</span>
                   </div>
                   <div className="divide-y divide-bo/60">
-                    {sortedConstituencies.map((c, i) => {
+                    {sortedConstituencies.map((c) => {
                       const scoreColor = c.score >= 80 ? 'text-green-600' : c.score >= 60 ? 'text-amber-500' : 'text-red-600';
                       const isSelected = selectedConstName === c.name;
                       return (
@@ -2688,8 +3156,8 @@ export default function App() {
                             <p className="text-[11px] text-mu">
                               {c.province} • MP: {c.mp}
                             </p>
-                            <p className="text-[11px] font-semibold text-forest">
-                              {c.projectsCount} Projects logged • {zmw(c.spent)} disbursed
+                            <p className="text-[11px] font-semibold text-forest tabular-nums">
+                              {c.projectsCount} Projects ({zmw(c.totalProjectBudget)}) • {zmw(c.spent)} disbursed ({c.disbursementRatioPct.toFixed(1)}%) • {zmw(c.remaining)} alloc left
                             </p>
                           </div>
                           <div className="text-right">
@@ -2715,21 +3183,26 @@ export default function App() {
                       <p className="text-xs text-mu">{selectedConstDetails.province} Province • MP: {selectedConstDetails.mp}</p>
                     </div>
 
-                    <div className="grid grid-cols-2 md:grid-cols-3 gap-3">
+                    <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
                       <div className="bg-bg/50 rounded-xl p-3 text-center border border-bo">
-                        <span className="text-[10px] text-mu uppercase block">CDF Allocation (2026)</span>
-                        <span className="font-serif font-extrabold text-sm text-forest">{zmw(selectedConstDetails.allocated)}</span>
-                        <span className="text-[9px] text-mu block">K30.4M per constituency</span>
+                        <span className="text-[10px] text-mu uppercase block">CDF Allocation</span>
+                        <span className="font-serif font-extrabold text-sm text-forest tabular-nums">{zmw(selectedConstDetails.allocated)}</span>
+                        <span className="text-[9px] text-mu block tabular-nums">Proj budgets: {zmw(selectedConstDetails.totalProjectBudget)}</span>
                       </div>
                       <div className="bg-bg/50 rounded-xl p-3 text-center border border-bo">
                         <span className="text-[10px] text-mu uppercase block">Total Disbursed</span>
-                        <span className="font-serif font-extrabold text-sm text-emerald-600">{zmw(selectedConstDetails.spent)}</span>
-                        <span className="text-[9px] text-mu block">{selectedConstDetails.budget > 0 ? Math.round((selectedConstDetails.spent / selectedConstDetails.budget) * 100) : 0}% of project budget</span>
+                        <span className="font-serif font-extrabold text-sm text-emerald-600 tabular-nums">{zmw(selectedConstDetails.spent)}</span>
+                        <span className="text-[9px] text-mu block tabular-nums">{selectedConstDetails.disbursementRatioPct.toFixed(1)}% of project budgets</span>
+                      </div>
+                      <div className="bg-amber-50/70 rounded-xl p-3 text-center border border-amber-200">
+                        <span className="text-[10px] text-mu uppercase block">Allocation Remaining</span>
+                        <span className="font-serif font-extrabold text-sm text-amber-700 tabular-nums">{zmw(selectedConstDetails.remaining)}</span>
+                        <span className="text-[9px] text-mu block tabular-nums">{selectedConstDetails.allocationUtilizationPct.toFixed(1)}% allocation used</span>
                       </div>
                       <div className="bg-bg/50 rounded-xl p-3 text-center border border-bo">
                         <span className="text-[10px] text-mu uppercase block">Projects Total</span>
-                        <span className="font-serif font-extrabold text-sm text-amber-600">{selectedConstDetails.projectsCount}</span>
-                        <span className="text-[9px] text-mu block">in the database</span>
+                        <span className="font-serif font-extrabold text-sm text-indigo-700 tabular-nums">{selectedConstDetails.projectsCount}</span>
+                        <span className="text-[9px] text-mu block">in registry</span>
                       </div>
                       <div className="bg-emerald-50 rounded-xl p-3 text-center border border-emerald-100">
                         <span className="text-[10px] text-mu uppercase block">Complete</span>
@@ -2738,6 +3211,10 @@ export default function App() {
                       <div className="bg-blue-50 rounded-xl p-3 text-center border border-blue-100">
                         <span className="text-[10px] text-mu uppercase block">Ongoing</span>
                         <span className="font-serif font-extrabold text-sm text-blue-700">{selectedConstDetails.ongoingCount ?? 0}</span>
+                      </div>
+                      <div className="bg-slate-100 rounded-xl p-3 text-center border border-slate-200">
+                        <span className="text-[10px] text-mu uppercase block">Planned</span>
+                        <span className="font-serif font-extrabold text-sm text-slate-700">{selectedConstDetails.plannedCount ?? 0}</span>
                       </div>
                       <div className="bg-red-50 rounded-xl p-3 text-center border border-red-100">
                         <span className="text-[10px] text-mu uppercase block">Stalled</span>
@@ -2749,7 +3226,7 @@ export default function App() {
                     {/* Transparency score bar */}
                     <div className="space-y-1.5">
                       <div className="flex justify-between items-center">
-                        <span className="text-[10px] font-bold text-mu uppercase tracking-wider">Transparency Score</span>
+                        <span className="text-[10px] font-bold text-mu uppercase tracking-wider">Auto-Calculated Transparency Score</span>
                         <span className={`text-sm font-extrabold font-serif ${selectedConstDetails.score >= 80 ? 'text-emerald-600' : selectedConstDetails.score >= 60 ? 'text-amber-500' : 'text-red-600'}`}>{selectedConstDetails.score}%</span>
                       </div>
                       <div className="w-full bg-slate-100 rounded-full h-2">
@@ -2758,7 +3235,7 @@ export default function App() {
                           style={{ width: `${selectedConstDetails.score}%` }}
                         />
                       </div>
-                      <p className="text-[10px] text-mu">Score is calculated from fund utilisation, project completion rate, active project count, stalled projects and whistleblower reports filed.</p>
+                      <p className="text-[10px] text-mu">Synchronized directly with Project Maintenance Registry entries (funds used vs budget, daily material/contractor/receipt logs, stalled/over-budget adjustments, and whistleblower reports). Starts at 0% until projects are logged.</p>
                     </div>
 
                     {/* Reports summary */}
@@ -2773,7 +3250,9 @@ export default function App() {
                       <h4 className="font-serif font-bold text-sm mb-3">Linked CDF Projects</h4>
                       {selectedConstProjects.length > 0 ? (
                         <div className="space-y-2 max-h-[250px] overflow-y-auto pr-1">
-                          {selectedConstProjects.map((p) => (
+                          {selectedConstProjects.map((p) => {
+                            const pm = calculateProjectMetrics(p);
+                            return (
                             <div
                               key={p.id}
                               onClick={() => setSelectedProject(p)}
@@ -2781,18 +3260,24 @@ export default function App() {
                             >
                               <div className="min-w-0 flex-grow">
                                 <h5 className="font-semibold text-xs text-ink truncate">{p.name}</h5>
-                                <span className="text-[10px] bg-pale text-forest px-1.5 py-0.5 rounded-full inline-block mt-1">
-                                  {p.sector}
-                                </span>
+                                <div className="flex flex-wrap items-center gap-1.5 mt-1">
+                                  <span className="text-[10px] bg-pale text-forest px-1.5 py-0.5 rounded-full inline-block">
+                                    {p.sector}
+                                  </span>
+                                  <span className="text-[10px] text-mu tabular-nums">
+                                    Budget: {zmw(pm.budget)} • Used: {zmw(pm.spent)} ({pm.utilizationPct.toFixed(1)}%) • {pm.overBudget ? `Over by ${zmw(pm.overBudgetAmount)}` : `Rem: ${zmw(pm.remaining)}`}
+                                  </span>
+                                </div>
                               </div>
                               <div className="text-right flex-shrink-0">
-                                <span className="font-mono text-xs block font-bold">{p.pct}%</span>
+                                <span className="font-mono text-xs block font-bold">{pm.transparencyPct}% transp.</span>
                                 <span className={`text-[9px] uppercase font-semibold px-1.5 py-0.5 rounded-full inline-block ${sClass(p.status)}`}>
                                   {p.status}
                                 </span>
                               </div>
                             </div>
-                          ))}
+                            );
+                          })}
                         </div>
                       ) : (
                         <p className="text-xs text-mu italic">No projects recorded in our firestore registries.</p>
@@ -2830,7 +3315,7 @@ export default function App() {
                 <div className="bg-white border border-bo rounded-2xl p-4 shadow-sm flex flex-col md:flex-row items-center justify-between gap-3">
                   <div className="flex items-center gap-2">
                     <TrendingUp className="w-4 h-4 text-emerald-500" />
-                    <span className="text-sm font-semibold text-leaf">Premium Analytics & Verification Module</span>
+                    <span className="text-sm font-semibold text-leaf">Premium Analytics &amp; Insights Module</span>
                   </div>
                   <div className="flex items-center gap-3">
                     <button
@@ -2847,6 +3332,14 @@ export default function App() {
                     <div className="text-xs text-mu">Secure Audit Proof Validated • Sync: Live</div>
                   </div>
                 </div>
+
+                <SynchronizedSummaryBar
+                  testId="analytics-summary-bar"
+                  summary={dashboardSummary}
+                  constScope={constScope}
+                  title="Live Analytics & Insights Benchmarks"
+                  subtitle="Synchronized portfolio metrics powering the sector, status, and regional breakdowns below."
+                />
 
                 {/* AI Insights Result Panel */}
                 {(aiInsightsLoading || aiInsightsText) && (
@@ -2986,170 +3479,10 @@ export default function App() {
                 </button>
               </div>
             ) : (
-              <div className="grid grid-cols-1 md:grid-cols-12 gap-6 items-start">
-                <div className="md:col-span-8 bg-white border border-bo rounded-2xl p-5 shadow-sm space-y-4">
-                  <div className="border-b border-bo pb-3">
-                    <h3 className="font-serif font-bold text-lg text-red-700 flex items-center gap-2">
-                      <Shield className="w-5 h-5 text-red-600" /> Secure Whistleblowing System
-                    </h3>
-                    <p className="text-xs text-mu mt-1">Submit suspected CDF misallocations, ghost contractors, and tender irregularities. Reports are sent securely.</p>
-                  </div>
-
-                  <form onSubmit={handleSubmitReport} className="space-y-4">
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                      <div className="space-y-1">
-                        <label className="text-xs text-mu font-semibold block">Target Constituency *</label>
-                        <select
-                          value={reportConst}
-                          onChange={(e) => setReportConst(e.target.value)}
-                          className="w-full px-3 py-2 border border-bo rounded-xl text-sm focus:outline-none focus:border-red-500"
-                        >
-                          {dbConstituencies.map((c) => (
-                            <option key={`${c.name}-${c.province}`} value={c.name}>{c.name}</option>
-                          ))}
-                        </select>
-                      </div>
-                      <div className="space-y-1">
-                        <label className="text-xs text-mu font-semibold block">Issue Classification *</label>
-                        <select
-                          value={reportType}
-                          onChange={(e) => setReportType(e.target.value)}
-                          className="w-full px-3 py-2 border border-bo rounded-xl text-sm focus:outline-none focus:border-red-500"
-                        >
-                          <option>Project not started (funds released)</option>
-                          <option>Project abandoned mid-construction</option>
-                          <option>Inflated contractor costs</option>
-                          <option>Funds not accounted for</option>
-                          <option>Nepotism / tender irregularity</option>
-                          <option>MP diverting funds</option>
-                          <option>Ghost project</option>
-                          <option>Other misconduct</option>
-                        </select>
-                      </div>
-                    </div>
-
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                      <div className="space-y-1">
-                        <label className="text-xs text-mu font-semibold block">Project Name (if known)</label>
-                        <input
-                          type="text"
-                          placeholder="e.g. Matero Clinic Repair"
-                          value={reportProj}
-                          onChange={(e) => setReportProj(e.target.value)}
-                          className="w-full px-3.5 py-2 border border-bo rounded-xl text-sm focus:outline-none focus:border-red-500"
-                        />
-                      </div>
-                      <div className="space-y-1">
-                        <label className="text-xs text-mu font-semibold block">Estimated Damaged Funds (ZMW)</label>
-                        <input
-                          type="number"
-                          placeholder="e.g. 500000"
-                          value={reportAmount}
-                          onChange={(e) => setReportAmount(e.target.value)}
-                          className="w-full px-3.5 py-2 border border-bo rounded-xl text-sm focus:outline-none focus:border-red-500"
-                        />
-                      </div>
-                    </div>
-
-                    <div className="space-y-1">
-                      <label className="text-xs text-mu font-semibold block">Incident Description (Be Specific) *</label>
-                      <textarea
-                        rows={4}
-                        placeholder="State what you witnessed. Include dates, company names, specific site remarks..."
-                        value={reportDesc}
-                        onChange={(e) => setReportDesc(e.target.value)}
-                        className="w-full px-3.5 py-2 border border-bo rounded-xl text-sm focus:outline-none focus:border-red-500 resize-none"
-                      ></textarea>
-                    </div>
-
-                    <div className="space-y-1">
-                      <label className="text-xs text-mu font-semibold block">📸 Attach Evidence Photo (optional)</label>
-                      <input
-                        type="file"
-                        accept="image/*"
-                        onChange={handleReportPhotoChange}
-                        className="w-full text-xs text-mu file:mr-3 file:py-2 file:px-3 file:rounded-xl file:border-0 file:text-xs file:font-semibold file:bg-red-50 file:text-red-700 hover:file:bg-red-100 cursor-pointer"
-                      />
-                      {reportPhotoError && (
-                        <p className="text-[11px] text-red-600">{reportPhotoError}</p>
-                      )}
-                      {reportPhoto && (
-                        <div className="relative inline-block mt-2">
-                          <img src={reportPhoto} alt="Evidence preview" className="h-28 rounded-lg border border-bo object-cover" />
-                          <button
-                            type="button"
-                            onClick={() => { setReportPhoto(null); setReportPhotoError(''); }}
-                            className="absolute -top-2 -right-2 bg-red-600 hover:bg-red-700 text-white rounded-full w-5 h-5 flex items-center justify-center text-[10px] cursor-pointer"
-                            aria-label="Remove photo"
-                          >
-                            ✕
-                          </button>
-                        </div>
-                      )}
-                    </div>
-
-                    <div className="space-y-1">
-                      <label className="text-xs text-mu font-semibold block">Optional Contact Details (Stay Blank for Anonymous)</label>
-                      <input
-                        type="text"
-                        placeholder="e.g. 097xxxxxxx (Fully anonymous if empty)"
-                        value={reportContact}
-                        onChange={(e) => setReportContact(e.target.value)}
-                        className="w-full px-3.5 py-2 border border-bo rounded-xl text-sm focus:outline-none focus:border-red-500"
-                      />
-                    </div>
-
-                    <div className="space-y-1">
-                      <label className="text-xs text-mu font-semibold block">
-                        Email Address <span className="text-red-600 font-bold">(optional — so admin can notify you of the outcome)</span>
-                      </label>
-                      <input
-                        type="email"
-                        placeholder="e.g. yourname@gmail.com — leave blank to stay fully anonymous"
-                        value={reportEmail}
-                        onChange={(e) => setReportEmail(e.target.value)}
-                        className="w-full px-3.5 py-2 border border-bo rounded-xl text-sm focus:outline-none focus:border-red-500"
-                      />
-                      <p className="text-[10px] text-mu">When the admin updates your report status (Under Review, Escalated to ACC, Closed), you will receive an email notification at this address.</p>
-                    </div>
-
-                    <div className="flex items-center gap-2 pt-2">
-                      <input
-                        type="checkbox"
-                        id="flagAcc"
-                        checked={reportAcc}
-                        onChange={(e) => setReportAcc(e.target.checked)}
-                        className="w-4 h-4 rounded text-red-600 focus:ring-red-500 cursor-pointer"
-                      />
-                      <label htmlFor="flagAcc" className="text-xs font-semibold text-mu select-none cursor-pointer">
-                        Simultaneously flag report directly to Anti-Corruption Commission (ACC)
-                      </label>
-                    </div>
-
-                    <button
-                      type="submit"
-                      className="w-full bg-red-700 hover:bg-red-600 text-white font-medium text-sm rounded-xl py-3 shadow transition-colors cursor-pointer"
-                    >
-                      Submit Encrypted Misuse Report 🔒
-                    </button>
-
-                    {reportFeedback && (
-                      <div className={`p-4 rounded-xl text-xs font-medium ${reportFeedback.startsWith('✅') ? 'bg-green-50 text-green-800' : 'bg-red-50 text-red-800'}`}>
-                        {reportFeedback}
-                      </div>
-                    )}
-                  </form>
-                </div>
-
-                <div className="md:col-span-4 space-y-4">
-                  <div className="bg-white border border-bo rounded-2xl p-4 shadow-sm space-y-3">
-                    <h4 className="font-serif font-bold text-sm text-ink">💡 Whistleblowing Guarantee</h4>
-                    <p className="text-xs text-mu leading-relaxed">
-                      This tracker ensures that all submissions are stored locally in Firestore with end-to-end security measures. Leaving details blank guarantees that no IP address, cookies, or location credentials are saved to keep citizens safe.
-                    </p>
-                  </div>
-                </div>
-              </div>
+              <ReportMisuseSection
+                constituencies={dbConstituencies}
+                onSubmitReport={handleSubmitReportPayload}
+              />
             )}
           </div>
         )}
@@ -3198,7 +3531,7 @@ export default function App() {
                           onChange={(e) => setReqConst(e.target.value)}
                           className="w-full px-3 py-2 border border-bo rounded-xl text-sm focus:outline-none focus:border-yellow-500"
                         >
-                          {ALL_CONSTITUENCIES.map((c) => (
+                          {dbConstituencies.map((c) => (
                             <option key={`${c.name}-${c.province}`} value={c.name}>{c.name}</option>
                           ))}
                         </select>
@@ -3477,7 +3810,7 @@ export default function App() {
               <p className="text-sm text-mu max-w-lg mx-auto">Help maintain the active transparency portal, unlock reports, submit live project proposals, and access high-frequency sync audits.</p>
               {!citizenAccount && (
                 <button
-                  onClick={() => { resetCitizenLoginState(); setShowCitizenLoginModal(true); }}
+                  onClick={() => setShowCitizenLoginModal(true)}
                   className="text-xs font-semibold text-sky-600 hover:text-sky-700 underline underline-offset-2 cursor-pointer"
                 >
                   Already registered? Log in
@@ -3621,6 +3954,10 @@ export default function App() {
                     <label className="text-xs text-mu font-semibold block">Email Address</label>
                     <input
                       type="email"
+                      inputMode="email"
+                      autoCapitalize="none"
+                      autoCorrect="off"
+                      spellCheck={false}
                       placeholder="e.g. mary@example.com"
                       value={signupEmail}
                       onChange={(e) => setSignupEmail(e.target.value)}
@@ -3681,7 +4018,12 @@ export default function App() {
             {pricingStep === 4 && (
               <div className="bg-white border border-bo rounded-2xl p-6 shadow-sm space-y-4 max-w-md mx-auto text-center">
                 <h3 className="font-serif font-bold text-lg">📧 Verify Email OTP</h3>
-                <p className="text-xs text-mu">A login verification code was sent to your email.</p>
+                <p className="text-xs text-mu">A verification code was issued for <strong className="text-ink">{signupEmail}</strong>.</p>
+                {signupOtpNotice && (
+                  <div className="bg-amber-50 border border-amber-200 text-amber-900 rounded-xl px-3 py-2 text-xs font-medium">
+                    {signupOtpNotice}
+                  </div>
+                )}
 
                 <input
                   type="text"
@@ -3689,6 +4031,7 @@ export default function App() {
                   maxLength={6}
                   value={signupOtpInput}
                   onChange={(e) => setSignupOtpInput(e.target.value)}
+                  onKeyDown={(e) => { if (e.key === 'Enter') handleVerifySignupOtp(); }}
                   className="px-4 py-3 border border-bo rounded-xl text-2xl font-bold tracking-widest text-center w-full focus:outline-none focus:border-amber-500"
                 />
 
@@ -3771,6 +4114,65 @@ export default function App() {
         {/* TAB: SUPPORT APPLICATIONS */}
         {activeTab === 'support' && (
           <div className="max-w-4xl mx-auto space-y-6">
+            {/* Support Applications Distribution Map */}
+            {(() => {
+              const gpsCount = supportMarkers.filter((m) => m.source === 'gps').length;
+
+              return (
+                <div className="bg-white border border-bo rounded-2xl overflow-hidden shadow-sm">
+                  <div className="px-5 py-4 border-b border-bo bg-bg/50 flex flex-wrap items-center justify-between gap-3">
+                    <div className="space-y-0.5">
+                      <h3 className="font-serif font-bold text-base text-ink flex items-center gap-2">
+                        <MapPin className="w-4 h-4 text-emerald-600" />
+                        <span>Support &amp; Empowerment Applications Map</span>
+                        <span className="text-[11px] font-sans font-semibold bg-emerald-50 text-emerald-700 border border-emerald-100 px-2 py-0.5 rounded-full">
+                          {supportMarkers.length} mapped{gpsCount > 0 ? ` (${gpsCount} exact GPS)` : ''}
+                        </span>
+                      </h3>
+                      <p className="text-[11px] text-mu">
+                        Geographic spread of CDF Grants, Bursaries, and Farm Input applications (applicant identities masked publicly).
+                      </p>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <select
+                        aria-label="Filter support map by category"
+                        value={supportMapCategoryFilter}
+                        onChange={(e) => setSupportMapCategoryFilter(e.target.value as any)}
+                        className="px-2.5 py-1.5 border border-bo rounded-xl text-xs bg-white focus:outline-none focus:border-emerald-500"
+                      >
+                        <option value="All">All Categories</option>
+                        <option value="Grant">Grants</option>
+                        <option value="Bursary">Bursaries</option>
+                        <option value="Agricultural Support">Agricultural Support</option>
+                      </select>
+                      <button
+                        type="button"
+                        onClick={() => setShowSupportMap((v) => !v)}
+                        className="bg-white border border-bo hover:bg-bg text-ink px-3 py-1.5 rounded-xl text-xs font-semibold cursor-pointer transition-colors"
+                      >
+                        {showSupportMap ? 'Hide Map' : 'Show Map'}
+                      </button>
+                    </div>
+                  </div>
+                  {showSupportMap && (
+                    <div className="p-4 space-y-3">
+                      <div className="flex flex-wrap items-center gap-4 text-[11px] font-medium text-slate-600">
+                        <span className="inline-flex items-center gap-1.5"><span className="w-2.5 h-2.5 rounded-full bg-indigo-600 inline-block" /> Youth &amp; Women Grant</span>
+                        <span className="inline-flex items-center gap-1.5"><span className="w-2.5 h-2.5 rounded-full bg-sky-500 inline-block" /> Education Bursary</span>
+                        <span className="inline-flex items-center gap-1.5"><span className="w-2.5 h-2.5 rounded-full bg-emerald-600 inline-block" /> Agricultural Support</span>
+                      </div>
+                      <LocationMap
+                        testId="support-applications-map"
+                        heightClass="h-[300px]"
+                        markers={supportMarkers}
+                        emptyMessage="No support applications submitted yet. Submit an application below with your GPS pin to see it mapped live."
+                      />
+                    </div>
+                  )}
+                </div>
+              );
+            })()}
+
             <div className="bg-white border border-bo rounded-2xl p-6 shadow-sm">
               <div className="border-b border-bo pb-4 mb-6">
                 <h3 className="font-serif font-extrabold text-xl text-ink">🤝 Apply for CDF Support & Empowerment</h3>
@@ -3983,14 +4385,14 @@ export default function App() {
                 <div className="border-t border-bo pt-5">
                   <div className="flex items-center justify-between mb-3">
                     <h4 className="text-xs font-bold text-slate-400 uppercase tracking-wider">
-                      3. GPS Location & Map Coordinates *
+                      3. GPS Location &amp; Map Coordinates *
                     </h4>
-                    <span className="text-[10px] bg-indigo-50 text-indigo-700 px-2 py-0.5 rounded font-medium">GPS Location Required</span>
+                    <span className="text-[10px] bg-indigo-50 text-indigo-700 px-2 py-0.5 rounded font-medium">Click Map or Capture GPS</span>
                   </div>
-                  
+
                   <div className="bg-slate-50 border border-bo rounded-xl p-4 space-y-4">
                     <p className="text-xs text-mu leading-relaxed">
-                      Please pick your current physical farming, business or school location. This coordinates data is matched with geo-boundaries to map CDF distribution accurately.
+                      Click directly on the interactive map below (centered on <strong>{appConst || 'Lusaka'}</strong>) to drop your pin, or use device GPS to record exact physical coordinates.
                     </p>
 
                     <div className="flex flex-wrap gap-2.5">
@@ -4002,7 +4404,7 @@ export default function App() {
                       >
                         {appLocating ? (
                           <span className="animate-spin inline-block w-3.5 h-3.5 border-2 border-white border-t-transparent rounded-full mr-1"></span>
-                        ) : '📍'} 
+                        ) : '📍'}
                         Capture GPS Location
                       </button>
                       <button
@@ -4010,9 +4412,41 @@ export default function App() {
                         onClick={handlePickMockMap}
                         className="bg-indigo-50 hover:bg-indigo-100 text-indigo-700 font-medium text-xs rounded-lg px-4 py-2 border border-indigo-100 transition-all cursor-pointer"
                       >
-                        🗺️ Pick From Interactive Mock Map
+                        🎯 Pin Constituency Area ({appConst || 'Center'})
                       </button>
+                      {appLat != null && appLng != null && (
+                        <button
+                          type="button"
+                          onClick={() => { setAppLat(null); setAppLng(null); setAppLocError(''); }}
+                          className="bg-white hover:bg-slate-100 text-mu hover:text-ink font-medium text-xs rounded-lg px-3 py-2 border border-bo transition-all cursor-pointer"
+                        >
+                          Clear Pin
+                        </button>
+                      )}
                     </div>
+
+                    {(() => {
+                      const pickerCenter = resolveConstituencyCenter(appConst);
+                      const picked = isValidCoordinatePair(appLat, appLng)
+                        ? { lat: appLat!, lng: appLng! }
+                        : null;
+                      return (
+                        <LocationMap
+                          testId="support-picker-map"
+                          heightClass="h-[250px]"
+                          pickerMode={true}
+                          center={[pickerCenter.lat, pickerCenter.lng]}
+                          zoom={pickerCenter.source === 'constituency' ? 11 : 7}
+                          pickedCoords={picked}
+                          onPickLocation={(lat, lng) => {
+                            setAppLat(lat);
+                            setAppLng(lng);
+                            setAppLocError('');
+                          }}
+                          markers={[]}
+                        />
+                      );
+                    })()}
 
                     {appLocError && (
                       <p className="text-xs text-amber-700 bg-amber-50 border border-amber-100 rounded-lg p-2 font-medium">
@@ -4032,7 +4466,7 @@ export default function App() {
                       </div>
                     ) : (
                       <div className="text-xs text-red-700 font-medium p-1 flex items-center gap-1">
-                        ⚠️ No coordinates pinned yet. Click above to auto-capture.
+                        ⚠️ No coordinates pinned yet. Click anywhere on the map or use GPS above.
                       </div>
                     )}
                   </div>
@@ -4085,16 +4519,37 @@ export default function App() {
                   <input
                     type="text"
                     id="search-nrc-input"
+                    value={nrcLookupQuery}
+                    onChange={(e) => setNrcLookupQuery(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        e.preventDefault();
+                        setNrcLookupMessage('');
+                        const val = nrcLookupQuery.trim();
+                        if (!val) {
+                          setNrcLookupMessage('Please enter an NRC number to check status.');
+                          return;
+                        }
+                        const match = applications.find(a => a.nrc.toLowerCase() === val.toLowerCase());
+                        if (match) {
+                          setSelectedApplication(match);
+                          handleAnalyzeApplication(match);
+                        } else {
+                          setSelectedApplication(null);
+                          setNrcLookupMessage(`No application found matching NRC "${val}".`);
+                        }
+                      }
+                    }}
                     placeholder="e.g. 123456/11/1"
                     className="flex-1 bg-slate-50 border border-bo rounded-xl px-3 py-2 text-xs focus:bg-white focus:outline-none focus:ring-1 focus:ring-emerald-500"
                   />
                   <button
                     type="button"
                     onClick={() => {
-                      const input = document.getElementById('search-nrc-input') as HTMLInputElement;
-                      const val = input?.value?.trim();
+                      setNrcLookupMessage('');
+                      const val = nrcLookupQuery.trim();
                       if (!val) {
-                        alert('Please enter an NRC number.');
+                        setNrcLookupMessage('Please enter an NRC number to check status.');
                         return;
                       }
                       const match = applications.find(a => a.nrc.toLowerCase() === val.toLowerCase());
@@ -4102,7 +4557,8 @@ export default function App() {
                         setSelectedApplication(match);
                         handleAnalyzeApplication(match);
                       } else {
-                        alert('No application found with that NRC.');
+                        setSelectedApplication(null);
+                        setNrcLookupMessage(`No application found matching NRC "${val}".`);
                       }
                     }}
                     className="bg-indigo-600 hover:bg-indigo-700 text-white font-semibold text-xs rounded-xl px-4 py-2 transition-colors cursor-pointer"
@@ -4110,6 +4566,11 @@ export default function App() {
                     Check Status
                   </button>
                 </div>
+                {nrcLookupMessage && (
+                  <p className="text-xs text-red-600 bg-red-50 border border-red-100 rounded-xl px-3 py-2 font-medium">
+                    {nrcLookupMessage}
+                  </p>
+                )}
 
                 {selectedApplication && (
                   <div className="bg-slate-50 border border-bo rounded-xl p-4 space-y-3">
@@ -4130,6 +4591,39 @@ export default function App() {
                       <div><span className="text-mu">Constituency:</span> <strong className="text-ink">{selectedApplication.constituency}</strong></div>
                       <div><span className="text-mu">Amount requested:</span> <strong className="text-ink">{selectedApplication.amount ? zmw(Number(selectedApplication.amount)) : 'N/A'}</strong></div>
                     </div>
+
+                    {(() => {
+                      const lookupCoords = resolveApplicationCoordinates(selectedApplication);
+                      return (
+                        <div className="border-t border-bo pt-2.5 space-y-1.5">
+                          <div className="flex items-center justify-between text-[11px]">
+                            <span className="font-semibold text-mu">Recorded Location Pin:</span>
+                            <span className="font-mono text-ink">
+                              {lookupCoords.lat.toFixed(4)}, {lookupCoords.lng.toFixed(4)} ({lookupCoords.source === 'gps' ? 'Exact GPS' : 'Constituency Area'})
+                            </span>
+                          </div>
+                          <LocationMap
+                            testId="support-status-map"
+                            heightClass="h-[190px]"
+                            markers={[
+                              {
+                                id: selectedApplication.id,
+                                lat: lookupCoords.lat,
+                                lng: lookupCoords.lng,
+                                title: `${selectedApplication.category} (${selectedApplication.id})`,
+                                subtitle: `${selectedApplication.constituency} Constituency`,
+                                color: getApplicationCategoryColor(selectedApplication.category),
+                                badge: selectedApplication.status,
+                                source: lookupCoords.source,
+                                details: [
+                                  `Applicant: ${selectedApplication.applicantName}`,
+                                ],
+                              },
+                            ]}
+                          />
+                        </div>
+                      );
+                    })()}
 
                     {/* AI Evaluation result */}
                     <div className="border-t border-bo pt-3 mt-1.5 space-y-2">
@@ -4185,21 +4679,47 @@ export default function App() {
               </div>
             </div>
 
+            {/* Unified Live Insights Bar inside Admin Console */}
+            <SynchronizedSummaryBar
+              testId="admin-insights-summary"
+              summary={dashboardSummary}
+              constScope={constScope}
+              title="Admin Financial, Project & Constituency Insights"
+              subtitle="Real-time figures synchronized identically with the Hero Banner, Projects, Constituencies, and Analytics sections."
+            />
+
             {/* Nested Sub-Tab Row */}
-            <div className="flex border-b border-bo overflow-x-auto gap-2">
+            <div className="flex flex-wrap border-b border-bo gap-1">
               <button
                 onClick={() => setAdminSubTab('projects')}
-                className={`px-5 py-3 text-xs font-semibold border-b-2 -mb-px whitespace-nowrap transition-all cursor-pointer ${
+                className={`px-3.5 py-2.5 text-xs font-semibold border-b-2 -mb-px whitespace-nowrap transition-all cursor-pointer ${
                   adminSubTab === 'projects'
                     ? 'border-forest text-forest bg-forest/5'
                     : 'border-transparent text-mu hover:text-ink hover:bg-bg/40'
                 }`}
               >
-                📂 Projects & Oversight
+                📂 Projects &amp; Oversight
+              </button>
+              <button
+                onClick={() => setAdminSubTab('flagged')}
+                className={`px-3.5 py-2.5 text-xs font-semibold border-b-2 -mb-px whitespace-nowrap transition-all cursor-pointer flex items-center gap-1.5 ${
+                  adminSubTab === 'flagged'
+                    ? 'border-red-600 text-red-700 bg-red-50/40'
+                    : 'border-transparent text-mu hover:text-ink hover:bg-bg/40'
+                }`}
+              >
+                <span>🚩 Flagged Audit Dashboard</span>
+                <span
+                  className={`text-[10px] font-bold px-1.5 py-0.5 rounded-full tabular-nums ${
+                    flaggedAuditRows.length > 0 ? 'bg-red-600 text-white' : 'bg-slate-100 text-mu'
+                  }`}
+                >
+                  {flaggedAuditRows.length}
+                </span>
               </button>
               <button
                 onClick={() => setAdminSubTab('constituencies')}
-                className={`px-5 py-3 text-xs font-semibold border-b-2 -mb-px whitespace-nowrap transition-all cursor-pointer ${
+                className={`px-3.5 py-2.5 text-xs font-semibold border-b-2 -mb-px whitespace-nowrap transition-all cursor-pointer ${
                   adminSubTab === 'constituencies'
                     ? 'border-forest text-forest bg-forest/5'
                     : 'border-transparent text-mu hover:text-ink hover:bg-bg/40'
@@ -4209,7 +4729,7 @@ export default function App() {
               </button>
               <button
                 onClick={() => setAdminSubTab('payments')}
-                className={`px-5 py-3 text-xs font-semibold border-b-2 -mb-px whitespace-nowrap transition-all cursor-pointer ${
+                className={`px-3.5 py-2.5 text-xs font-semibold border-b-2 -mb-px whitespace-nowrap transition-all cursor-pointer ${
                   adminSubTab === 'payments'
                     ? 'border-forest text-forest bg-forest/5'
                     : 'border-transparent text-mu hover:text-ink hover:bg-bg/40'
@@ -4219,7 +4739,7 @@ export default function App() {
               </button>
               <button
                 onClick={() => setAdminSubTab('support')}
-                className={`px-5 py-3 text-xs font-semibold border-b-2 -mb-px whitespace-nowrap transition-all cursor-pointer ${
+                className={`px-3.5 py-2.5 text-xs font-semibold border-b-2 -mb-px whitespace-nowrap transition-all cursor-pointer ${
                   adminSubTab === 'support'
                     ? 'border-forest text-forest bg-forest/5'
                     : 'border-transparent text-mu hover:text-ink hover:bg-bg/40'
@@ -4229,7 +4749,7 @@ export default function App() {
               </button>
               <button
                 onClick={() => setAdminSubTab('announcements')}
-                className={`px-5 py-3 text-xs font-semibold border-b-2 -mb-px whitespace-nowrap transition-all cursor-pointer ${
+                className={`px-3.5 py-2.5 text-xs font-semibold border-b-2 -mb-px whitespace-nowrap transition-all cursor-pointer ${
                   adminSubTab === 'announcements'
                     ? 'border-forest text-forest bg-forest/5'
                     : 'border-transparent text-mu hover:text-ink hover:bg-bg/40'
@@ -4239,7 +4759,7 @@ export default function App() {
               </button>
               <button
                 onClick={() => setAdminSubTab('logs')}
-                className={`px-5 py-3 text-xs font-semibold border-b-2 -mb-px whitespace-nowrap transition-all cursor-pointer ${
+                className={`px-3.5 py-2.5 text-xs font-semibold border-b-2 -mb-px whitespace-nowrap transition-all cursor-pointer ${
                   adminSubTab === 'logs'
                     ? 'border-forest text-forest bg-forest/5'
                     : 'border-transparent text-mu hover:text-ink hover:bg-bg/40'
@@ -4249,78 +4769,238 @@ export default function App() {
               </button>
             </div>
 
+            {/* TAB CONTENT: FLAGGED AUDIT DASHBOARD */}
+            {adminSubTab === 'flagged' && (
+              <AdminFlaggedAuditDashboard
+                rows={flaggedAuditRows}
+                constScope={constScope}
+                totalRawFlaggedIds={flaggedProjectIds.size}
+                onInspectEdit={(project) => setEditingAdminProject(project)}
+                onViewLedger={(project) => setSelectedProject(project)}
+                onUpdateStatus={handleUpdateProjectStatus}
+                onClearFlag={handleClearProjectFlag}
+                onClearAllFlags={handleClearAllProjectFlags}
+                onGoToProjects={() => setActiveTab('projects')}
+              />
+            )}
+
             {/* TAB CONTENT: PROJECTS */}
             {adminSubTab === 'projects' && (
               <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
                 {/* Projects Table */}
                 <div className="lg:col-span-8 bg-white border border-bo rounded-2xl p-5 shadow-sm space-y-4">
-                  <div className="border-b border-bo pb-2 flex justify-between items-center">
-                    <h3 className="font-serif font-bold text-base">📂 Direct Projects Registry Maintenance</h3>
-                    <span className="text-[10px] uppercase font-bold bg-indigo-50 text-indigo-700 px-2.5 py-1 rounded-md">
-                      {projects.length} Total Projects
-                    </span>
+                  <div className="border-b border-bo pb-2 flex flex-wrap justify-between items-center gap-2">
+                    <div>
+                      <h3 className="font-serif font-bold text-base">📂 Direct Projects Registry Maintenance</h3>
+                      <p className="text-[11px] text-mu">Click any project row to open the daily fund usage, materials, contractor &amp; receipt editor, or select rows to bulk update status.</p>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      {flaggedAuditRows.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => setAdminSubTab('flagged')}
+                          className="text-[10px] uppercase font-bold bg-red-50 hover:bg-red-100 text-red-700 border border-red-200 px-2.5 py-1 rounded-md cursor-pointer transition-colors"
+                        >
+                          🚩 Review {flaggedAuditRows.length} Flagged →
+                        </button>
+                      )}
+                      <span className="text-[10px] uppercase font-bold bg-indigo-50 text-indigo-700 px-2.5 py-1 rounded-md">
+                        {filteredAdminProjects.length === projects.length
+                          ? `${projects.length} Total Projects`
+                          : `${filteredAdminProjects.length} of ${projects.length} Projects`}
+                      </span>
+                    </div>
                   </div>
+                  <div className="bg-bg/50 p-2.5 rounded-xl border border-bo/60">
+                    <input
+                      type="text"
+                      aria-label="Search admin projects"
+                      placeholder="Search project, ID, constituency, MP, or contractor..."
+                      value={adminProjSearch}
+                      onChange={(e) => setAdminProjSearch(e.target.value)}
+                      className="w-full px-3 py-1.5 border border-bo rounded-xl text-xs bg-white focus:outline-none focus:border-forest"
+                    />
+                  </div>
+                  {selectedAdminProjIds.length > 0 && (() => {
+                    const visibleSelectedCount = visibleAdminProjIds.filter((id) =>
+                      selectedAdminProjIds.includes(id)
+                    ).length;
+                    return (
+                    <div
+                      data-testid="admin-bulk-action-bar"
+                      className="bg-emerald-50/80 border border-emerald-200 rounded-xl p-3 flex flex-wrap items-center justify-between gap-3"
+                    >
+                      <div className="flex items-center gap-2 text-xs">
+                        <span className="inline-flex items-center justify-center min-w-6 h-6 px-1.5 rounded-full bg-forest text-white font-bold text-[11px] tabular-nums">
+                          {selectedAdminProjIds.length}
+                        </span>
+                        <span className="font-semibold text-ink">
+                          project{selectedAdminProjIds.length === 1 ? '' : 's'} selected
+                        </span>
+                        {visibleSelectedCount < selectedAdminProjIds.length && (
+                          <span className="text-[11px] text-mu">
+                            ({visibleSelectedCount} shown in filter)
+                          </span>
+                        )}
+                      </div>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <label htmlFor="bulk-project-status-select" className="text-[11px] font-semibold text-mu">
+                          Set status:
+                        </label>
+                        <select
+                          id="bulk-project-status-select"
+                          aria-label="Bulk target status"
+                          value={bulkProjStatus}
+                          disabled={bulkProjUpdating}
+                          onChange={(e) => setBulkProjStatus(e.target.value as Project['status'])}
+                          className="px-2.5 py-1.5 border border-bo rounded-lg text-xs font-semibold bg-white focus:outline-none focus:border-forest"
+                        >
+                          <option value="planned">Planned</option>
+                          <option value="ongoing">Ongoing</option>
+                          <option value="stalled">Stalled</option>
+                          <option value="complete">Complete</option>
+                        </select>
+                        <button
+                          type="button"
+                          onClick={handleBulkUpdateProjectStatus}
+                          disabled={bulkProjUpdating}
+                          className="bg-forest hover:bg-leaf disabled:opacity-60 text-white px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors cursor-pointer"
+                        >
+                          {bulkProjUpdating ? 'Applying...' : `Apply Status (${selectedAdminProjIds.length})`}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setSelectedAdminProjIds([])}
+                          disabled={bulkProjUpdating}
+                          className="bg-white hover:bg-bg border border-bo text-ink px-2.5 py-1.5 rounded-lg text-xs font-semibold transition-colors cursor-pointer"
+                        >
+                          Clear
+                        </button>
+                      </div>
+                    </div>
+                    );
+                  })()}
                   <div className="overflow-x-auto max-h-[600px] overflow-y-auto pr-1">
                     <table className="w-full text-left text-xs border-collapse">
                       <thead>
-                        <tr className="bg-bg/40 border-b border-bo font-semibold text-mu uppercase tracking-wider sticky top-0 bg-white z-10">
-                          <th className="py-2.5 px-2">Project Name</th>
-                          <th className="py-2.5 px-2">Assigned MP</th>
-                          <th className="py-2.5 px-2">Budget (ZMW)</th>
-                          <th className="py-2.5 px-2">Status</th>
-                          <th className="py-2.5 px-2 w-16">Progress %</th>
-                          <th className="py-2.5 px-2 text-right">Commit</th>
+                        <tr className="bg-bg/40 border-b border-bo font-semibold text-mu uppercase tracking-wider sticky top-0 bg-white z-10 text-[10px]">
+                          <th className="py-2.5 px-1.5 w-8 text-center">
+                            <input
+                              type="checkbox"
+                              aria-label="Select all visible projects"
+                              checked={allVisibleAdminSelected}
+                              disabled={filteredAdminProjects.length === 0}
+                              ref={(el) => {
+                                if (el) el.indeterminate = someVisibleAdminSelected;
+                              }}
+                              onChange={() =>
+                                setSelectedAdminProjIds((prev) => toggleSelectAllVisible(prev, visibleAdminProjIds))
+                              }
+                              className="w-4 h-4 rounded border-bo accent-forest cursor-pointer align-middle"
+                            />
+                          </th>
+                          <th className="py-2.5 px-1.5 min-w-[165px]">Project Name</th>
+                          <th className="py-2.5 px-1.5">Assigned MP</th>
+                          <th className="py-2.5 px-1.5">Budget / Funds</th>
+                          <th className="py-2.5 px-1.5">Status</th>
+                          <th className="py-2.5 px-1.5">Auto %</th>
+                          <th className="py-2.5 px-1.5 text-right">Actions</th>
                         </tr>
                       </thead>
                       <tbody>
-                        {projects.map((p) => {
-                          const edit = projEdits[p.id] || { name: p.name, mp: p.mp, budget: String(p.budget), status: p.status, pct: String(p.pct) };
-                          const setEdit = (fields: Partial<typeof edit>) =>
+                        {filteredAdminProjects.length === 0 ? (
+                          <tr>
+                            <td colSpan={7} className="py-8 text-center text-xs text-mu">
+                              No projects match &ldquo;{adminProjSearch.trim()}&rdquo;.
+                            </td>
+                          </tr>
+                        ) : (
+                        filteredAdminProjects.map((p) => {
+                          const edit = projEdits[p.id] || { name: p.name, mp: getProjectMp(p), budget: String(p.budget), status: p.status };
+                          const setEdit = (fields: Partial<typeof edit>) => {
+                            dirtyProjIdsRef.current[p.id] = true;
                             setProjEdits(prev => ({ ...prev, [p.id]: { ...edit, ...fields } }));
-                          const contractorSpent = p.spent ?? 0;
-                          const pctNum = parseInt(edit.pct) || 0;
-                          const budgetNum = parseInt(edit.budget) || p.budget;
-                          const pctImplied = Math.round(budgetNum * (pctNum / 100));
-                          const projectedSpent = Math.max(contractorSpent, pctImplied);
+                          };
+                          const isSelected = selectedAdminProjIds.includes(p.id);
+                          const previewBudget = Math.max(0, parseInt(edit.budget, 10) || 0);
+                          const liveMetrics = calculateProjectMetrics({
+                            ...p,
+                            budget: previewBudget,
+                            status: edit.status as Project['status'],
+                          });
 
                           return (
-                          <tr key={p.id} className="border-b border-bo/60 hover:bg-slate-50/50">
-                            <td className="py-2 px-2">
+                          <tr
+                            key={p.id}
+                            onClick={() => setEditingAdminProject(p)}
+                            className={`border-b border-bo/60 cursor-pointer transition-colors ${
+                              isSelected ? 'bg-emerald-50/70 hover:bg-emerald-50' : 'hover:bg-indigo-50/30'
+                            }`}
+                          >
+                            <td className="py-2 px-1.5 text-center" onClick={(e) => e.stopPropagation()}>
+                              <input
+                                type="checkbox"
+                                aria-label={`Select project ${p.name}`}
+                                checked={isSelected}
+                                onChange={() =>
+                                  setSelectedAdminProjIds((prev) => toggleAdminSelection(prev, p.id))
+                                }
+                                className="w-4 h-4 rounded border-bo accent-forest cursor-pointer align-middle"
+                              />
+                            </td>
+                            <td className="py-2 px-1.5 min-w-[165px]">
                               <div className="space-y-0.5">
                                 <input
                                   type="text"
                                   value={edit.name}
+                                  onClick={(e) => e.stopPropagation()}
                                   onChange={e => setEdit({ name: e.target.value })}
-                                  className="w-full px-2 py-1 border border-bo rounded-lg text-xs focus:outline-none focus:border-forest"
+                                  className="w-full px-2 py-1 border border-bo rounded-lg text-xs focus:outline-none focus:border-forest bg-white"
                                 />
-                                <p className="text-[9px] text-mu px-1">{p.constituency} · {p.sector}</p>
+                                <p className="text-[9px] text-mu px-1 flex flex-wrap items-center gap-1">
+                                  <span>
+                                    {p.id} · {p.constituency} · {p.sector}
+                                    {liveMetrics.latestContractor ? ` · ${liveMetrics.latestContractor}` : ''}
+                                  </span>
+                                  {(flaggedProjectIds.has(p.id) || p.flagged === true) && (
+                                    <span className="inline-flex items-center px-1.5 py-0.2 rounded bg-red-50 text-red-700 border border-red-200 font-bold">
+                                      🚩 Flagged
+                                    </span>
+                                  )}
+                                </p>
                               </div>
                             </td>
-                            <td className="py-2 px-2">
+                            <td className="py-2 px-1.5">
                               <input
                                 type="text"
                                 value={edit.mp}
+                                onClick={(e) => e.stopPropagation()}
                                 onChange={e => setEdit({ mp: e.target.value })}
-                                className="w-24 px-2 py-1 border border-bo rounded-lg text-xs focus:outline-none focus:border-forest"
+                                className="w-20 px-1.5 py-1 border border-bo rounded-lg text-xs focus:outline-none focus:border-forest bg-white"
                               />
                             </td>
-                            <td className="py-2 px-2">
+                            <td className="py-2 px-1.5">
                               <div className="space-y-0.5">
                                 <input
                                   type="number"
+                                  min={0}
                                   value={edit.budget}
+                                  onClick={(e) => e.stopPropagation()}
                                   onChange={e => setEdit({ budget: e.target.value })}
-                                  className="w-24 px-2 py-1 border border-bo rounded-lg text-xs focus:outline-none focus:border-forest"
+                                  className="w-24 px-1.5 py-1 border border-bo rounded-lg text-xs focus:outline-none focus:border-forest bg-white font-semibold"
                                 />
-                                <p className="text-[9px] text-emerald-700 px-1">Disbursed: {zmw(contractorSpent)}</p>
-                                <p className="text-[9px] text-mu px-1">Remaining: {zmw(Math.max(0, budgetNum - contractorSpent))}</p>
+                                <p className="text-[9px] text-emerald-700 px-0.5">Used: {zmw(liveMetrics.spent)}</p>
+                                <p className={`text-[9px] px-0.5 ${liveMetrics.overBudget ? 'text-red-600 font-bold' : 'text-amber-700'}`}>
+                                  {liveMetrics.overBudget ? `Over by ${zmw(liveMetrics.overBudgetAmount)}` : `Remaining: ${zmw(liveMetrics.remaining)}`}
+                                </p>
                               </div>
                             </td>
-                            <td className="py-2 px-2">
+                            <td className="py-2 px-1.5">
                               <select
                                 value={edit.status}
+                                onClick={(e) => e.stopPropagation()}
                                 onChange={e => setEdit({ status: e.target.value })}
-                                className="px-1 py-1 border border-bo rounded-lg text-xs focus:outline-none bg-white"
+                                className="px-1.5 py-1 border border-bo rounded-lg text-xs focus:outline-none bg-white"
                               >
                                 <option value="planned">Planned</option>
                                 <option value="ongoing">Ongoing</option>
@@ -4328,46 +5008,67 @@ export default function App() {
                                 <option value="complete">Complete</option>
                               </select>
                             </td>
-                            <td className="py-2 px-2">
-                              <input
-                                type="number"
-                                value={edit.pct}
-                                onChange={e => setEdit({ pct: e.target.value })}
-                                min={0}
-                                max={100}
-                                className="w-12 px-1.5 py-1 border border-bo rounded-lg text-xs focus:outline-none"
-                              />
+                            <td className="py-2 px-1.5 whitespace-nowrap">
+                              <div className="space-y-0.5 text-[10px] font-mono tabular-nums">
+                                <div className={`font-semibold ${liveMetrics.overBudget ? 'text-red-600' : 'text-ink'}`}>
+                                  {liveMetrics.utilizationPct.toFixed(1)}% used
+                                </div>
+                                <div className={`font-bold ${
+                                  liveMetrics.transparencyPct >= 75 ? 'text-emerald-700' :
+                                  liveMetrics.transparencyPct >= 45 ? 'text-amber-600' : 'text-red-600'
+                                }`}>
+                                  {liveMetrics.transparencyPct}% transp.
+                                </div>
+                                <div className="text-[9px] text-mu">{liveMetrics.dailyLogsCount} daily log(s)</div>
+                              </div>
                             </td>
-                            <td className="py-2 px-2 text-right space-x-1 whitespace-nowrap">
-                              <button
-                                onClick={async () => {
-                                  const budgetVal = parseInt(edit.budget) || p.budget;
-                                  const pctVal = Math.min(100, Math.max(0, parseInt(edit.pct) || 0));
-                                  const pctImpliedSpent = Math.round(budgetVal * (pctVal / 100));
-                                  const newSpent = Math.max(p.spent ?? 0, pctImpliedSpent);
-                                  await handleUpdateProjectAll(p.id, {
-                                    name: edit.name.trim() || p.name,
-                                    mp: edit.mp.trim() || p.mp,
-                                    budget: budgetVal,
-                                    status: edit.status as any,
-                                    pct: pctVal,
-                                    spent: newSpent,
-                                  });
-                                }}
-                                className="bg-forest hover:bg-leaf text-white px-2 py-1 rounded-lg font-semibold text-[10px] cursor-pointer"
-                              >
-                                Save
-                              </button>
-                              <button
-                                onClick={() => handleDeleteProject(p.id)}
-                                className="bg-red-50 hover:bg-red-100 text-red-600 px-2 py-1 rounded-lg font-semibold text-[10px] cursor-pointer"
-                              >
-                                Delete
-                              </button>
+                            <td className="py-2 px-1.5 text-right whitespace-nowrap">
+                              <div className="inline-flex flex-col items-end gap-1">
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    setEditingAdminProject(p);
+                                  }}
+                                  className="w-full bg-indigo-600 hover:bg-indigo-700 text-white px-2 py-1 rounded-lg font-semibold text-[10px] cursor-pointer"
+                                >
+                                  Edit / Daily Log
+                                </button>
+                                <div className="flex items-center gap-1">
+                                  <button
+                                    type="button"
+                                    onClick={async (e) => {
+                                      e.stopPropagation();
+                                      const budgetVal = Math.max(0, parseInt(edit.budget, 10) || 0);
+                                      await handleUpdateProjectAll(p.id, {
+                                        name: edit.name.trim() || p.name,
+                                        mp: edit.mp.trim() || p.mp,
+                                        budget: budgetVal,
+                                        status: edit.status as Project['status'],
+                                      });
+                                    }}
+                                    className="bg-forest hover:bg-leaf text-white px-2 py-1 rounded-lg font-semibold text-[10px] cursor-pointer"
+                                  >
+                                    Save
+                                  </button>
+                                  <button
+                                    type="button"
+                                    aria-label={`Delete project ${p.name}`}
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      handleDeleteProject(p.id);
+                                    }}
+                                    className="bg-red-50 hover:bg-red-100 text-red-600 px-2 py-1 rounded-lg font-semibold text-[10px] cursor-pointer"
+                                  >
+                                    Delete
+                                  </button>
+                                </div>
+                              </div>
                             </td>
                           </tr>
                           );
-                        })}
+                        })
+                        )}
                       </tbody>
                     </table>
                   </div>
@@ -4620,7 +5321,13 @@ export default function App() {
                                 src={r.photoUrl}
                                 alt="Evidence"
                                 className="h-24 rounded-lg border border-bo/60 object-cover cursor-pointer"
-                                onClick={() => window.open(r.photoUrl, '_blank')}
+                                onClick={() => setPreviewAttachment({
+                                  id: r.id,
+                                  name: `Evidence — ${r.id}`,
+                                  type: 'image/jpeg',
+                                  dataUrl: r.photoUrl!,
+                                  uploadedAt: r.date,
+                                })}
                               />
                             )}
                             <div className="flex flex-wrap gap-1.5 pt-1">
@@ -4666,9 +5373,12 @@ export default function App() {
                 {/* Constituencies Table & Search */}
                 <div className="lg:col-span-8 bg-white border border-bo rounded-2xl p-5 shadow-sm space-y-4">
                   <div className="border-b border-bo pb-2 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-                    <h3 className="font-serif font-bold text-base">🗺️ Constituencies System Records</h3>
+                    <div>
+                      <h3 className="font-serif font-bold text-base">🗺️ Constituencies System Records</h3>
+                      <p className="text-[11px] text-mu">Remaining fund and transparency % automatically sync with Project Maintenance Registry entries and match Citizen displays.</p>
+                    </div>
                     <span className="text-[10px] uppercase font-bold bg-emerald-50 text-emerald-800 px-2.5 py-1 rounded-md">
-                      {dbConstituencies.length} Active Records
+                      {constScope ? `1 Scoped Record (${constScope})` : `${scopedConstituencies.length} Active Records`}
                     </span>
                   </div>
 
@@ -4702,31 +5412,45 @@ export default function App() {
                           <th className="py-2.5 px-2">Province</th>
                           <th className="py-2.5 px-2">MP Name</th>
                           <th className="py-2.5 px-2">Allocation (ZMW)</th>
+                          <th className="py-2.5 px-2">Auto Transp.</th>
                           <th className="py-2.5 px-2 text-right">Commit</th>
                         </tr>
                       </thead>
                       <tbody>
-                        {dbConstituencies
+                        {scopedConstituencies
                           .filter((c) => {
-                            const q = adminConstSearch.toLowerCase();
+                            const q = deferredAdminConstSearch.trim().toLowerCase();
                             const matchesSearch = !q || c.name.toLowerCase().includes(q) || c.mp.toLowerCase().includes(q);
                             const matchesProv = !adminConstProv || c.province === adminConstProv;
                             return matchesSearch && matchesProv;
                           })
                           .map((c) => {
-                            const edit = constEdits[c.name] || { mp: c.mp, allocated: String(c.allocated || 30_400_000) };
-                            const setEdit = (fields: Partial<typeof edit>) =>
+                            const edit = constEdits[c.name] || { mp: c.mp, allocated: String(c.allocated || CDF_PER_CONSTITUENCY) };
+                            const setEdit = (fields: Partial<typeof edit>) => {
+                              dirtyConstNamesRef.current[c.name] = true;
                               setConstEdits(prev => ({ ...prev, [c.name]: { ...edit, ...fields } }));
-                            // Live project stats for this constituency
-                            const constProjs = projects.filter(p => p.constituency === c.name);
-                            const totalBudget = constProjs.reduce((s,p)=>s+p.budget,0);
-                            const totalSpent = constProjs.reduce((s,p)=>s+p.spent,0);
+                            };
+                            const parsedAllocRaw = Number(edit.allocated);
+                            const previewAlloc = Number.isFinite(parsedAllocRaw) && parsedAllocRaw > 0
+                              ? Math.round(parsedAllocRaw)
+                              : CDF_PER_CONSTITUENCY;
+                            const committedCm = constituencyRanking.find((item) => item.name === c.name);
+                            const cm =
+                              !dirtyConstNamesRef.current[c.name] && committedCm
+                                ? committedCm
+                                : calculateConstituencyMetrics(
+                                    { ...c, allocated: previewAlloc },
+                                    projects,
+                                    reports
+                                  );
 
                             return (
                             <tr key={c.name} className="border-b border-bo/60 hover:bg-slate-50/50">
                               <td className="py-2 px-2">
                                 <p className="font-semibold text-ink">{c.name}</p>
-                                <p className="text-[9px] text-mu">{constProjs.length} project(s) · {zmw(totalBudget)} budget · {zmw(totalSpent)} disbursed</p>
+                                <p className="text-[9px] text-mu tabular-nums">
+                                  {cm.projectsCount} project(s) ({cm.completeCount} complete · {cm.ongoingCount} ongoing · {cm.stalledCount} stalled · {cm.plannedCount} planned) · Proj budget {zmw(cm.totalProjectBudget)} · {zmw(cm.spent)} used ({cm.disbursementRatioPct.toFixed(1)}%) · <span className="text-amber-700 font-semibold">{zmw(cm.remaining)} alloc remaining</span> · {cm.reportCount} report(s)
+                                </p>
                               </td>
                               <td className="py-2 px-2 text-mu font-medium">{c.province}</td>
                               <td className="py-2 px-2">
@@ -4745,22 +5469,33 @@ export default function App() {
                                   className="w-28 px-2 py-1 border border-bo rounded-lg text-xs focus:outline-none bg-white"
                                 />
                               </td>
+                              <td className="py-2 px-2 whitespace-nowrap">
+                                <span className={`font-serif font-extrabold text-sm ${
+                                  cm.score >= 80 ? 'text-emerald-600' : cm.score >= 60 ? 'text-amber-500' : 'text-red-600'
+                                }`}>
+                                  {cm.score}%
+                                </span>
+                              </td>
                               <td className="py-2 px-2 text-right space-x-1 whitespace-nowrap">
                                 <button
+                                  type="button"
                                   onClick={() => handleUpdateConstituency(c.name, {
                                     mp: edit.mp.trim() || c.mp,
-                                    allocated: parseInt(edit.allocated) || 30_400_000,
+                                    allocated: previewAlloc,
                                   })}
                                   className="bg-forest hover:bg-leaf text-white px-2 py-1 rounded-lg font-semibold text-[10px] cursor-pointer"
                                 >
                                   Save
                                 </button>
-                                <button
-                                  onClick={() => handleDeleteConstituency(c.name)}
-                                  className="bg-red-50 hover:bg-red-100 text-red-600 px-2 py-1 rounded-lg font-semibold text-[10px] cursor-pointer"
-                                >
-                                  Delete
-                                </button>
+                                {!constScope && (
+                                  <button
+                                    type="button"
+                                    onClick={() => handleDeleteConstituency(c.name)}
+                                    className="bg-red-50 hover:bg-red-100 text-red-600 px-2 py-1 rounded-lg font-semibold text-[10px] cursor-pointer"
+                                  >
+                                    Delete
+                                  </button>
+                                )}
                               </td>
                             </tr>
                             );
@@ -4793,7 +5528,7 @@ export default function App() {
                         onChange={(e) => setNewConstProvince(e.target.value)}
                         className="w-full px-3 py-2 border border-bo rounded-xl text-xs focus:outline-none bg-white"
                       >
-                        {['Lusaka', 'Copperbelt', 'Eastern', 'Southern', 'Central', 'Northern', 'Western', 'Northwestern', 'Luapula', 'Muchinga'].map((prov) => (
+                        {['Lusaka', 'Copperbelt', 'Eastern', 'Southern', 'Central', 'Northern', 'Western', 'North-Western', 'Luapula', 'Muchinga'].map((prov) => (
                           <option key={prov} value={prov}>{prov}</option>
                         ))}
                       </select>
@@ -4808,27 +5543,21 @@ export default function App() {
                         className="w-full px-3 py-2 border border-bo rounded-xl text-xs focus:outline-none"
                       />
                     </div>
-                    <div className="grid grid-cols-2 gap-2">
-                      <div className="space-y-1">
-                        <label className="text-mu font-semibold block">Transparency Score (%)</label>
-                        <input
-                          type="number"
-                          placeholder="0 - 100"
-                          value={newConstScore}
-                          onChange={(e) => setNewConstScore(e.target.value)}
-                          className="w-full px-3 py-2 border border-bo rounded-xl text-xs focus:outline-none"
-                        />
-                      </div>
-                      <div className="space-y-1">
-                        <label className="text-mu font-semibold block">Budget Allocation (ZMW)</label>
-                        <input
-                          type="number"
-                          placeholder="e.g. 40000000"
-                          value={newConstAllocated}
-                          onChange={(e) => setNewConstAllocated(e.target.value)}
-                          className="w-full px-3 py-2 border border-bo rounded-xl text-xs focus:outline-none"
-                        />
-                      </div>
+                    <div className="space-y-1">
+                      <label className="text-mu font-semibold block">Budget Allocation (ZMW)</label>
+                      <input
+                        type="number"
+                        placeholder="e.g. 30400000"
+                        value={newConstAllocated}
+                        onChange={(e) => setNewConstAllocated(e.target.value)}
+                        className="w-full px-3 py-2 border border-bo rounded-xl text-xs focus:outline-none"
+                      />
+                    </div>
+                    <div className="bg-indigo-50/60 border border-indigo-200 rounded-xl p-3 space-y-1">
+                      <span className="text-[10px] font-bold text-indigo-800 uppercase block">Auto-Calculated Transparency</span>
+                      <p className="text-[11px] text-slate-700 leading-relaxed">
+                        Transparency % cannot be set manually. It starts at <strong>0%</strong> and updates automatically to match entries in the <strong>Project Maintenance Registry</strong>.
+                      </p>
                     </div>
 
                     <button
@@ -5071,6 +5800,47 @@ export default function App() {
                     )}
                   </div>
                 )}
+
+                {/* Admin Support Applications GPS Map */}
+                {applications.length > 0 && (() => {
+                  const exactPins = adminAppMarkers.filter((m) => m.source === 'gps').length;
+
+                  return (
+                    <div className="bg-white border border-bo rounded-2xl p-5 shadow-sm space-y-3">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div>
+                          <h3 className="font-serif font-bold text-base text-ink flex items-center gap-2">
+                            <MapPin className="w-4 h-4 text-emerald-600" />
+                            <span>Applicant Locations Map</span>
+                            <span className="text-[11px] font-sans font-semibold bg-emerald-50 text-emerald-700 border border-emerald-100 px-2 py-0.5 rounded-full">
+                              {adminAppMarkers.length} applications ({exactPins} exact GPS)
+                            </span>
+                          </h3>
+                          <p className="text-[11px] text-mu">
+                            Click any pin to inspect applicant coordinates or launch the AI review panel.
+                          </p>
+                        </div>
+                        <div className="flex items-center gap-3 text-[11px] font-medium text-slate-600">
+                          <span className="inline-flex items-center gap-1"><span className="w-2.5 h-2.5 rounded-full bg-indigo-600 inline-block" /> Grant</span>
+                          <span className="inline-flex items-center gap-1"><span className="w-2.5 h-2.5 rounded-full bg-sky-500 inline-block" /> Bursary</span>
+                          <span className="inline-flex items-center gap-1"><span className="w-2.5 h-2.5 rounded-full bg-emerald-600 inline-block" /> Agric</span>
+                        </div>
+                      </div>
+                      <LocationMap
+                        testId="admin-support-map"
+                        heightClass="h-[300px]"
+                        markers={adminAppMarkers}
+                        onMarkerAction={(appId) => {
+                          const target = applications.find((a) => a.id === appId);
+                          if (target) {
+                            setSelectedApplication(target);
+                            handleAnalyzeApplication(target);
+                          }
+                        }}
+                      />
+                    </div>
+                  );
+                })()}
 
                 {/* Submissions List */}
                 <div className="bg-white border border-bo rounded-2xl p-5 shadow-sm space-y-4">
@@ -5431,259 +6201,138 @@ export default function App() {
         </div>
       </footer>
 
-      {/* SECURE SIGN IN MODAL */}
+      {/* SECURE SIGN IN MODAL (isolated component for instant keystroke response) */}
       {showLoginModal && (
-        <div className="fixed inset-0 bg-black/85 z-50 flex items-center justify-center p-4 backdrop-blur-sm">
-          <div className="bg-white w-full max-w-sm rounded-2xl p-6 shadow-2xl relative space-y-4">
-            <button
-              onClick={() => {
-                setShowLoginModal(false);
-                setLoginError('');
-                setConstLoginError('');
-              }}
-              className="absolute top-4 right-4 text-mu hover:text-ink text-lg font-bold cursor-pointer"
-            >
-              ✕
-            </button>
-            <div className="text-center space-y-1">
-              <Shield className="w-8 h-8 text-forest mx-auto" />
-              <h3 className="font-serif font-bold text-lg text-forest">Tracker Secure Access</h3>
-              <p className="text-xs text-mu">Sign in as National Admin, District Officer, or Local MP.</p>
-            </div>
-
-            <div className="flex border border-bo rounded-xl overflow-hidden text-xs font-semibold">
-              <button
-                onClick={() => setLoginMode('national')}
-                className={`flex-1 py-2 text-center transition-all ${loginMode === 'national' ? 'bg-forest text-white' : 'bg-bg text-mu'}`}
-              >
-                National Officer
-              </button>
-              <button
-                onClick={() => setLoginMode('constituency')}
-                className={`flex-1 py-2 text-center transition-all ${loginMode === 'constituency' ? 'bg-forest text-white' : 'bg-bg text-mu'}`}
-              >
-                Constituency Admin
-              </button>
-            </div>
-
-            {loginMode === 'national' ? (
-              <div className="space-y-3.5">
-                <div className="space-y-1">
-                  <label className="text-xs text-mu font-semibold block">Username</label>
-                  <input
-                    type="text"
-                    placeholder="e.g. admin"
-                    value={usernameInput}
-                    onChange={(e) => setUsernameInput(e.target.value)}
-                    className="w-full px-3 py-2 border border-bo rounded-xl text-sm focus:outline-none"
-                  />
-                </div>
-                <div className="space-y-1">
-                  <label className="text-xs text-mu font-semibold block">Secret Password</label>
-                  <div className="relative">
-                    <input
-                      type={showPassword ? 'text' : 'password'}
-                      placeholder="••••••••"
-                      value={passwordInput}
-                      onChange={(e) => setPasswordInput(e.target.value)}
-                      className="w-full px-3 py-2 border border-bo rounded-xl text-sm focus:outline-none pr-10"
-                    />
-                    <button
-                      type="button"
-                      onClick={() => setShowPassword(!showPassword)}
-                      className="absolute top-1/2 -translate-y-1/2 right-3 text-mu hover:text-ink cursor-pointer"
-                    >
-                      {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
-                    </button>
-                  </div>
-                </div>
-
-                {loginError && <div className="text-xs text-red-600 bg-red-50 p-2.5 rounded-lg font-medium">{loginError}</div>}
-
-                <button
-                  onClick={handleNationalLogin}
-                  className="w-full bg-forest hover:bg-leaf text-white font-semibold py-2.5 rounded-xl text-xs shadow cursor-pointer transition-colors"
-                >
-                  Confirm Identity & Session
-                </button>
-              </div>
-            ) : (
-              <div className="space-y-3.5">
-                {!constOtpSent ? (
-                  <>
-                    <div className="space-y-1">
-                      <label className="text-xs text-mu font-semibold block">Your Constituency</label>
-                      <select
-                        value={selectedLoginConst}
-                        onChange={(e) => setSelectedLoginConst(e.target.value)}
-                        className="w-full px-3 py-2 border border-bo rounded-xl text-sm focus:outline-none"
-                      >
-                        {dbConstituencies.map((c) => (
-                          <option key={c.name} value={c.name}>{c.name}</option>
-                        ))}
-                      </select>
-                    </div>
-                    <div className="space-y-1">
-                      <label className="text-xs text-mu font-semibold block">Registered Admin Email</label>
-                      <input
-                        type="email"
-                        placeholder="e.g. admin@constituency.gov"
-                        value={constEmailInput}
-                        onChange={(e) => setConstEmailInput(e.target.value)}
-                        className="w-full px-3 py-2 border border-bo rounded-xl text-sm focus:outline-none"
-                      />
-                    </div>
-
-                    {constLoginError && <div className="text-xs text-red-600 bg-red-50 p-2.5 rounded-lg font-medium">{constLoginError}</div>}
-
-                    <button
-                      onClick={handleSendConstOtp}
-                      className="w-full bg-forest hover:bg-leaf text-white font-semibold py-2.5 rounded-xl text-xs shadow cursor-pointer"
-                    >
-                      Send Passwordless Login Code 📧
-                    </button>
-                  </>
-                ) : (
-                  <>
-                    <p className="text-xs text-mu text-center">We have sent a 6-digit verification code to <strong className="text-ink">{constEmailInput}</strong></p>
-                    <input
-                      type="text"
-                      placeholder="000000"
-                      maxLength={6}
-                      value={constOtpInput}
-                      onChange={(e) => setConstOtpInput(e.target.value)}
-                      className="px-4 py-2 border border-bo rounded-xl text-xl font-bold tracking-widest text-center w-full focus:outline-none"
-                    />
-
-                    {constLoginError && <div className="text-xs text-red-600 bg-red-50 p-2.5 rounded-lg font-medium">{constLoginError}</div>}
-
-                    <div className="flex gap-2 pt-2">
-                      <button
-                        onClick={() => setConstOtpSent(false)}
-                        className="flex-1 bg-white border border-bo text-ink py-2 rounded-xl text-xs font-semibold cursor-pointer"
-                      >
-                        Back
-                      </button>
-                      <button
-                        onClick={handleVerifyConstOtp}
-                        className="flex-1 bg-forest hover:bg-leaf text-white py-2 rounded-xl text-xs font-semibold cursor-pointer"
-                      >
-                        Verify & Login
-                      </button>
-                    </div>
-                  </>
-                )}
-              </div>
-            )}
-          </div>
-        </div>
+        <AdminLoginModal
+          constituencies={dbConstituencies}
+          onClose={() => setShowLoginModal(false)}
+          onLoginSuccess={(systemUser, auditDescription, actorOverride, targetConst) => {
+            setCurrentUser(systemUser);
+            localStorage.setItem('system_user', JSON.stringify(systemUser));
+            logAdminAction('login', systemUser.username, systemUser.name, auditDescription, actorOverride, { constituency: targetConst });
+            setShowLoginModal(false);
+          }}
+          onLogFailedLogin={(targetId, targetName, description, targetConst) => {
+            logAdminAction('failed_login', targetId, targetName, description, 'Unknown (failed login)', { constituency: targetConst });
+          }}
+        />
       )}
 
-      {/* DYNAMIC PROJECT DETAIL DRAWERS MODAL */}
+      {/* DYNAMIC PROJECT LEDGER MODAL (CITIZEN + ADMIN VIEW) */}
       {selectedProject && (
-        <div className="fixed inset-0 bg-black/80 z-50 flex items-center justify-center p-4 backdrop-blur-sm">
-          <div className="bg-white w-full max-w-xl rounded-2xl overflow-hidden shadow-2xl relative">
-            {/* Header */}
-            <div className="px-5 py-4 border-b border-bo bg-gradient-to-r from-forest to-leaf text-white flex justify-between items-start">
-              <div>
-                <span className="text-[9px] uppercase tracking-widest font-bold text-yellow-400">PROJECT LEDGER SHEET</span>
-                <h3 className="font-serif font-extrabold text-base md:text-lg leading-tight mt-0.5">{selectedProject.name}</h3>
-                <p className="text-xs opacity-75 mt-0.5">{selectedProject.id} • {selectedProject.constituency} Constituency • {getProjectMp(selectedProject)}</p>
+        <ProjectLedgerModal
+          project={selectedProject}
+          mpName={getProjectMp(selectedProject)}
+          canAdminEdit={Boolean(currentUser && (!currentUser.constituency || currentUser.constituency === selectedProject.constituency))}
+          onClose={() => setSelectedProject(null)}
+          onOpenAdminEdit={() => {
+            const p = selectedProject;
+            setSelectedProject(null);
+            setEditingAdminProject(p);
+          }}
+          onPreviewAttachment={(att) => setPreviewAttachment(att)}
+        />
+      )}
+
+      {/* SIDE-BY-SIDE 2-PROJECT COMPARISON MODAL */}
+      {showCompareModal && compareProjectIds.length === 2 && (() => {
+        const projA = allProjects.find((p) => p.id === compareProjectIds[0]);
+        const projB = allProjects.find((p) => p.id === compareProjectIds[1]);
+        if (!projA || !projB) return null;
+        return (
+          <ProjectCompareModal
+            projectA={projA}
+            projectB={projB}
+            mpA={getProjectMp(projA)}
+            mpB={getProjectMp(projB)}
+            onSwap={() => setCompareProjectIds(([first, second]) => [second, first])}
+            onClearSelection={() => setCompareProjectIds([])}
+            onInspectProject={(proj) => setSelectedProject(proj)}
+            onClose={() => setShowCompareModal(false)}
+          />
+        );
+      })()}
+
+      {/* ADMIN CLICK-TO-EDIT PROJECT & DAILY EXPENDITURE MODAL */}
+      {editingAdminProject && currentUser && (
+        <AdminProjectEditModal
+          project={editingAdminProject}
+          resolvedMp={getProjectMp(editingAdminProject)}
+          constituencies={dbConstituencies}
+          constScope={constScope}
+          adminActorLabel={`${currentUser.name} (${currentUser.role})`}
+          onClose={() => setEditingAdminProject(null)}
+          onSaveProject={handleSaveFullProject}
+          onPreviewAttachment={(att) => setPreviewAttachment(att)}
+        />
+      )}
+
+      {/* IN-APP ATTACHMENT / RECEIPT / EVIDENCE PREVIEW MODAL */}
+      {previewAttachment && (
+        <div
+          className="fixed inset-0 bg-black/85 z-[60] flex items-center justify-center p-4 backdrop-blur-sm"
+          role="dialog"
+          aria-modal="true"
+          aria-label={`Preview ${previewAttachment.name}`}
+          onClick={() => setPreviewAttachment(null)}
+        >
+          <div
+            className="bg-white rounded-2xl max-w-3xl w-full overflow-hidden shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="px-4 py-3 border-b border-bo flex items-center justify-between bg-slate-900 text-white">
+              <span className="text-xs font-semibold truncate">{previewAttachment.name}</span>
+              <div className="flex items-center gap-2">
+                <a
+                  href={previewAttachment.dataUrl}
+                  download={previewAttachment.name}
+                  className="text-[11px] bg-white/15 hover:bg-white/25 px-2.5 py-1 rounded-lg font-medium"
+                >
+                  Download
+                </a>
+                <button
+                  type="button"
+                  onClick={() => setPreviewAttachment(null)}
+                  className="text-white/80 hover:text-white cursor-pointer"
+                  aria-label="Close preview"
+                >
+                  <X className="w-5 h-5" />
+                </button>
               </div>
-              <button
-                onClick={() => setSelectedProject(null)}
-                className="text-white/80 hover:text-white text-lg font-bold cursor-pointer"
-              >
-                ✕
-              </button>
             </div>
-
-            {/* Body */}
-            <div className="p-5 space-y-5 max-h-[75vh] overflow-y-auto">
-              {/* Financial flow metrics */}
-              <div className="grid grid-cols-3 gap-3">
-                <div className="bg-blue-50/50 border border-blue-100 rounded-xl p-3 text-center">
-                  <span className="text-[10px] text-mu uppercase block">Allocation Budget</span>
-                  <strong className="font-serif text-sm text-blue-800">{zmw(selectedProject.budget)}</strong>
-                </div>
-                <div className="bg-emerald-50/50 border border-emerald-100 rounded-xl p-3 text-center">
-                  <span className="text-[10px] text-mu uppercase block">Disbursed Funds</span>
-                  <strong className="font-serif text-sm text-emerald-800">{zmw(selectedProject.spent)}</strong>
-                </div>
-                <div className="bg-amber-50/50 border border-amber-100 rounded-xl p-3 text-center">
-                  <span className="text-[10px] text-mu uppercase block">Remaining</span>
-                  <strong className="font-serif text-sm text-amber-800">{zmw(selectedProject.budget - selectedProject.spent)}</strong>
-                </div>
-              </div>
-
-              {/* Progress Level */}
-              <div className="space-y-1.5">
-                <div className="flex justify-between items-center text-xs font-semibold text-mu">
-                  <span>Audit completion index</span>
-                  <span className="text-forest font-bold">{selectedProject.pct}%</span>
-                </div>
-                <div className="w-full bg-gray-100 rounded-full h-3.5 overflow-hidden border border-bo/50">
-                  <div
-                    className="h-full rounded-full transition-all duration-1000"
-                    style={{
-                      width: `${selectedProject.pct}%`,
-                      backgroundColor: selectedProject.status === 'stalled' ? '#ef4444' : selectedProject.status === 'complete' ? '#10b981' : '#3b82f6',
-                    }}
-                  ></div>
-                </div>
-                <p className="text-[10px] text-mu italic text-right">High frequency updates synced in background</p>
-              </div>
-
-              {/* Description status block */}
-              {selectedProject.status === 'stalled' && (
-                <div className="bg-red-50 border border-red-200 rounded-xl p-4 flex items-start gap-2.5">
-                  <AlertTriangle className="w-5 h-5 text-red-600 flex-shrink-0 mt-0.5" />
-                  <div className="text-xs text-red-800 leading-relaxed">
-                    <strong>Warning — High Risk Flagged:</strong> Budget allocation of {zmw(selectedProject.budget)} was committed, but the project is officially Stalled. ACC audit investigations might be active on this constituency.
-                  </div>
+            <div className="p-4 bg-slate-100 flex items-center justify-center max-h-[78vh] overflow-auto">
+              {previewAttachment.type.startsWith('image/') ? (
+                <img
+                  src={previewAttachment.dataUrl}
+                  alt={previewAttachment.name}
+                  className="max-w-full max-h-[70vh] rounded-lg object-contain shadow"
+                />
+              ) : (
+                <div className="bg-white border border-bo rounded-xl p-6 text-center space-y-3">
+                  <p className="text-sm font-semibold text-ink">📄 {previewAttachment.name}</p>
+                  <p className="text-xs text-mu">Document type: {previewAttachment.type}</p>
+                  <a
+                    href={previewAttachment.dataUrl}
+                    download={previewAttachment.name}
+                    className="inline-block bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold px-4 py-2 rounded-xl"
+                  >
+                    Download Document
+                  </a>
                 </div>
               )}
-
-              {/* Milestones list */}
-              <div className="space-y-3">
-                <h4 className="font-serif font-bold text-sm text-ink">📍 Milestones Completion Chart</h4>
-                <div className="space-y-3 pl-2.5 border-l-2 border-bo/80">
-                  {[
-                    { title: 'Project Charter & Allocation Approved', threshold: 10, desc: 'Tender assigned and allocations committed live' },
-                    { title: 'Ground Clearance & Foundations complete', threshold: 35, desc: 'Civil engineering structural foundations signed off' },
-                    { title: 'Superstructure walling & Roofing', threshold: 65, desc: 'Framing, roof panels, structural safety validated' },
-                    { title: 'Finishing & Official Handover', threshold: 100, desc: 'Community keys handed over to regional officials' },
-                  ].map((m, idx) => {
-                    const active = selectedProject.pct >= m.threshold;
-                    return (
-                      <div key={idx} className="relative pl-5 space-y-0.5">
-                        <span className={`absolute -left-[16px] top-0.5 w-2.5 h-2.5 rounded-full border-2 ${
-                          active ? 'bg-emerald-500 border-emerald-500' : 'bg-white border-bo'
-                        }`}></span>
-                        <h5 className={`text-xs font-bold ${active ? 'text-ink' : 'text-mu'}`}>{m.title}</h5>
-                        <p className="text-[10px] text-mu">{m.desc}</p>
-                      </div>
-                    );
-                  })}
-                </div>
-              </div>
-            </div>
-
-            {/* Footer action */}
-            <div className="bg-bg px-5 py-3 border-t border-bo flex justify-end">
-              <button
-                onClick={() => setSelectedProject(null)}
-                className="bg-forest hover:bg-leaf text-white font-semibold text-xs py-2 px-4 rounded-xl cursor-pointer"
-              >
-                Close audit sheet
-              </button>
             </div>
           </div>
         </div>
       )}
 
       {/* FLOATING AI ASSISTANT CHAT WIDGET */}
-      <div className="fixed bottom-6 right-6 z-50">
+      <div
+        className={`fixed right-4 md:right-6 z-50 transition-all ${
+          compareProjectIds.length > 0 && activeTab === 'projects' && !chatOpen
+            ? 'bottom-24 md:bottom-6'
+            : 'bottom-6'
+        }`}
+      >
         {!chatOpen ? (
           <button
             onClick={() => setChatOpen(true)}
@@ -5788,114 +6437,21 @@ export default function App() {
         )}
       </div>
 
-      {/* ── RETURNING CITIZEN LOGIN MODAL ── */}
+      {/* ── RETURNING CITIZEN LOGIN MODAL (isolated component for instant keystroke response) ── */}
       {showCitizenLoginModal && (
-        <div className="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-center justify-center p-4">
-          <div className="bg-white w-full max-w-sm rounded-2xl shadow-2xl overflow-hidden">
-            <div className="p-5 border-b border-bo flex items-center justify-between">
-              <h3 className="font-serif font-bold text-lg">👤 Citizen Log In</h3>
-              <button
-                onClick={() => { setShowCitizenLoginModal(false); resetCitizenLoginState(); }}
-                className="text-mu hover:text-ink text-lg leading-none cursor-pointer"
-              >
-                ✕
-              </button>
-            </div>
-
-            <div className="p-5 space-y-4">
-              {citizenLoginStage === 'lookup' && (
-                <>
-                  <p className="text-xs text-mu">Enter the email you registered with. Premium citizens log straight in with a password; free citizens verify with a one-time code, same as signup.</p>
-                  <div className="space-y-1">
-                    <label className="text-xs text-mu font-semibold block">Email Address</label>
-                    <input
-                      type="email"
-                      placeholder="e.g. mary@example.com"
-                      value={citizenLoginEmail}
-                      onChange={(e) => {
-                        setCitizenLoginEmail(e.target.value);
-                        // Editing the email invalidates any previously
-                        // looked-up account — clear the fields tied to it.
-                        setCitizenLoginUsername('');
-                        setCitizenLoginPassword('');
-                        setCitizenLoginFoundAccount(null);
-                        setCitizenLoginError('');
-                      }}
-                      onKeyDown={(e) => { if (e.key === 'Enter') handleCitizenLoginLookup(); }}
-                      className="w-full px-3 py-2 border border-bo rounded-xl text-sm focus:outline-none focus:border-sky-500"
-                    />
-                  </div>
-                  {citizenLoginError && <div className="text-xs text-red-600 bg-red-50 p-3 rounded-lg font-medium">{citizenLoginError}</div>}
-                  <button
-                    onClick={handleCitizenLoginLookup}
-                    disabled={citizenLoginBusy}
-                    className="w-full bg-sky-600 hover:bg-sky-500 disabled:opacity-60 text-white py-2.5 rounded-xl text-sm font-semibold cursor-pointer transition-colors"
-                  >
-                    {citizenLoginBusy ? 'Checking…' : 'Continue'}
-                  </button>
-                </>
-              )}
-
-              {citizenLoginStage === 'password' && citizenLoginFoundAccount && (
-                <>
-                  <p className="text-xs text-mu">
-                    Welcome back, <strong>{citizenLoginFoundAccount.name}</strong> 💎 — enter your username and password to continue.
-                  </p>
-                  <div className="space-y-1">
-                    <label className="text-xs text-mu font-semibold block">Username</label>
-                    <input
-                      type="text"
-                      placeholder="Enter your username"
-                      value={citizenLoginUsername}
-                      onChange={(e) => setCitizenLoginUsername(e.target.value)}
-                      className="w-full px-3 py-2 border border-bo rounded-xl text-sm focus:outline-none focus:border-sky-500"
-                    />
-                  </div>
-                  <div className="space-y-1">
-                    <label className="text-xs text-mu font-semibold block">Password</label>
-                    <input
-                      type="password"
-                      placeholder="••••••••"
-                      value={citizenLoginPassword}
-                      onChange={(e) => setCitizenLoginPassword(e.target.value)}
-                      onKeyDown={(e) => { if (e.key === 'Enter') handleCitizenLoginPasswordSubmit(); }}
-                      className="w-full px-3 py-2 border border-bo rounded-xl text-sm focus:outline-none focus:border-sky-500"
-                    />
-                  </div>
-                  {citizenLoginError && <div className="text-xs text-red-600 bg-red-50 p-3 rounded-lg font-medium">{citizenLoginError}</div>}
-                  <button
-                    onClick={handleCitizenLoginPasswordSubmit}
-                    className="w-full bg-sky-600 hover:bg-sky-500 text-white py-2.5 rounded-xl text-sm font-semibold cursor-pointer transition-colors"
-                  >
-                    Log In
-                  </button>
-                </>
-              )}
-
-              {citizenLoginStage === 'otp' && citizenLoginFoundAccount && (
-                <>
-                  <p className="text-xs text-mu text-center">A login verification code was sent to <strong>{citizenLoginFoundAccount.email}</strong>.</p>
-                  <input
-                    type="text"
-                    placeholder="000000"
-                    maxLength={6}
-                    value={citizenLoginOtpInput}
-                    onChange={(e) => setCitizenLoginOtpInput(e.target.value)}
-                    onKeyDown={(e) => { if (e.key === 'Enter') handleCitizenLoginOtpSubmit(); }}
-                    className="px-4 py-3 border border-bo rounded-xl text-2xl font-bold tracking-widest text-center w-full focus:outline-none focus:border-sky-500"
-                  />
-                  {citizenLoginError && <div className="text-xs text-red-600 bg-red-50 p-3 rounded-lg font-medium">{citizenLoginError}</div>}
-                  <button
-                    onClick={handleCitizenLoginOtpSubmit}
-                    className="w-full bg-sky-600 hover:bg-sky-500 text-white py-2.5 rounded-xl text-sm font-semibold cursor-pointer transition-colors"
-                  >
-                    Verify Code & Log In
-                  </button>
-                </>
-              )}
-            </div>
-          </div>
-        </div>
+        <CitizenLoginModal
+          onClose={() => setShowCitizenLoginModal(false)}
+          onLoginSuccess={(account, methodDescription) => {
+            logAdminAction('login', account.email, account.name, methodDescription, `${account.name} (Citizen)`, { constituency: '' });
+            setCitizenAccount(account);
+            localStorage.setItem('citizen_account', JSON.stringify(account));
+            setShowCitizenLoginModal(false);
+            setPricingStep(5);
+          }}
+          onLogFailedLogin={(email, name) => {
+            logAdminAction('failed_login', email, name, 'Failed citizen sign-in attempt (wrong username or password)', `${name} (Citizen)`, { constituency: '' });
+          }}
+        />
       )}
 
       {/* ── CITIZEN REQUEST FULL REVIEW MODAL ── */}

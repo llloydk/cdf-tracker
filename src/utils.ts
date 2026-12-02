@@ -1,4 +1,5 @@
 import { Project } from './types';
+import { calculateProjectMetrics } from './lib/cdfCalculations';
 
 // Currency formatter
 export function zmw(v: number): string {
@@ -129,11 +130,26 @@ export async function hashPassword(pw: string): Promise<string> {
   return result;
 }
 
-// Export data to CSV
-export function expCSV(projects: Project[]) {
-  const rows = [['ID', 'Project', 'Constituency', 'Province', 'Sector', 'Budget', 'Spent', '%', 'Status', 'MP']];
+// Export data to CSV (synchronized with live calculateProjectMetrics and MP registry)
+export function expCSV(projects: Project[], resolveMp?: (p: Project) => string) {
+  const rows = [['ID', 'Project', 'Constituency', 'Province', 'Sector', 'Budget', 'Spent', 'Remaining', '% Used', 'Transparency %', 'Status', 'MP']];
   projects.forEach((p) => {
-    rows.push([p.id, p.name, p.constituency, p.province, p.sector, p.budget.toString(), p.spent.toString(), p.pct + '%', p.status, p.mp]);
+    const m = calculateProjectMetrics(p);
+    const mpName = resolveMp ? resolveMp(p) : p.mp;
+    rows.push([
+      p.id,
+      p.name,
+      p.constituency,
+      p.province,
+      p.sector,
+      m.budget.toString(),
+      m.spent.toString(),
+      m.remaining.toString(),
+      m.utilizationPct.toFixed(1) + '%',
+      m.transparencyPct + '%',
+      p.status,
+      mpName,
+    ]);
   });
   dlCSV(rows, 'cdf-projects.csv');
 }

@@ -8,4 +8,7 @@
 // Set VITE_API_BASE_URL in a .env.production file before running
 // `npm run build` for the mobile app, e.g.:
 //   VITE_API_BASE_URL=https://your-app-xxxxx.run.app
-export const API_BASE_URL: string = import.meta.env.VITE_API_BASE_URL || '';
+const rawBase = (import.meta.env.VITE_API_BASE_URL || '').trim().replace(/\/+$/, '');
+const isPlaceholderBase = !rawBase || rawBase.includes('your-app-xxxxx.run.app');
+export const API_BASE_URL: string = isPlaceholderBase ? '' : rawBase;
+
