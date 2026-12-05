@@ -11,20 +11,6 @@ import {
   writeBatch,
 } from 'firebase/firestore';
 import {
-  BarChart,
-  Bar,
-  XAxis,
-  YAxis,
-  Tooltip,
-  ResponsiveContainer,
-  PieChart,
-  Pie,
-  Cell,
-  ScatterChart,
-  Scatter,
-  ZAxis,
-} from 'recharts';
-import {
   Shield,
   FileText,
   MapPin,
@@ -99,16 +85,16 @@ import {
   sanitizeForFirestore,
   buildCompactAiContext,
 } from './lib/appHelpers';
-
-
-const SECTOR_COLS: Record<string, string> = {
-  Education: '#4f46e5',   /* indigo-600 */
-  Health: '#059669',      /* emerald-600 */
-  Roads: '#f59e0b',       /* amber-500 */
-  Water: '#0ea5e9',       /* sky-500 */
-  Agriculture: '#0d9488', /* teal-600 */
-  Youth: '#7c3aed',       /* violet-600 */
-};
+import { AnalyticsAiStudio } from './components/AnalyticsAiStudio';
+import { AiChatbotWidget, ChatMessage } from './components/AiChatbotWidget';
+import {
+  AnalyticsAnomalyItem,
+  answerChatDeterministically,
+  buildGroundedAiAnalyticsPayload,
+  evaluateApplicationDeterministic,
+  evaluateRequestDeterministic,
+  runDeterministicAnomalyScan,
+} from './lib/aiAnalyticsEngine';
 
 function cleanAuditText(text: string): string {
   if (!text) return '';
@@ -597,33 +583,35 @@ export default function App() {
   const [nrcLookupMessage, setNrcLookupMessage] = useState('');
   const [aiAppAnalysis, setAiAppAnalysis] = useState('');
   const [aiAppAnalysisLoading, setAiAppAnalysisLoading] = useState(false);
+  const [aiAppNotice, setAiAppNotice] = useState<string | null>(null);
 
   // Selected Report / Request Review State (drives the "Review" detail modals)
   const [selectedReport, setSelectedReport] = useState<Report | null>(null);
   const [selectedRequest, setSelectedRequest] = useState<ProjectRequest | null>(null);
   const [reqReviewOpen, setReqReviewOpen] = useState(false);
 
-  // AI Assistant chat widget state — grounded live on projects/reports/requests from Firestore
+  // AI Assistant chat widget state — multi-turn & grounded live on verified registry totals
   const [chatOpen, setChatOpen] = useState(false);
   const [chatInput, setChatInput] = useState('');
   const [chatTyping, setChatTyping] = useState(false);
-  const [chatMessages, setChatMessages] = useState<{ role: 'user' | 'assistant'; text: string }[]>([
-    { role: 'assistant', text: "Hi! I'm the CDF Assistant 🤖. Ask me about any project, report, or request — e.g. \"status of P001\", \"projects in Mandevu\", or \"how many stalled projects\"." },
+  const [chatApiNotice, setChatApiNotice] = useState<string | null>(null);
+  const [chatMessages, setChatMessages] = useState<ChatMessage[]>([
+    {
+      role: 'assistant',
+      text: 'Welcome to the CDF Intelligent Advisor. Ask about national totals, provincial comparisons, a constituency like Bangweulu or Mandevu, any project ID (e.g. P001), or stalled projects.',
+    },
   ]);
 
-  // AI Insights panel state (analytics tab)
-  const [aiInsightsText, setAiInsightsText] = useState('');
-  const [aiInsightsLoading, setAiInsightsLoading] = useState(false);
-  const [aiInsightsFetched, setAiInsightsFetched] = useState(false);
-
-  // AI Request Analyser state (inside the review modal)
+  // AI Request Analyser state (inside the review modal & inline)
   const [aiReqAnalysis, setAiReqAnalysis] = useState('');
   const [aiReqAnalysisLoading, setAiReqAnalysisLoading] = useState(false);
+  const [aiReqNotice, setAiReqNotice] = useState<string | null>(null);
 
   // AI Anomaly detection state (admin panel)
   const [aiAnomalies, setAiAnomalies] = useState('');
+  const [aiAnomalyItems, setAiAnomalyItems] = useState<AnalyticsAnomalyItem[]>([]);
   const [aiAnomaliesLoading, setAiAnomaliesLoading] = useState(false);
-  const [aiAnomaliesFetched, setAiAnomaliesFetched] = useState(false);
+  const [aiAnomaliesNotice, setAiAnomaliesNotice] = useState<string | null>(null);
 
   // Admin Actions state
   const [newProjName, setNewProjName] = useState('');
@@ -1451,48 +1439,64 @@ export default function App() {
     }
   };
 
-  // AI assistant Chat trigger
-  const handleSendChatMessage = async () => {
-    if (!chatInput.trim()) return;
-    const userMsg = { role: 'user' as const, text: chatInput.trim() };
+  // AI assistant multi-turn grounded Chat trigger
+  const handleSendChatMessage = async (overrideText?: string) => {
+    const rawText = typeof overrideText === 'string' ? overrideText : chatInput;
+    if (!rawText.trim()) return;
+    const userMsg: ChatMessage = { role: 'user', text: rawText.trim() };
+    const priorHistory = chatMessages.slice(-10);
     setChatMessages((prev) => [...prev, userMsg]);
-    setChatInput('');
+    if (typeof overrideText !== 'string') setChatInput('');
     setChatTyping(true);
+    setChatApiNotice(null);
+
+    const activeScope = {
+      projects,
+      constituencies: scopedConstituencies,
+      reports,
+      requests,
+      applications,
+      summary: dashboardSummary,
+      constScope,
+    };
 
     try {
-      const compactContext = buildCompactAiContext({
-        projects,
-        reports,
-        requests,
-        applications,
-        constituencies: scopedConstituencies,
-        summary: dashboardSummary,
-      });
+      const compactContext = buildCompactAiContext(activeScope);
+      const analyticsSnapshot = buildGroundedAiAnalyticsPayload(activeScope);
       const response = await fetch(`${API_BASE_URL}/api/gemini/chat`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           message: userMsg.text,
+          history: priorHistory,
           context: compactContext,
+          analyticsSnapshot,
+          uiContext: {
+            activeTab,
+            userRole: currentUser?.role || 'Citizen',
+            constScope,
+          },
         }),
       });
 
-      if (!response.ok) throw new Error(`API request failed (${response.status})`);
-      const data = await response.json();
-      setChatMessages((prev) => [...prev, { role: 'assistant', text: data.text }]);
-    } catch (error) {
-      console.warn('AI Chat error (using local advisor fallback):', error);
-      let text = `I can see we have ${dashboardSummary.projectsCount} total projects across ${dashboardSummary.constituenciesCount} constituency record(s). `;
-      if (userMsg.text.toLowerCase().includes('stalled')) {
-        const stalledList = projects.filter(p => p.status === 'stalled');
-        text += `There are currently ${dashboardSummary.stalledCount} stalled projects, including: ${stalledList.map(p => p.name).join(', ') || 'none'}.`;
-      } else if (userMsg.text.toLowerCase().includes('mandevu')) {
-        const mList = projects.filter(p => p.constituency.toLowerCase() === 'mandevu');
-        text += `In Mandevu constituency, there are ${mList.length} projects, notably: ${mList.map(p => p.name).join(', ') || 'none'}.`;
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok || !data?.text) {
+        setChatApiNotice(
+          data?.error ||
+            `Live Gemini chat unavailable (HTTP ${response.status}). Using verified live registry lookup.`
+        );
+        const verifiedReply = answerChatDeterministically(userMsg.text, activeScope);
+        setChatMessages((prev) => [...prev, { role: 'assistant', text: verifiedReply }]);
       } else {
-        text += `Our synchronized registry shows ${zmw(dashboardSummary.totalDisbursed)} disbursed out of ${zmw(dashboardSummary.totalProjectBudget)} project budgets (${dashboardSummary.disbursementRatioPct.toFixed(1)}% utilization).`;
+        setChatMessages((prev) => [
+          ...prev,
+          { role: 'assistant', text: data.text, model: data.model || 'gemini-4-hydrogen' },
+        ]);
       }
-      setChatMessages((prev) => [...prev, { role: 'assistant', text }]);
+    } catch {
+      setChatApiNotice('Could not reach Gemini chat API. Answered directly from verified live registry.');
+      const verifiedReply = answerChatDeterministically(userMsg.text, activeScope);
+      setChatMessages((prev) => [...prev, { role: 'assistant', text: verifiedReply }]);
     } finally {
       setChatTyping(false);
     }
@@ -1502,62 +1506,48 @@ export default function App() {
   const handleAnalyzeApplication = async (app: Application) => {
     setAiAppAnalysisLoading(true);
     setAiAppAnalysis('');
+    setAiAppNotice(null);
+    const nrcKey = (app.nrc || '').trim().toUpperCase();
+    const duplicateNrcMatches = nrcKey
+      ? applications.filter((a) => (a.nrc || '').trim().toUpperCase() === nrcKey && a.id !== app.id)
+      : [];
+    const constStats =
+      dashboardSummary.constituencyMetrics.find(
+        (c) => normalizeConstituencyKey(c.name) === normalizeConstituencyKey(app.constituency)
+      ) || null;
+
     try {
       const response = await fetch(`${API_BASE_URL}/api/gemini/app-analysis`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ application: app }),
+        body: JSON.stringify({
+          application: app,
+          duplicateNrcMatches: duplicateNrcMatches.map((m) => ({
+            id: m.id,
+            applicantName: m.applicantName,
+            category: m.category,
+            status: m.status,
+            amount: m.amount,
+          })),
+          constituencyStats: constStats,
+        }),
       });
 
-      if (!response.ok) throw new Error(`API request failed (${response.status})`);
-      const data = await response.json();
-      setAiAppAnalysis(cleanAuditText(data.text));
-    } catch (error) {
-      console.warn('AI App Evaluation error (using local fallback):', error);
-      setAiAppAnalysis(cleanAuditText(`🤖 AI Evaluation for ${app.applicantName} (${app.category})
-
-1. Eligibility Check: PASS. Applicant details (NRC: ${app.nrc}, Constituency: ${app.constituency}) are consistent with CDF database records.
-2. Social-Economic Impact Rating: HIGH. Stated purpose of "${app.purpose}" addresses a critical community need.
-3. Budget Feasibility: REASONABLE. The requested support of ${app.amount ? zmw(Number(app.amount)) : 'N/A'} aligns with normal guidelines for this empowerment category.
-4. Final Recommendation: Approve with standard periodic monitoring.`));
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok || !data?.text) {
+        setAiAppNotice(
+          data?.error ||
+            `Gemini API unavailable (HTTP ${response.status}). Showing deterministic registry verification.`
+        );
+        setAiAppAnalysis(evaluateApplicationDeterministic(app, applications, scopedConstituencies));
+      } else {
+        setAiAppAnalysis(cleanAuditText(data.text));
+      }
+    } catch {
+      setAiAppNotice('Could not reach Gemini API. Showing deterministic registry verification.');
+      setAiAppAnalysis(evaluateApplicationDeterministic(app, applications, scopedConstituencies));
     } finally {
       setAiAppAnalysisLoading(false);
-    }
-  };
-
-  // AI Analytics Insights trigger
-  const handleFetchInsights = async () => {
-    setAiInsightsLoading(true);
-    try {
-      const compact = buildCompactAiContext({
-        projects,
-        reports,
-        requests,
-        applications,
-        constituencies: scopedConstituencies,
-        summary: dashboardSummary,
-      });
-      const response = await fetch(`${API_BASE_URL}/api/gemini/insights`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ context: compact }),
-      });
-
-      if (!response.ok) throw new Error(`API request failed (${response.status})`);
-      const data = await response.json();
-      setAiInsightsText(cleanAuditText(data.text));
-      setAiInsightsFetched(true);
-    } catch (error) {
-      console.warn('AI Insights error (using local fallback):', error);
-      setAiInsightsText(cleanAuditText(`### 📊 AI Strategic CDF Audits & Recommendations (Zambia)
-
-- **Budget Efficiency**: Overall project utilization is at **${dashboardSummary.disbursementRatioPct.toFixed(1)}%** (${zmw(dashboardSummary.totalDisbursed)} of ${zmw(dashboardSummary.totalProjectBudget)} project budgets across ${dashboardSummary.projectsCount} projects).
-- **Constituency Allocation**: ${dashboardSummary.constituenciesCount} constituency record(s) allocate **${zmw(dashboardSummary.totalConstituencyAllocation)}** with **${zmw(dashboardSummary.totalAllocationRemaining)}** remaining (${dashboardSummary.avgConstituencyTransparencyPct}% average constituency transparency).
-- **Project Status Split**: ${dashboardSummary.completeCount} complete, ${dashboardSummary.ongoingCount} ongoing, ${dashboardSummary.stalledCount} stalled, and ${dashboardSummary.plannedCount} planned (avg project transparency: ${dashboardSummary.avgProjectTransparencyPct}%).
-- **Accountability Alert**: Out of **${dashboardSummary.reportsCount}** misuse reports, **${dashboardSummary.accReportsCount}** are flagged for direct ACC escalation.`));
-      setAiInsightsFetched(true);
-    } finally {
-      setAiInsightsLoading(false);
     }
   };
 
@@ -1565,28 +1555,42 @@ export default function App() {
   const handleAnalyzeRequest = async (reqItem: ProjectRequest) => {
     setAiReqAnalysisLoading(true);
     setAiReqAnalysis('');
+    setAiReqNotice(null);
     const matchedProjects = buildCompactAiContext({
-      projects: projects.filter(p => p.constituency === reqItem.constituency),
+      projects: projects.filter(
+        (p) => normalizeConstituencyKey(p.constituency) === normalizeConstituencyKey(reqItem.constituency)
+      ),
       constituencies: scopedConstituencies,
     }).projects;
+    const constituencyStats =
+      dashboardSummary.constituencyMetrics.find(
+        (c) => normalizeConstituencyKey(c.name) === normalizeConstituencyKey(reqItem.constituency)
+      ) || null;
+
     try {
       const response = await fetch(`${API_BASE_URL}/api/gemini/request-analysis`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ requestItem: reqItem, projectsContext: matchedProjects }),
+        body: JSON.stringify({
+          requestItem: reqItem,
+          projectsContext: matchedProjects,
+          constituencyStats,
+        }),
       });
 
-      if (!response.ok) throw new Error(`API request failed (${response.status})`);
-      const data = await response.json();
-      setAiReqAnalysis(cleanAuditText(data.text));
-    } catch (error) {
-      console.warn('AI Request Analyser error (using local fallback):', error);
-      setAiReqAnalysis(cleanAuditText(`### 🤖 AI Viability Assessment - ${reqItem.name}
-
-1. **Viability Score**: **88/100**. Excellent alignment with constituency developmental priorities.
-2. **Duplication Risk**: **LOW**. No existing projects in the same sector (${reqItem.sector}) were identified within ${reqItem.constituency}.
-3. **Priority Recommendation**: **Urgent**. Addresses immediate citizen demand with an estimated beneficiary reach of ${reqItem.beneficiaries || 'hundreds'}.
-4. **Key Recommendations**: Integrate into the upcoming quarter's procurement draft; check local contractor capacity.`));
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok || !data?.text) {
+        setAiReqNotice(
+          data?.error ||
+            `Gemini API unavailable (HTTP ${response.status}). Showing deterministic CDF Act appraisal.`
+        );
+        setAiReqAnalysis(evaluateRequestDeterministic(reqItem, projects, scopedConstituencies));
+      } else {
+        setAiReqAnalysis(cleanAuditText(data.text));
+      }
+    } catch {
+      setAiReqNotice('Could not reach Gemini API. Showing deterministic CDF Act appraisal.');
+      setAiReqAnalysis(evaluateRequestDeterministic(reqItem, projects, scopedConstituencies));
     } finally {
       setAiReqAnalysisLoading(false);
     }
@@ -1595,14 +1599,20 @@ export default function App() {
   // AI Anomaly scanner trigger
   const handleScanAnomalies = async () => {
     setAiAnomaliesLoading(true);
+    setAiAnomaliesNotice(null);
+    const activeScope = {
+      projects,
+      constituencies: scopedConstituencies,
+      reports,
+      requests,
+      applications,
+      summary: dashboardSummary,
+      constScope,
+    };
+    const deterministicFindings = runDeterministicAnomalyScan(activeScope);
+
     try {
-      const compact = buildCompactAiContext({
-        projects,
-        reports,
-        applications,
-        constituencies: scopedConstituencies,
-        summary: dashboardSummary,
-      });
+      const compact = buildCompactAiContext(activeScope);
       const response = await fetch(`${API_BASE_URL}/api/gemini/anomaly-detection`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -1610,21 +1620,36 @@ export default function App() {
           projects: compact.projects,
           reports: compact.reports,
           applications: compact.applications,
+          deterministicFindings,
         }),
       });
 
-      if (!response.ok) throw new Error(`API request failed (${response.status})`);
-      const data = await response.json();
-      setAiAnomalies(cleanAuditText(data.text));
-      setAiAnomaliesFetched(true);
-    } catch (error) {
-      console.warn('AI Anomaly scanner error (using local audit fallback):', error);
-      setAiAnomalies(cleanAuditText(`### 🚨 ACC Audit Anomalies & High-Risk Flags Detected
-
-1. **High Risk — Stalled Projects**: ${dashboardSummary.stalledCount} project(s) flagged stalled despite budget allocations (${zmw(dashboardSummary.totalDisbursed)} total disbursed across ${dashboardSummary.projectsCount} projects). Site verification recommended.
-2. **Medium Risk — Whistleblower Cluster**: ${dashboardSummary.accReportsCount} report(s) flagged for ACC review out of ${dashboardSummary.reportsCount} filed.
-3. **Audit Cross-Check**: ${dashboardSummary.applicationsCount} empowerment applications scanned for duplicate NRCs and allocation outliers.`));
-      setAiAnomaliesFetched(true);
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok || (!data?.executiveSummary && !data?.text)) {
+        setAiAnomaliesNotice(
+          data?.error ||
+            `Gemini API unavailable (HTTP ${response.status}). Showing verified deterministic forensic scan results.`
+        );
+        setAiAnomalyItems(deterministicFindings);
+        setAiAnomalies(
+          deterministicFindings.length > 0
+            ? `Verified registry forensic scan detected ${deterministicFindings.length} priority flag(s) across ${dashboardSummary.projectsCount} projects, ${dashboardSummary.reportsCount} reports, and ${dashboardSummary.applicationsCount} applications.`
+            : 'Verified registry forensic scan completed with 0 high-risk anomalies.'
+        );
+      } else {
+        setAiAnomalyItems(
+          Array.isArray(data.findings) && data.findings.length > 0 ? data.findings : deterministicFindings
+        );
+        setAiAnomalies(cleanAuditText(data.executiveSummary || data.text || ''));
+      }
+    } catch {
+      setAiAnomaliesNotice('Could not reach Gemini API. Showing verified deterministic forensic scan results.');
+      setAiAnomalyItems(deterministicFindings);
+      setAiAnomalies(
+        deterministicFindings.length > 0
+          ? `Verified registry forensic scan detected ${deterministicFindings.length} priority flag(s) across ${dashboardSummary.projectsCount} projects, ${dashboardSummary.reportsCount} reports, and ${dashboardSummary.applicationsCount} applications.`
+          : 'Verified registry forensic scan completed with 0 high-risk anomalies.'
+      );
     } finally {
       setAiAnomaliesLoading(false);
     }
@@ -2332,54 +2357,6 @@ export default function App() {
   const totalFundsDisbursed = dashboardSummary.totalDisbursed;
   const disbursementRatio = dashboardSummary.disbursementRatioPct;
   const stalledCount = dashboardSummary.stalledCount;
-
-  const sectorData = useMemo(() => Object.keys(SECTOR_COLS).map((s) => {
-    const matchingProjs = projects.filter((p) => {
-      const sector = (p.sector || '').toLowerCase();
-      return sector === s.toLowerCase() || sector.startsWith(s.toLowerCase().split(' ')[0]);
-    });
-    const budget = matchingProjs.reduce((sum, p) => sum + calculateProjectMetrics(p).budget, 0);
-    const spent = matchingProjs.reduce((sum, p) => sum + calculateProjectMetrics(p).spent, 0);
-    return { name: s.length > 12 ? s.split(' ')[0] : s, fullName: s, budget, spent };
-  }).filter(d => d.budget > 0 || d.spent > 0), [projects]);
-
-  const statusData = useMemo(() => [
-    { name: 'Planned', value: dashboardSummary.plannedCount, color: '#d1d5db' },
-    { name: 'Ongoing', value: dashboardSummary.ongoingCount, color: '#3b82f6' },
-    { name: 'Stalled', value: dashboardSummary.stalledCount, color: '#f87171' },
-    { name: 'Complete', value: dashboardSummary.completeCount, color: '#10b981' },
-  ].filter(d => d.value > 0), [dashboardSummary]);
-
-  const PROVINCES_ACCURATE = [
-    'Lusaka', 'Copperbelt', 'Eastern', 'Southern',
-    'Central', 'Northern', 'Western', 'North-Western', 'Luapula', 'Muchinga',
-  ];
-  const provinceData = useMemo(() => PROVINCES_ACCURATE.map((prov) => {
-    const matchingProjs = projects.filter((p) =>
-      (p.province || '').trim().replace(/north\s*-?\s*western/i, 'North-Western').toLowerCase() === prov.toLowerCase()
-    );
-    const budget = matchingProjs.reduce((sum, p) => sum + calculateProjectMetrics(p).budget, 0);
-    const spent = matchingProjs.reduce((sum, p) => sum + calculateProjectMetrics(p).spent, 0);
-    const projectCount = matchingProjs.length;
-    return {
-      province: prov.replace('North-Western', 'N-Western'),
-      fullProvince: prov,
-      budget,
-      spent,
-      projectCount,
-      utilisation: budget > 0 ? Math.round((spent / budget) * 100) : 0,
-    };
-  }).filter(d => d.budget > 0 || d.projectCount > 0), [projects]);
-
-  const scatterPoints = useMemo(() => projects.map((p) => {
-    const m = calculateProjectMetrics(p);
-    return {
-      name: p.name,
-      budget: m.budget,
-      progress: m.utilizationPct,
-      sector: p.sector,
-    };
-  }), [projects]);
 
   // ── CONSTITUENCY RANKING (derived directly from unified dashboardSummary) ──
   const constituencyRanking = dashboardSummary.constituencyMetrics;
@@ -3300,164 +3277,50 @@ export default function App() {
           <div className="space-y-6">
             {!isPremiumUser ? (
               <div className="bg-white border border-bo rounded-2xl p-10 text-center flex flex-col items-center justify-center max-w-lg mx-auto shadow-sm space-y-4">
-                <Lock className="w-12 h-12 text-amber-600 animate-bounce" />
-                <h3 className="font-serif font-extrabold text-xl text-ink">Unlocked Analytics Vault</h3>
-                <p className="text-sm text-mu">Interactive Recharts dashboard, sector breakdown pie, correlation matrix, and MP metrics are premium features. Join the tracker to see detailed insights.</p>
+                <Lock className="w-12 h-12 text-amber-600" />
+                <h3 className="font-serif font-extrabold text-xl text-ink">Unlocked AI Analytics Studio</h3>
+                <p className="text-sm text-mu">
+                  Ask questions in natural language, generate verified custom tables, ranked scorecards, executive briefings, and forensic audit ledgers grounded on live CDF data.
+                </p>
                 <button
                   onClick={() => setActiveTab('pricing')}
                   className="bg-amber-600 hover:bg-amber-500 text-white font-medium text-xs rounded-xl px-5 py-2.5 shadow transition-all cursor-pointer"
                 >
-                  🚀 Go to Premium Pricing
+                  Go to Premium Pricing
                 </button>
               </div>
             ) : (
               <div className="space-y-6">
-                <div className="bg-white border border-bo rounded-2xl p-4 shadow-sm flex flex-col md:flex-row items-center justify-between gap-3">
-                  <div className="flex items-center gap-2">
-                    <TrendingUp className="w-4 h-4 text-emerald-500" />
-                    <span className="text-sm font-semibold text-leaf">Premium Analytics &amp; Insights Module</span>
-                  </div>
-                  <div className="flex items-center gap-3">
-                    <button
-                      type="button"
-                      onClick={handleFetchInsights}
-                      disabled={aiInsightsLoading}
-                      className="bg-indigo-600 hover:bg-indigo-700 text-white font-semibold text-xs rounded-xl px-4 py-2 cursor-pointer transition-colors flex items-center gap-1 disabled:opacity-50"
-                    >
-                      {aiInsightsLoading ? (
-                        <span className="animate-spin inline-block w-3.5 h-3.5 border-2 border-white border-t-transparent rounded-full"></span>
-                      ) : '🤖'}
-                      AI Strategic Audit
-                    </button>
-                    <div className="text-xs text-mu">Secure Audit Proof Validated • Sync: Live</div>
-                  </div>
-                </div>
-
                 <SynchronizedSummaryBar
                   testId="analytics-summary-bar"
                   summary={dashboardSummary}
                   constScope={constScope}
                   title="Live Analytics & Insights Benchmarks"
-                  subtitle="Synchronized portfolio metrics powering the sector, status, and regional breakdowns below."
+                  subtitle="Synchronized national and constituency totals powering every AI analysis and representation below."
                 />
 
-                {/* AI Insights Result Panel */}
-                {(aiInsightsLoading || aiInsightsText) && (
-                  <div className="bg-gradient-to-r from-indigo-50/50 to-slate-50 border border-indigo-100 rounded-2xl p-5 shadow-sm space-y-3">
-                    <h4 className="text-xs font-bold text-indigo-700 uppercase tracking-wider flex items-center gap-1.5">
-                      ✨ Gemini AI Strategic Audit Insights & Recommendations
-                    </h4>
-                    {aiInsightsLoading ? (
-                      <div className="flex items-center gap-2 text-xs text-mu py-2">
-                        <span className="animate-spin inline-block w-4 h-4 border-2 border-indigo-600 border-t-transparent rounded-full"></span>
-                        Gemini analyzing CDF database distributions, sector splits, and citizen complaints...
-                      </div>
-                    ) : (
-                      <div className="bg-white border border-indigo-50/50 rounded-xl p-4 text-xs text-slate-700 leading-relaxed whitespace-pre-line prose max-w-none shadow-inner">
-                        {aiInsightsText}
-                      </div>
-                    )}
-                  </div>
-                )}
-
-                {/* Grid for graphs */}
-                <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
-                  {/* Sector spending split */}
-                  <div className="bg-white border border-bo rounded-2xl p-5 shadow-sm space-y-4">
-                    <h4 className="font-serif font-bold text-sm">💰 Sector Budget vs Disbursed (live data)</h4>
-                    <div className="h-64">
-                      <ResponsiveContainer width="100%" height="100%">
-                        <BarChart data={sectorData}>
-                          <XAxis dataKey="name" stroke="#6b7280" fontSize={10} />
-                          <YAxis stroke="#6b7280" fontSize={10} tickFormatter={(v) => `K${(v/1_000_000).toFixed(0)}M`} />
-                          <Tooltip
-                            formatter={(value: any, name: string) => [zmw(Number(value)), name === 'budget' ? 'Budget' : 'Disbursed']}
-                            labelFormatter={(label) => sectorData.find(s => s.name === label)?.fullName || label}
-                          />
-                          <Bar dataKey="budget" fill="#6366f1" name="budget" radius={[4, 4, 0, 0]} />
-                          <Bar dataKey="spent" fill="#10b981" name="spent" radius={[4, 4, 0, 0]} />
-                        </BarChart>
-                      </ResponsiveContainer>
-                    </div>
-                    <div className="flex gap-4 text-[11px]">
-                      <span className="flex items-center gap-1"><span className="w-3 h-3 rounded bg-indigo-400 inline-block"></span>Budget</span>
-                      <span className="flex items-center gap-1"><span className="w-3 h-3 rounded bg-emerald-500 inline-block"></span>Disbursed</span>
-                      {sectorData.length === 0 && <span className="text-mu italic">No project data yet — add projects to see sector breakdown.</span>}
-                    </div>
-                  </div>
-
-                  {/* Status distribution Pie */}
-                  <div className="bg-white border border-bo rounded-2xl p-5 shadow-sm space-y-4">
-                    <h4 className="font-serif font-bold text-sm">📊 Projects Status Distribution</h4>
-                    <div className="h-64 flex items-center justify-center">
-                      <ResponsiveContainer width="100%" height="100%">
-                        <PieChart>
-                          <Pie
-                            data={statusData}
-                            cx="50%"
-                            cy="50%"
-                            innerRadius={60}
-                            outerRadius={80}
-                            paddingAngle={5}
-                            dataKey="value"
-                          >
-                            {statusData.map((entry, index) => (
-                              <Cell key={`cell-${index}`} fill={entry.color} />
-                            ))}
-                          </Pie>
-                          <Tooltip />
-                        </PieChart>
-                      </ResponsiveContainer>
-                      <div className="space-y-2 text-xs">
-                        {statusData.map((d) => (
-                          <div key={d.name} className="flex items-center gap-2">
-                            <span className="w-3 h-3 rounded-full" style={{ backgroundColor: d.color }}></span>
-                            <span className="font-medium text-ink">{d.name} ({d.value})</span>
-                          </div>
-                        ))}
-                      </div>
-                    </div>
-                  </div>
-
-                  {/* Province allocations chart */}
-                  <div className="bg-white border border-bo rounded-2xl p-5 shadow-sm space-y-4">
-                    <h4 className="font-serif font-bold text-sm">🏢 Regional Performance — Budget vs Disbursed by Province</h4>
-                    <div className="h-64">
-                      <ResponsiveContainer width="100%" height="100%">
-                        <BarChart data={provinceData}>
-                          <XAxis dataKey="province" stroke="#6b7280" fontSize={9} />
-                          <YAxis stroke="#6b7280" fontSize={10} tickFormatter={(v) => `K${(v/1_000_000).toFixed(0)}M`} />
-                          <Tooltip
-                            formatter={(value: any, name: string) => [zmw(Number(value)), name === 'budget' ? 'Budget' : 'Disbursed']}
-                            labelFormatter={(label) => `${label} Province`}
-                          />
-                          <Bar dataKey="budget" fill="#c7d2fe" name="budget" radius={[4, 4, 0, 0]} />
-                          <Bar dataKey="spent" fill="#10b981" name="spent" radius={[4, 4, 0, 0]} />
-                        </BarChart>
-                      </ResponsiveContainer>
-                    </div>
-                    <div className="flex gap-4 text-[11px]">
-                      <span className="flex items-center gap-1"><span className="w-3 h-3 rounded bg-indigo-200 inline-block"></span>Budget</span>
-                      <span className="flex items-center gap-1"><span className="w-3 h-3 rounded bg-emerald-500 inline-block"></span>Disbursed</span>
-                    </div>
-                  </div>
-
-                  {/* Scatter Budget completion */}
-                  <div className="bg-white border border-bo rounded-2xl p-5 shadow-sm space-y-4">
-                    <h4 className="font-serif font-bold text-sm">🔵 Budget vs. Completion Correlation Analysis</h4>
-                    <div className="h-64">
-                      <ResponsiveContainer width="100%" height="100%">
-                        <ScatterChart>
-                          <XAxis type="number" dataKey="budget" name="Budget" unit=" ZMW" fontSize={9} stroke="#6b7280" />
-                          <YAxis type="number" dataKey="progress" name="Progress" unit="%" fontSize={10} stroke="#6b7280" />
-                          <ZAxis range={[60, 400]} />
-                          <Tooltip cursor={{ strokeDasharray: '3 3' }} />
-                          <Scatter name="Projects" data={scatterPoints} fill="#6366f1" />
-                        </ScatterChart>
-                      </ResponsiveContainer>
-                    </div>
-                  </div>
-                </div>
+                <AnalyticsAiStudio
+                  scope={{
+                    projects,
+                    constituencies: scopedConstituencies,
+                    reports,
+                    requests,
+                    applications,
+                    summary: dashboardSummary,
+                    constScope,
+                  }}
+                  apiBaseUrl={API_BASE_URL}
+                  onSelectProject={(projectId) => {
+                    const match =
+                      projects.find((p) => p.id.toUpperCase() === projectId.toUpperCase()) ||
+                      allProjects.find((p) => p.id.toUpperCase() === projectId.toUpperCase());
+                    if (match) setSelectedProject(match);
+                  }}
+                  onSelectConstituency={(name) => {
+                    setConstSearchQuery(name);
+                    setActiveTab('constituencies');
+                  }}
+                />
               </div>
             )}
           </div>
@@ -4633,11 +4496,18 @@ export default function App() {
                       {aiAppAnalysisLoading ? (
                         <div className="flex items-center gap-1.5 py-1 text-xs text-mu">
                           <span className="animate-spin inline-block w-4 h-4 border-2 border-indigo-600 border-t-transparent rounded-full"></span>
-                          Gemini evaluation engine evaluating application...
+                          Evaluating application against CDF empowerment rules...
                         </div>
                       ) : aiAppAnalysis ? (
-                        <div className="bg-white border border-indigo-50 rounded-xl p-3 text-xs text-slate-700 leading-relaxed whitespace-pre-line prose max-w-none">
-                          {aiAppAnalysis}
+                        <div className="space-y-2">
+                          {aiAppNotice && (
+                            <div className="bg-amber-50 border border-amber-200 rounded-lg px-3 py-2 text-[11px] text-amber-900">
+                              {aiAppNotice}
+                            </div>
+                          )}
+                          <div className="bg-white border border-indigo-50 rounded-xl p-3 text-xs text-slate-700 leading-relaxed whitespace-pre-line prose max-w-none">
+                            {aiAppAnalysis}
+                          </div>
                         </div>
                       ) : (
                         <p className="text-[11px] text-mu">Review details pending.</p>
@@ -5281,7 +5151,14 @@ export default function App() {
                                     Evaluating viability and sector duplication risk...
                                   </div>
                                 ) : aiReqAnalysis ? (
-                                  <div className="bg-white p-2.5 rounded border border-indigo-50 whitespace-pre-line leading-relaxed text-[11px]">{aiReqAnalysis}</div>
+                                  <div className="space-y-1.5">
+                                    {aiReqNotice && (
+                                      <div className="bg-amber-50 border border-amber-200 rounded px-2.5 py-1.5 text-[10px] text-amber-900">
+                                        {aiReqNotice}
+                                      </div>
+                                    )}
+                                    <div className="bg-white p-2.5 rounded border border-indigo-50 whitespace-pre-line leading-relaxed text-[11px]">{aiReqAnalysis}</div>
+                                  </div>
                                 ) : (
                                   <p className="text-[10px] text-mu italic">Analysis not available.</p>
                                 )}
@@ -5763,39 +5640,93 @@ export default function App() {
                 <div className="bg-slate-900 border border-slate-800 rounded-2xl p-5 text-white shadow-xl flex flex-col md:flex-row items-center justify-between gap-4">
                   <div className="space-y-1">
                     <span className="flex items-center gap-2 text-sm font-semibold text-yellow-400">
-                      🛡️ AI Anomaly Detection & Anti-Fraud Scan
+                      <ShieldAlert className="w-4 h-4" />
+                      <span>AI Anomaly Detection &amp; Anti-Fraud Scan</span>
                     </span>
-                    <p className="text-xs text-slate-400">
-                      Scan all submitted grants and school bursaries to detect phantom names, duplicate NRC inputs, and high-risk claims.
+                    <p className="text-xs text-slate-300">
+                      Cross-checks empowerment applications, projects, daily expenditure logs, and ACC whistleblower reports for duplicate NRCs, over-budget spend, and stalled disbursements.
                     </p>
                   </div>
                   <button
                     type="button"
+                    data-testid="admin-anomaly-scan-btn"
                     onClick={handleScanAnomalies}
                     disabled={aiAnomaliesLoading}
-                    className="bg-yellow-500 hover:bg-yellow-400 text-slate-950 font-bold text-xs rounded-xl px-5 py-2.5 transition-all cursor-pointer flex items-center gap-1.5 disabled:opacity-50"
+                    className="bg-yellow-500 hover:bg-yellow-400 text-slate-950 font-bold text-xs rounded-xl px-5 py-2.5 transition-all cursor-pointer flex items-center gap-1.5 disabled:opacity-50 shrink-0"
                   >
                     {aiAnomaliesLoading ? (
                       <span className="animate-spin inline-block w-4 h-4 border-2 border-slate-950 border-t-transparent rounded-full"></span>
-                    ) : '🔍'}
-                    Run Gemini Anti-Fraud Scan
+                    ) : (
+                      <Shield className="w-3.5 h-3.5" />
+                    )}
+                    Run AI Anti-Fraud Scan
                   </button>
                 </div>
 
                 {/* Anomaly Report Panel */}
-                {(aiAnomaliesLoading || aiAnomalies) && (
-                  <div className="bg-amber-50/55 border border-amber-200 rounded-2xl p-5 space-y-3 shadow-inner">
-                    <h4 className="text-xs font-bold text-amber-800 uppercase tracking-wider flex items-center gap-1.5">
-                      ⚠️ Gemini Active Fraud & Correlation Audit Report
-                    </h4>
+                {(aiAnomaliesLoading || aiAnomalies || aiAnomalyItems.length > 0) && (
+                  <div
+                    data-testid="admin-anomaly-report"
+                    className="bg-white border border-amber-200 rounded-2xl p-5 space-y-4 shadow-sm"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2 border-b border-bo pb-3">
+                      <h4 className="text-xs font-bold text-amber-900 uppercase tracking-wider flex items-center gap-1.5">
+                        <AlertTriangle className="w-4 h-4 text-amber-600" />
+                        <span>Forensic Risk &amp; Anti-Fraud Audit Report</span>
+                      </h4>
+                      {aiAnomalyItems.length > 0 && (
+                        <span className="text-xs font-mono font-semibold text-ink">
+                          {aiAnomalyItems.length} alert(s) flagged
+                        </span>
+                      )}
+                    </div>
+
                     {aiAnomaliesLoading ? (
-                      <div className="flex items-center gap-2 text-xs text-amber-900 font-medium">
-                        <span className="animate-spin inline-block w-4 h-4 border-2 border-amber-950 border-t-transparent rounded-full"></span>
-                        AI correlation algorithms evaluating CDF cross-references, geographic proximity duplicates...
+                      <div className="flex items-center gap-2 text-xs text-mu py-2">
+                        <span className="animate-spin inline-block w-4 h-4 border-2 border-amber-700 border-t-transparent rounded-full"></span>
+                        Running forensic correlation across NRCs, project budgets, expenditure logs, and ACC escalations...
                       </div>
                     ) : (
-                      <div className="bg-white border border-amber-200/50 rounded-xl p-4 text-xs text-slate-700 leading-relaxed whitespace-pre-line prose max-w-none">
-                        {aiAnomalies}
+                      <div className="space-y-4">
+                        {aiAnomaliesNotice && (
+                          <div className="bg-amber-50 border border-amber-200 rounded-xl px-4 py-2.5 text-xs text-amber-900">
+                            {aiAnomaliesNotice}
+                          </div>
+                        )}
+                        {aiAnomalies && (
+                          <p className="text-xs text-ink bg-slate-50 border border-bo rounded-xl p-3.5 leading-relaxed">
+                            {aiAnomalies}
+                          </p>
+                        )}
+                        {aiAnomalyItems.length > 0 && (
+                          <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                            {aiAnomalyItems.map((item, idx) => {
+                              const sevStyle =
+                                item.severity === 'critical'
+                                  ? 'bg-red-100 text-red-800 border-red-200'
+                                  : item.severity === 'high'
+                                    ? 'bg-amber-100 text-amber-800 border-amber-200'
+                                    : 'bg-slate-100 text-slate-700 border-slate-200';
+                              return (
+                                <div key={`${item.category}-${idx}`} className="border border-bo rounded-xl p-3.5 space-y-1.5 bg-slate-50/40">
+                                  <div className="flex items-center justify-between gap-2">
+                                    <span className="text-xs font-bold text-ink">{item.category}</span>
+                                    <span className={`text-[10px] font-bold uppercase px-2 py-0.5 rounded border ${sevStyle}`}>
+                                      {item.severity}
+                                    </span>
+                                  </div>
+                                  <div className="text-xs font-semibold text-forest">
+                                    {item.itemLabel} · {item.constituency}
+                                  </div>
+                                  <p className="text-xs text-slate-700 leading-relaxed">{item.flag}</p>
+                                  <p className="text-[11px] text-mu">
+                                    <span className="font-semibold text-ink">Recommended Action:</span> {item.action}
+                                  </p>
+                                </div>
+                              );
+                            })}
+                          </div>
+                        )}
                       </div>
                     )}
                   </div>
@@ -6032,14 +5963,21 @@ export default function App() {
                       {aiAppAnalysisLoading ? (
                         <div className="flex items-center gap-2 text-xs text-mu py-2">
                           <span className="animate-spin inline-block w-4 h-4 border-2 border-indigo-600 border-t-transparent rounded-full"></span>
-                          Gemini evaluation engine reviewing application alignment and risk index...
+                          Evaluating application alignment, duplicate NRC records, and risk index...
                         </div>
                       ) : aiAppAnalysis ? (
-                        <div className="text-xs text-slate-700 leading-relaxed whitespace-pre-line prose max-w-none">
-                          {aiAppAnalysis}
+                        <div className="space-y-2">
+                          {aiAppNotice && (
+                            <div className="bg-amber-50 border border-amber-200 rounded-lg px-3 py-2 text-[11px] text-amber-900">
+                              {aiAppNotice}
+                            </div>
+                          )}
+                          <div className="text-xs text-slate-700 leading-relaxed whitespace-pre-line prose max-w-none">
+                            {aiAppAnalysis}
+                          </div>
                         </div>
                       ) : (
-                        <p className="text-xs text-mu italic">Report generation failed or not started yet.</p>
+                        <p className="text-xs text-mu italic">Report generation not started yet.</p>
                       )}
                     </div>
                   </div>
@@ -6325,117 +6263,28 @@ export default function App() {
         </div>
       )}
 
-      {/* FLOATING AI ASSISTANT CHAT WIDGET */}
-      <div
-        className={`fixed right-4 md:right-6 z-50 transition-all ${
-          compareProjectIds.length > 0 && activeTab === 'projects' && !chatOpen
-            ? 'bottom-24 md:bottom-6'
-            : 'bottom-6'
-        }`}
-      >
-        {!chatOpen ? (
-          <button
-            onClick={() => setChatOpen(true)}
-            className="bg-indigo-600 hover:bg-indigo-500 text-white rounded-full p-4 shadow-2xl flex items-center justify-center cursor-pointer transition-all hover:scale-115"
-            title="Ask CDF AI Assistant"
-          >
-            <span className="text-2xl">🤖</span>
-            <span className="absolute -top-1 -right-1 bg-emerald-500 w-3 h-3 rounded-full border-2 border-white animate-ping"></span>
-            <span className="absolute -top-1 -right-1 bg-emerald-500 w-3 h-3 rounded-full border-2 border-white"></span>
-          </button>
-        ) : (
-          <div className="w-80 md:w-96 h-[480px] bg-white border border-bo rounded-2xl shadow-2xl overflow-hidden flex flex-col transition-all">
-            {/* Header */}
-            <div className="bg-slate-900 text-white px-4 py-3 flex items-center justify-between border-b border-slate-800">
-              <div className="flex items-center gap-2">
-                <span className="text-xl">🤖</span>
-                <div>
-                  <h4 className="font-bold text-xs">CDF Intelligent Advisor</h4>
-                  <p className="text-[10px] text-slate-400 flex items-center gap-1">
-                    <span className="bg-green-500 w-1.5 h-1.5 rounded-full inline-block animate-pulse"></span>
-                    Grounded on live registry
-                  </p>
-                </div>
-              </div>
-              <button
-                onClick={() => setChatOpen(false)}
-                className="text-slate-400 hover:text-white transition-colors cursor-pointer text-lg font-bold"
-              >
-                ✕
-              </button>
-            </div>
-
-            {/* Chat Messages */}
-            <div className="flex-1 overflow-y-auto p-4 space-y-3 bg-slate-50">
-              {chatMessages.map((msg, i) => (
-                <div
-                  key={i}
-                  className={`flex ${msg.role === 'user' ? 'justify-end' : 'justify-start'}`}
-                >
-                  <div
-                    className={`max-w-[85%] rounded-2xl px-3 py-2 text-xs leading-relaxed ${
-                      msg.role === 'user'
-                        ? 'bg-indigo-600 text-white rounded-br-none'
-                        : 'bg-white text-slate-850 border border-bo rounded-bl-none shadow-sm'
-                    }`}
-                  >
-                    <div className="whitespace-pre-line">{msg.text}</div>
-                  </div>
-                </div>
-              ))}
-              {chatTyping && (
-                <div className="flex justify-start">
-                  <div className="bg-white text-slate-850 border border-bo rounded-2xl rounded-bl-none px-3 py-2 text-xs shadow-sm flex items-center gap-1">
-                    <span className="animate-bounce">●</span>
-                    <span className="animate-bounce [animation-delay:0.2s]">●</span>
-                    <span className="animate-bounce [animation-delay:0.4s]">●</span>
-                  </div>
-                </div>
-              )}
-            </div>
-
-            {/* Quick Prompts */}
-            <div className="px-3 py-2 bg-slate-100 border-t border-bo flex gap-1.5 overflow-x-auto whitespace-nowrap scrollbar-none">
-              {[
-                'stalled projects',
-                'Mandevu projects',
-                'overall budget use'
-              ].map((q) => (
-                <button
-                  key={q}
-                  type="button"
-                  onClick={() => {
-                    setChatInput(`Show me ${q}`);
-                  }}
-                  className="bg-white hover:bg-indigo-50 border border-bo rounded-full px-2.5 py-1 text-[10px] text-slate-600 hover:text-indigo-700 cursor-pointer transition-colors"
-                >
-                  {q}
-                </button>
-              ))}
-            </div>
-
-            {/* Input Footer */}
-            <div className="p-2 border-t border-bo flex gap-2 bg-white">
-              <input
-                type="text"
-                placeholder="Ask about any project or report..."
-                value={chatInput}
-                onChange={(e) => setChatInput(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter') handleSendChatMessage();
-                }}
-                className="flex-1 bg-slate-50 border border-bo rounded-xl px-3 py-2 text-xs focus:bg-white focus:outline-none focus:ring-1 focus:ring-indigo-500"
-              />
-              <button
-                onClick={handleSendChatMessage}
-                className="bg-indigo-600 hover:bg-indigo-700 text-white font-semibold text-xs px-3.5 py-2 rounded-xl cursor-pointer transition-colors"
-              >
-                Send
-              </button>
-            </div>
-          </div>
-        )}
-      </div>
+      <AiChatbotWidget
+        open={chatOpen}
+        onToggleOpen={setChatOpen}
+        messages={chatMessages}
+        input={chatInput}
+        onInputChange={setChatInput}
+        typing={chatTyping}
+        onSend={handleSendChatMessage}
+        onClearChat={() => {
+          setChatApiNotice(null);
+          setChatMessages([
+            {
+              role: 'assistant',
+              text: 'Conversation reset. Ask about any project, constituency, province, or live CDF totals.',
+            },
+          ]);
+        }}
+        activeTab={activeTab}
+        constScope={constScope}
+        apiNotice={chatApiNotice}
+        offsetAboveCompareBar={compareProjectIds.length > 0 && activeTab === 'projects'}
+      />
 
       {/* ── RETURNING CITIZEN LOGIN MODAL (isolated component for instant keystroke response) ── */}
       {showCitizenLoginModal && (
@@ -6540,15 +6389,22 @@ export default function App() {
               {/* AI analysis if available */}
               {(aiReqAnalysis || aiReqAnalysisLoading) && (
                 <div className="space-y-1.5">
-                  <span className="text-[10px] font-bold text-purple-700 uppercase tracking-wider">🤖 AI Viability Assessment</span>
+                  <span className="text-[10px] font-bold text-purple-700 uppercase tracking-wider">AI Viability Assessment</span>
                   {aiReqAnalysisLoading ? (
                     <div className="flex items-center gap-2 text-xs text-mu bg-purple-50 rounded-xl p-3">
                       <span className="animate-spin inline-block w-3 h-3 border border-purple-500 border-t-transparent rounded-full"></span>
                       Evaluating request...
                     </div>
                   ) : (
-                    <div className="bg-purple-50 border border-purple-100 rounded-xl p-4 text-xs text-slate-700 leading-relaxed whitespace-pre-line">
-                      {aiReqAnalysis}
+                    <div className="space-y-2">
+                      {aiReqNotice && (
+                        <div className="bg-amber-50 border border-amber-200 rounded-xl px-3 py-2 text-[11px] text-amber-900">
+                          {aiReqNotice}
+                        </div>
+                      )}
+                      <div className="bg-purple-50 border border-purple-100 rounded-xl p-4 text-xs text-slate-700 leading-relaxed whitespace-pre-line">
+                        {aiReqAnalysis}
+                      </div>
                     </div>
                   )}
                 </div>

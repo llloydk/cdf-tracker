@@ -278,3 +278,22 @@ export function buildFlaggedAuditCsv(rows: FlaggedProjectAuditRow[]): string {
 
   return lines.join('\n');
 }
+
+/**
+ * Extracts unique Project objects from the currently displayed (filtered) audit rows
+ * for one-click bulk flag clearing.
+ */
+export function extractDisplayedProjectsForBulkClear(
+  displayedRows: FlaggedProjectAuditRow[]
+): Project[] {
+  const seen = new Set<string>();
+  const projects: Project[] = [];
+  for (const row of displayedRows) {
+    if (!seen.has(row.project.id)) {
+      seen.add(row.project.id);
+      projects.push(row.project);
+    }
+  }
+  return projects;
+}
+

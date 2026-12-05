@@ -11,6 +11,7 @@ import {
 import { Project } from '../types';
 import {
   buildFlaggedAuditCsv,
+  extractDisplayedProjectsForBulkClear,
   filterFlaggedAuditRows,
   FlaggedProjectAuditRow,
   summarizeFlaggedAudit,
@@ -46,6 +47,7 @@ export const AdminFlaggedAuditDashboard: React.FC<AdminFlaggedAuditDashboardProp
   const [busyId, setBusyId] = useState<string | null>(null);
   const [confirmClearAll, setConfirmClearAll] = useState(false);
   const [clearingAll, setClearingAll] = useState(false);
+  const [bulkClearing, setBulkClearing] = useState(false);
 
   const summary = useMemo(() => summarizeFlaggedAudit(rows), [rows]);
 
@@ -63,6 +65,18 @@ export const AdminFlaggedAuditDashboard: React.FC<AdminFlaggedAuditDashboardProp
     a.download = `cdf-flagged-audit-${new Date().toISOString().slice(0, 10)}.csv`;
     a.click();
     URL.revokeObjectURL(url);
+  };
+
+  const handleBulkClearDisplayed = async () => {
+    const projectsToClear = extractDisplayedProjectsForBulkClear(filteredRows);
+    if (projectsToClear.length === 0 || bulkClearing || clearingAll) return;
+    setBulkClearing(true);
+    setConfirmClearAll(false);
+    try {
+      await onClearAllFlags(projectsToClear);
+    } finally {
+      setBulkClearing(false);
+    }
   };
 
   return (
@@ -233,6 +247,21 @@ export const AdminFlaggedAuditDashboard: React.FC<AdminFlaggedAuditDashboardProp
               <option value="stalled">Stalled</option>
               <option value="complete">Complete</option>
             </select>
+            <button
+              type="button"
+              data-testid="bulk-clear-flagged-btn"
+              aria-label={`Bulk clear audit flags from ${filteredRows.length} displayed project(s)`}
+              disabled={filteredRows.length === 0 || bulkClearing || clearingAll}
+              onClick={handleBulkClearDisplayed}
+              className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border border-emerald-300 bg-emerald-600 hover:bg-emerald-700 disabled:bg-slate-100 disabled:border-bo disabled:text-mu text-white text-xs font-semibold transition-colors cursor-pointer disabled:cursor-not-allowed"
+            >
+              <CheckCircle2 className="w-3.5 h-3.5" />
+              {bulkClearing
+                ? 'Clearing...'
+                : filteredRows.length > 0
+                  ? `Bulk Clear (${filteredRows.length})`
+                  : 'Bulk Clear'}
+            </button>
           </div>
         </div>
 
@@ -405,7 +434,7 @@ export const AdminFlaggedAuditDashboard: React.FC<AdminFlaggedAuditDashboardProp
                           </button>
                           <button
                             type="button"
-                            disabled={isBusy}
+                            disabled={isBusy || bulkClearing || clearingAll}
                             onClick={async () => {
                               setBusyId(project.id);
                               try {

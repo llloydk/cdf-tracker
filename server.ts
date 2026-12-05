@@ -1,430 +1,599 @@
 import express from "express";
 import path from "path";
 import { createServer as createViteServer } from "vite";
-import { GoogleGenAI } from "@google/genai";
+import { GoogleGenAI, ThinkingLevel, Type } from "@google/genai";
 import dotenv from "dotenv";
 
 dotenv.config();
 
-const ai = new GoogleGenAI({
-  apiKey: process.env.GEMINI_API_KEY,
-  httpOptions: { headers: { 'User-Agent': 'aistudio-build' } }
-});
+const GEMINI_PRIMARY_MODEL = "gemini-4-hydrogen";
+const GEMINI_FALLBACK_MODEL = "gemini-3.1-flash-lite";
+
+let primaryQuotaCooldownUntil = 0;
+
+interface CachedResponseEntry {
+  expiresAt: number;
+  payload: any;
+}
+const aiResponseCache = new Map<string, CachedResponseEntry>();
+
+function getCachedAiResponse(key: string): any | null {
+  const hit = aiResponseCache.get(key);
+  if (!hit) return null;
+  if (Date.now() > hit.expiresAt) {
+    aiResponseCache.delete(key);
+    return null;
+  }
+  return hit.payload;
+}
+
+function setCachedAiResponse(key: string, payload: any, ttlMs = 120_000) {
+  if (aiResponseCache.size >= 60) {
+    const oldestKey = aiResponseCache.keys().next().value;
+    if (oldestKey) aiResponseCache.delete(oldestKey);
+  }
+  aiResponseCache.set(key, { expiresAt: Date.now() + ttlMs, payload });
+}
+
+function isQuotaOrRateLimitError(err: any): boolean {
+  const status = Number(err?.status || err?.code || 0);
+  const msg = String(err?.message || "");
+  return status === 429 || /RESOURCE_EXHAUSTED|quota|rate.?limit|Too Many Requests/i.test(msg);
+}
+
+function createAiClient(): GoogleGenAI | null {
+  const apiKey = (process.env.GEMINI_API_KEY || "").trim();
+  if (!apiKey) return null;
+  return new GoogleGenAI({
+    apiKey,
+    httpOptions: { headers: { "User-Agent": "aistudio-build" } },
+  });
+}
+
+async function callWithRetry<T>(fn: () => Promise<T>, maxAttempts = 2): Promise<T> {
+  let lastError: unknown;
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    try {
+      return await fn();
+    } catch (err: any) {
+      lastError = err;
+      const status = Number(err?.status || err?.code || 0);
+      const msg = String(err?.message || "");
+      const isDailyQuota = /PerDay|GenerateRequestsPerDay/i.test(msg);
+      const isTransient =
+        !isDailyQuota &&
+        (status === 503 || status === 502 || status === 429 || /unavailable|temporarily/i.test(msg));
+      if (!isTransient || attempt === maxAttempts - 1) {
+        throw err;
+      }
+      const delayMs = 450 * Math.pow(2, attempt);
+      await new Promise((resolve) => setTimeout(resolve, delayMs));
+    }
+  }
+  throw lastError;
+}
+
+async function runGeminiWithQuotaFallback<T>(
+  runner: (model: string, isFallback: boolean) => Promise<T>
+): Promise<{ result: T; modelUsed: string }> {
+  const usePrimaryFirst = Date.now() >= primaryQuotaCooldownUntil;
+  if (usePrimaryFirst) {
+    try {
+      const result = await callWithRetry(() => runner(GEMINI_PRIMARY_MODEL, false), 2);
+      return { result, modelUsed: GEMINI_PRIMARY_MODEL };
+    } catch (err: any) {
+      if (!isQuotaOrRateLimitError(err)) {
+        throw err;
+      }
+      primaryQuotaCooldownUntil = Date.now() + 5 * 60_000;
+      console.warn(
+        `Gemini primary model (${GEMINI_PRIMARY_MODEL}) reached rate/quota limit; falling back to ${GEMINI_FALLBACK_MODEL}.`
+      );
+    }
+  }
+
+  const fallbackResult = await callWithRetry(() => runner(GEMINI_FALLBACK_MODEL, true), 2);
+  return { result: fallbackResult, modelUsed: GEMINI_FALLBACK_MODEL };
+}
+
+function sendGeminiError(res: express.Response, err: any, fallbackMessage: string) {
+  const status = Number(err?.status || err?.code || 500);
+  const httpStatus = status >= 400 && status < 600 ? status : isQuotaOrRateLimitError(err) ? 429 : 500;
+  let message = typeof err?.message === "string" && err.message.trim() ? err.message.trim() : fallbackMessage;
+
+  if (message.startsWith("{")) {
+    try {
+      const parsed = JSON.parse(message);
+      const inner = parsed?.error?.message || parsed?.message;
+      if (typeof inner === "string" && inner.trim()) {
+        message = inner.trim();
+      }
+    } catch {
+      // keep message as string
+    }
+  }
+
+  if (httpStatus === 429 || isQuotaOrRateLimitError(err)) {
+    message =
+      "Live Gemini free-tier quota has been reached for this key. Verified live registry analysis is displayed cleanly below; check Settings > Secrets to use a higher-quota or billing-enabled API key.";
+  } else if (message.length > 220) {
+    message = message.split("\n")[0].slice(0, 220);
+  }
+
+  console.warn("Gemini API response notice:", httpStatus, message);
+  res.status(httpStatus).json({
+    ok: false,
+    code: httpStatus === 429 ? "RESOURCE_EXHAUSTED" : httpStatus === 403 ? "PERMISSION_DENIED" : "GEMINI_API_ERROR",
+    error: message,
+  });
+}
 
 // ============================================================
 //  ZAMBIA CDF KNOWLEDGE BASE
-//  Injected into every AI system prompt so all five endpoints
-//  share the same deep, accurate understanding of CDF.
+//  Injected into every AI system prompt so all endpoints
+//  share accurate domain understanding of Zambia's CDF.
 // ============================================================
 const CDF_KNOWLEDGE_BASE = `
 === ZAMBIA CDF KNOWLEDGE BASE (Authoritative Reference) ===
 
 --- WHAT IS THE CDF? ---
-The Constituency Development Fund (CDF) is a Government of Zambia programme that allocates public funds directly to each of Zambia's 156 parliamentary constituencies. It was established under the Constituency Development Fund Act No. 11 of 2018 and is designed to empower local communities to identify, plan, and implement development projects that address their specific needs. The CDF is part of Zambia's decentralisation policy — bringing decision-making and resources closer to the people.
+The Constituency Development Fund (CDF) is a Government of Zambia programme allocating public funds directly to Zambia's parliamentary constituencies under the Constituency Development Fund Act No. 11 of 2018. It supports community infrastructure, local empowerment grants, bursaries, and agricultural support.
 
---- HOW MUCH IS ALLOCATED? ---
-Each constituency receives an annual CDF allocation from the national budget. From 2022 onwards the allocation has been increased significantly:
-- 2022: K1.6 million per constituency (156 constituencies)
-- 2023: K25.7 million per constituency (156 constituencies)
-- 2024: K30.4 million per constituency (156 constituencies)
-- 2026: K30.4 million per constituency (226 constituencies) — expanded from 156 to 226 per Constitution (Amendment) Act No.13 of 2025
-- Total (2026): 226 constituencies × K30.4 million = approximately K6.87 billion nationally per year
-Funds are released in tranches by the Ministry of Finance through the DMMU or directly to constituency accounts.
+--- ALLOCATION HISTORY & LIVE REGISTRY RULE ---
+- Historical annual allocations rose from K1.6M (2022) to K25.7M (2023), K30.4M (2024), and expanded under Constitution (Amendment) Act No. 13 of 2025.
+- IMPORTANT DATA RULE: Always cite the exact constituency count, allocation totals, budgets, disbursements, and percentages from the LIVE DATABASE SNAPSHOT / VERIFIED ANALYTICS SUMMARY provided below rather than guessing or recalling static numbers.
 
---- WHO RELEASES CDF FUNDS? ---
-CDF funds are released by:
-1. The Ministry of Finance and National Planning — approves the national budget allocation
-2. The Constituency Development Fund Committee (CDFC) — the local oversight body for each constituency
-3. The District Commissioner's Office — coordinates with the CDFC
-4. The Member of Parliament (MP) — chairs or is closely involved with the CDFC and nominates projects
-Funds flow from Treasury → Ministry of Finance → District Accounts → CDFC Project Accounts
+--- WHO RELEASES & MANAGES CDF FUNDS? ---
+1. Ministry of Finance and National Planning — approves and releases annual tranches
+2. Constituency Development Fund Committee (CDFC) — chaired by the Member of Parliament (MP) with Ward Councillors, District Planning/Finance Officers, civil society, and faith representatives
+3. District Commissioner's Office / Local Authority — coordinates procurement and accounting
+Funds flow: Treasury -> Ministry of Finance -> District/Local Authority Accounts -> CDFC Project Accounts -> Verified Contractors.
 
---- WHO MANAGES CDF? ---
-Each constituency has a Constituency Development Fund Committee (CDFC) comprising:
-- The Member of Parliament (MP) — chairperson
-- Ward Councillors — one per ward
-- A District Planning Officer
-- A District Finance Officer
-- Representatives from civil society and faith-based organisations
-- A secretary (usually from the constituency office)
-The CDFC meets to approve projects, review bids, appoint contractors, and monitor implementation.
+--- ELIGIBLE CATEGORIES & EMPOWERMENT WINDOWS ---
+- Eligible Infrastructure: Education (classrooms, desks, labs), Health (clinics, health posts, staff housing), Water & Sanitation (boreholes, reticulation), Roads (feeder roads, culverts, bridges), Agriculture (irrigation, storage sheds), Youth & Sports, Energy/Solar, ICT.
+- Ineligible: Recurrent salaries, partisan political activities, personal vehicles, unapproved recurrent expenses.
+- Empowerment Windows (NRC required for all applicants):
+  1. Grants: K5,000–K50,000 typical benchmark for youth, women, and disability-led enterprises/clubs.
+  2. Bursaries: Secondary boarding and skills/tertiary tuition & boarding support.
+  3. Agricultural Support: Seeds, fertiliser, and small-scale irrigation tools.
 
---- ELIGIBLE PROJECT CATEGORIES ---
-CDF can be used for:
-✅ Education: Classroom blocks, desks, teachers' houses, school libraries, toilets
-✅ Health: Health posts, clinic extensions, staff houses, medical equipment
-✅ Water & Sanitation: Boreholes, water reticulation, sanitation blocks, latrines
-✅ Roads & Infrastructure: Feeder roads, culverts, bridges, market shelters
-✅ Agriculture: Irrigation schemes, storage sheds, inputs (fertiliser, seeds) for small-scale farmers
-✅ Youth & Sports: Community halls, sports facilities, skills training centres
-✅ Energy: Solar installations, grid extension for rural schools/clinics
-✅ ICT: Computer labs for schools, community digital centres
-❌ NOT eligible: Salaries, political activities, personal businesses, vehicle purchases for individuals, recurrent expenditure
-
---- GRANT & BURSARY PROGRAMMES ---
-The CDF empowerment window provides:
-1. GRANTS — for small business start-up or expansion by vulnerable citizens (youth, women, people with disabilities). Amounts typically K5,000–K50,000.
-2. BURSARIES — for secondary and tertiary students from poor households in the constituency. Cover tuition, boarding, uniforms.
-3. AGRICULTURAL SUPPORT — inputs (seed, fertiliser, tools) or small-scale irrigation for subsistence farmers.
-Applications are submitted to the CDFC through the Constituency Office. A sub-committee evaluates and approves. NRC (National Registration Card) is required for all applicants.
-
---- CORRUPTION & ACCOUNTABILITY ---
-Common CDF corruption patterns in Zambia include:
-🚨 Ghost projects — funds disbursed for projects that are never started
-🚨 Inflated contracts — contractors paid far above market rates, often with kickbacks
-🚨 Substandard works — projects completed with poor-quality materials (e.g., thin classroom walls, shallow boreholes)
-🚨 Diversion of funds — CDF used for political campaigns or personal vehicles
-🚨 Contractor favouritism — same contractors repeatedly awarded without proper tender
-🚨 Phantom beneficiaries — bursaries/grants paid to non-existent or ineligible people
-🚨 Lack of community consultation — projects chosen without public input
-
-Anti-corruption measures in place:
-✅ The Anti-Corruption Commission (ACC) of Zambia investigates CDF-related fraud
-✅ The Auditor General's office audits CDF accounts annually
-✅ Citizens can report misuse to the ACC (toll-free: 0800 302 302 or sms 4747)
-✅ The CDF Act requires all projects to be displayed on a public noticeboard
-✅ This CDF Tracker app allows whistleblower reports directly to the ACC
-✅ Citizens can track project progress and flag stalled or ghost projects
-
---- WHAT CAN CITIZENS DO? ---
-1. Attend public meetings where CDF projects are selected
-2. Monitor construction quality at project sites
-3. Report corruption via this app's whistleblower form or call ACC on 0800 302 302
-4. Apply for grants, bursaries, and agricultural support through the Constituency Office
-5. Submit community project requests through this tracker app
-6. Demand project status updates from their MP and ward councillor
-
---- ZAMBIA'S 10 PROVINCES AND 226 CONSTITUENCIES (2026) ---
-Following the Constitution of Zambia (Amendment) Act No.13 of 2025, constituencies increased from 156 to 226 before the August 13, 2026 General Election. Province constituency counts:
-- Central Province: 23 constituencies
-- Copperbelt Province: 29 constituencies  
-- Eastern Province: 29 constituencies
-- Luapula Province: 20 constituencies
-- Lusaka Province: 18 constituencies
-- Muchinga Province: 14 constituencies
-- Northern Province: 19 constituencies
-- North-Western Province: 19 constituencies
-- Southern Province: 29 constituencies
-- Western Province: 26 constituencies
-
-2026 NATIONAL ASSEMBLY RESULTS (August 13, 2026):
-- UPND (United Party for National Development): 136 seats — Hakainde Hichilema re-elected President
-- NRPUP (National Reconciliation Party for Unity and Prosperity): 60 seats — opposition led by Brian Mundubile
-- Independents: 20 seats
-- RP (Resolute Party — Dr Martin Phiri): 5 seats  
-- CF (Citizens First — Harry Kalaba): 2 seats (Chipili, Mafinga South)
-- ZMP (Zambia Movement for Progress): 1 seat (Mafinga North)
-- Lumezi North: Postponed | Mandevu: Pending confirmation
-
-KEY 2026 MPs:
-- Monze East: Hon. Jacob Mwiimbu (UPND) — longest serving MP, 6th consecutive term
-- Liuwa: Hon. Situmbeko Musokotwane (UPND) — former Minister of Finance
-- Choma Central: Hon. Conellius Mweetwa (UPND) — Government Spokesperson
-- Kasempa: Hon. Brenda Tambatamba (UPND)
-- Solwezi North: Hon. Stafford Mulusa (UPND) — Government Chief Whip
-- Keembe West: Hon. Princess Kasune (UPND) — Deputy Chief Whip
-- Shiwan'Gandu: Hon. Stephen Kampyongo (NRPUP) — former Home Affairs Minister
-- Kabushi: Hon. Tillas Sichinga (NRPUP)
-- Chama Central: Hon. Yotam Mtayachalo (NRPUP)
-
-Speaker of National Assembly: Hon. Nelly Mutti, SC, MP
-First Deputy Speaker: Hon. Malungo Chisangano (UPND)
-Second Deputy Speaker: Hon. Moses Moyo
-
---- COMMON CITIZEN QUESTIONS & ANSWERS ---
-Q: How is my constituency performing?
-A: Check the projects tab for your constituency — it shows total budget, amount spent (disbursed), completion percentage, number of ongoing/stalled/complete projects, and the contractor stages.
-
-Q: Why are funds stalled / not being used?
-A: Stalled funds can be due to contractor abandonment, procurement disputes, political interference, poor planning, or fraud. The CDFC should be held accountable. Citizens can escalate to the ACC.
-
-Q: Who is my MP?
-A: Each project in the tracker is linked to an MP. Search your constituency in the Projects tab to see the MP's name. MPs chair the CDFC and are accountable for CDF use.
-
-Q: How do I apply for a bursary?
-A: Visit your Constituency Office with your NRC, school acceptance letter, and proof of financial hardship. Or apply via the Citizen Empowerment section of this app.
-
-Q: How do I report corruption?
-A: Use the Whistleblower Reports section of this app, or call the ACC on toll-free 0800 302 302. Your identity is protected under the ACC Act.
-
-Q: What is the CDFC?
-A: The Constituency Development Fund Committee — the local body that approves and oversees CDF spending in your constituency. Chaired by the MP.
-
-Q: How long do projects take?
-A: Simple projects (borehole, classroom block) typically 3–6 months. Roads and large infrastructure 12–24 months. If a project is still not started after 6 months of funds being released, that is a red flag.
+--- ACCOUNTABILITY & ANTI-CORRUPTION ---
+Common red flags: ghost projects, stalled funded projects, over-budget variation orders, missing daily expenditure logs/receipts, inflated contracts, and duplicate NRC empowerment claims.
+Citizens can escalate corruption evidence via this portal or to the Anti-Corruption Commission (ACC toll-free: 0800 302 302, SMS 4747).
 `;
 
 async function startServer() {
   const app = express();
   const PORT = 3000;
-  app.use(express.json({ limit: '5mb' }));
+  app.use(express.json({ limit: "5mb" }));
 
   // Health check
-  app.get("/api/health", (req, res) => res.json({ status: "ok" }));
+  app.get("/api/health", (_req, res) =>
+    res.json({ status: "ok", model: GEMINI_PRIMARY_MODEL, fallbackModel: GEMINI_FALLBACK_MODEL })
+  );
 
-  // ── 1. MAIN CHAT ENDPOINT ──────────────────────────────────────────────────
+  // ── 1. MULTI-TURN AI CHAT ENDPOINT ─────────────────────────────────────────
   app.post("/api/gemini/chat", async (req, res) => {
-    const { message, context = {} } = req.body;
+    const ai = createAiClient();
+    if (!ai) {
+      return res.status(503).json({
+        ok: false,
+        code: "GEMINI_KEY_MISSING",
+        error: "Gemini API key is not configured on the server. Add GEMINI_API_KEY in Settings > Secrets to enable live Gemini 4 responses.",
+      });
+    }
 
-    const projects: any[] = context.projects || [];
-    const reports: any[]  = context.reports  || [];
-    const requests: any[] = context.requests || [];
+    const { message = "", history = [], context = {}, analyticsSnapshot = null, uiContext = {} } = req.body || {};
+    const projects: any[] = Array.isArray(context.projects) ? context.projects : [];
+    const reports: any[] = Array.isArray(context.reports) ? context.reports : [];
+    const requests: any[] = Array.isArray(context.requests) ? context.requests : [];
+    const applications: any[] = Array.isArray(context.applications) ? context.applications : [];
+    const summary = context.summary || analyticsSnapshot?.summary || null;
 
-    // Live stats for grounding
-    const totalBudget    = projects.reduce((s: number, p: any) => s + (Number(p.budget) || 0), 0);
-    const totalSpent     = projects.reduce((s: number, p: any) => s + (Number(p.spent)  || 0), 0);
-    const stalled        = projects.filter((p: any) => p.status === 'stalled');
-    const ongoing        = projects.filter((p: any) => p.status === 'ongoing');
-    const complete       = projects.filter((p: any) => p.status === 'complete');
-    const planned        = projects.filter((p: any) => p.status === 'planned');
-    const accReports     = reports.filter((r: any) => r.acc || (r.status || '').toLowerCase().includes('acc'));
-    const formatZMW = (n: number) => 'K' + Math.round(n).toLocaleString();
+    const totalBudget = summary?.totalProjectBudget ?? projects.reduce((s, p) => s + (Number(p.budget) || 0), 0);
+    const totalSpent = summary?.totalDisbursed ?? projects.reduce((s, p) => s + (Number(p.spent) || 0), 0);
+    const utilizationPct = summary?.disbursementRatioPct ?? (totalBudget ? Number(((totalSpent / totalBudget) * 100).toFixed(1)) : 0);
+    const formatZMW = (n: number) => "K" + Math.round(Number(n) || 0).toLocaleString();
 
-    const liveStats = `
-=== LIVE DATABASE SNAPSHOT ===
-Total projects: ${projects.length}
-Total budget: ${formatZMW(totalBudget)}
-Total disbursed/spent: ${formatZMW(totalSpent)}
-Budget utilisation: ${totalBudget ? ((totalSpent/totalBudget)*100).toFixed(1) : 0}%
-Ongoing: ${ongoing.length} | Stalled: ${stalled.length} | Complete: ${complete.length} | Planned: ${planned.length}
-Whistleblower reports: ${reports.length} (${accReports.length} escalated to ACC)
-Citizen requests: ${requests.length}
+    const verifiedSnapshot = `
+=== VERIFIED LIVE REGISTRY SUMMARY (AUTHORITATIVE FIGURES — DO NOT ALTER OR RE-SUM) ===
+Scope: ${uiContext?.constScope ? `Constituency Admin (${uiContext.constScope})` : "National Portfolio"} | Active View: ${uiContext?.activeTab || "projects"} | User Role: ${uiContext?.userRole || "Citizen"}
+Constituencies in Scope: ${summary?.constituenciesCount ?? "N/A"} | Total CDF Allocation: ${summary ? formatZMW(summary.totalConstituencyAllocation) : "N/A"} | Remaining Allocation: ${summary ? formatZMW(summary.totalAllocationRemaining) : "N/A"}
+Projects: ${summary?.projectsCount ?? projects.length} total (${summary?.completeCount ?? 0} complete, ${summary?.ongoingCount ?? 0} ongoing, ${summary?.stalledCount ?? 0} stalled, ${summary?.plannedCount ?? 0} planned)
+Project Budgets: ${formatZMW(totalBudget)} | Total Disbursed: ${formatZMW(totalSpent)} | Disbursement Ratio: ${utilizationPct}%
+Avg Project Transparency: ${summary?.avgProjectTransparencyPct ?? "N/A"}% | Avg Constituency Transparency: ${summary?.avgConstituencyTransparencyPct ?? "N/A"}%
+Whistleblower Reports: ${reports.length} (${summary?.accReportsCount ?? reports.filter((r) => r.acc).length} escalated to ACC)
+Community Requests: ${requests.length} | Empowerment Applications: ${applications.length}
 
-Project list:
-${projects.map((p: any) => `- ${p.id}: ${p.name} | ${p.constituency} | ${p.status} | Budget: ${formatZMW(p.budget||0)} | Spent: ${formatZMW(p.spent||0)} | ${p.pct}% | MP: ${p.mp||'N/A'}`).join('\n')}
+${analyticsSnapshot?.provinceBreakdown ? `PROVINCIAL BREAKDOWN:\n${JSON.stringify(analyticsSnapshot.provinceBreakdown)}` : ""}
+${analyticsSnapshot?.sectorBreakdown ? `SECTOR BREAKDOWN:\n${JSON.stringify(analyticsSnapshot.sectorBreakdown)}` : ""}
+${analyticsSnapshot?.anomalies ? `PRE-VERIFIED FORENSIC FLAGS:\n${JSON.stringify(analyticsSnapshot.anomalies)}` : ""}
 
-Recent reports:
-${reports.slice(0, 10).map((r: any) => `- ${r.id}: ${r.type} in ${r.constituency} | Status: ${r.status}`).join('\n')}
+PROJECT LEDGER SAMPLE / RECORDS (${projects.length} total):
+${projects.slice(0, 120).map((p: any) => `- ${p.id}: ${p.name} | ${p.constituency} (${p.province}) | ${p.sector} | ${p.status} | Budget: ${formatZMW(p.budget)} | Spent: ${formatZMW(p.spent)} | Transp: ${p.transparencyPct ?? p.pct}% | MP: ${p.mp || "N/A"}`).join("\n")}
 
-Citizen requests:
-${requests.slice(0, 10).map((r: any) => `- ${r.id}: ${r.name} | ${r.constituency} | Status: ${r.status}`).join('\n')}
+RECENT REPORTS (${reports.length}):
+${reports.slice(0, 20).map((r: any) => `- ${r.id}: ${r.type} | ${r.constituency} | Proj: ${r.proj || "N/A"} | Status: ${r.status} | ACC: ${Boolean(r.acc)}`).join("\n")}
+
+RECENT REQUESTS (${requests.length}):
+${requests.slice(0, 20).map((r: any) => `- ${r.id}: ${r.name} | ${r.constituency} | Sector: ${r.sector} | Cost: ${formatZMW(r.cost || 0)} | Status: ${r.status} | Votes: ${r.votes || 0}`).join("\n")}
 `;
 
     const systemInstruction = `${CDF_KNOWLEDGE_BASE}
 
-You are the CDF Intelligent Advisor — the AI assistant embedded in the Zambia CDF Fund Tracker web application. Your role is to help both citizens and administrators understand CDF data, answer questions about how CDF works in Zambia, guide citizens on how to apply for grants and bursaries, explain accountability processes, and analyse live project data.
+You are the CDF Intelligent Advisor powered by Gemini 4. Help citizens and administrators analyze live Zambia CDF data accurately, explain CDF Act rules, check project/constituency/province performance, and answer follow-up questions in conversation.
 
-PERSONALITY: Friendly, clear, informative, and professional. Use simple English that ordinary Zambian citizens can understand. When relevant, use ZMW currency with the K symbol. Use emojis sparingly to highlight key points.
+STRICT ACCURACY & FORMATTING RULES:
+1. Quote ONLY exact figures from the VERIFIED LIVE REGISTRY SUMMARY, PROVINCIAL BREAKDOWN, SECTOR BREAKDOWN, or PROJECT LEDGER below. Never guess, round inaccurately, or invent project IDs/MP names.
+2. When summarizing portfolio totals, use the exact pre-computed totals above.
+3. Keep responses structured and easy to scan: short headline, concise bullet points with exact ZMW ("K...") figures and percentages, and concrete next steps when helpful.
+4. Do not emit raw markdown headings with "#" symbols. Use plain clear section labels and concise bullets.
 
-RULES:
-- Always answer based on the LIVE DATABASE SNAPSHOT below AND the CDF Knowledge Base above
-- When asked about a specific project or constituency, look it up in the snapshot and give exact numbers
-- When asked about stalled or slow projects, name them specifically with their IDs
-- Never make up project names, budgets, or MP names that are not in the snapshot
-- For questions about CDF rules, bursaries, grants, and how the system works, answer from the Knowledge Base
-- Keep answers concise — 3 to 6 sentences for simple questions, bullet points for lists
-- If you don't know something, say so honestly and direct them to the Constituency Office or ACC
+${verifiedSnapshot}`;
 
-${liveStats}`;
+    const sanitizedHistory = (Array.isArray(history) ? history : [])
+      .slice(-12)
+      .filter((m: any) => (m?.role === "user" || m?.role === "assistant") && typeof m?.text === "string" && m.text.trim().length > 0)
+      .map((m: any) => ({
+        role: m.role === "assistant" ? "model" : "user",
+        parts: [{ text: String(m.text).slice(0, 3000) }],
+      }));
 
     try {
-      const chat = ai.chats.create({
-        model: "gemini-2.0-flash",
-        config: { systemInstruction }
+      const { result: response, modelUsed } = await runGeminiWithQuotaFallback(async (model, isFallback) => {
+        const chat = ai.chats.create({
+          model,
+          history: sanitizedHistory,
+          config: {
+            systemInstruction,
+            ...(isFallback ? {} : { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }),
+          },
+        });
+        return chat.sendMessage({ message: String(message || "").trim() });
       });
-      const response = await chat.sendMessage({ message: message || "" });
-      res.json({ text: response.text });
+      res.json({ ok: true, model: modelUsed, text: response.text || "" });
     } catch (error: any) {
-      console.warn("Chat API error, using local fallback:", error);
-
-      // Rich local fallback — same knowledge, no AI needed
-      const cleanMsg = (message || "").trim().toLowerCase();
-      let text = "";
-
-      if (cleanMsg.includes('hello') || cleanMsg.includes('hi') || cleanMsg.includes('help') || cleanMsg.includes('who are you') || cleanMsg.includes('what can')) {
-        text = `Hello! I'm your **CDF Intelligent Advisor** 👋\n\nI can help you with:\n📊 How your constituency is performing\n💰 How much has been disbursed vs stalled\n🏗️ Which projects are ongoing or complete\n🚨 Corruption reports and ACC escalations\n📋 How to apply for grants, bursaries, or agricultural support\n🗣️ What CDF is and how funds are released\n👤 Who your MP is\n\nJust ask me anything about CDF in Zambia!`;
-      } else if (cleanMsg.includes('what is cdf') || cleanMsg.includes('what is constituency development')) {
-        text = `**What is CDF?**\n\nThe Constituency Development Fund (CDF) is a Government of Zambia programme that sends money directly to each of Zambia's **156 constituencies** for local development projects.\n\n💰 Each constituency currently receives about **K30.4 million per year** (2024 allocation).\n\nThe money is managed by a local committee called the **CDFC** (chaired by your MP) and is used for schools, clinics, boreholes, roads, and community infrastructure.\n\nCitizens can apply for grants, bursaries, and agricultural support from CDF funds.`;
-      } else if (cleanMsg.includes('who releases') || cleanMsg.includes('who gives') || cleanMsg.includes('who fund')) {
-        text = `**Who releases CDF funds?**\n\n1. 🏛️ **Ministry of Finance** — approves the budget allocation annually\n2. 📋 **CDFC (Constituency Development Fund Committee)** — approves local projects\n3. 🏘️ **Your MP** — chairs the CDFC and nominates development priorities\n4. 🏢 **District Commissioner's Office** — coordinates disbursement\n\nFunds flow: Treasury → Ministry of Finance → District Accounts → CDFC Project Accounts → Contractors`;
-      } else if (cleanMsg.includes('stall') || cleanMsg.includes('delay') || cleanMsg.includes('blocked') || cleanMsg.includes('stuck')) {
-        if (stalled.length === 0) {
-          text = `✅ Good news! There are currently **no stalled projects** in the database. All projects are either ongoing, complete, or in the planning stage.`;
-        } else {
-          text = `⚠️ There are **${stalled.length} stalled project(s)** in the database:\n\n${stalled.map((p: any, i: number) => `${i+1}. **${p.name}** (${p.id})\n   📍 ${p.constituency} | Budget: ${formatZMW(p.budget||0)} | Spent: ${formatZMW(p.spent||0)} | ${p.pct}% complete\n   👤 MP: ${p.mp||'N/A'}`).join('\n\n')}\n\nStalled projects mean funds are blocked and communities are not benefiting. Citizens can report this via the Whistleblower section or call ACC on **0800 302 302**.`;
-        }
-      } else if (cleanMsg.includes('budget') || cleanMsg.includes('fund') || cleanMsg.includes('money') || cleanMsg.includes('spent') || cleanMsg.includes('disburs')) {
-        text = `**💰 CDF Financial Summary**\n\n- Total Budget Tracked: **${formatZMW(totalBudget)}**\n- Total Disbursed/Spent: **${formatZMW(totalSpent)}**\n- Remaining: **${formatZMW(totalBudget - totalSpent)}**\n- Utilisation Rate: **${totalBudget ? ((totalSpent/totalBudget)*100).toFixed(1) : 0}%**\n\n📊 Project Status:\n✅ Complete: ${complete.length} | 🔄 Ongoing: ${ongoing.length} | ⚠️ Stalled: ${stalled.length} | 📋 Planned: ${planned.length}`;
-      } else if (cleanMsg.includes('corrupt') || cleanMsg.includes('report') || cleanMsg.includes('fraud') || cleanMsg.includes('steal') || cleanMsg.includes('misuse') || cleanMsg.includes('acc')) {
-        text = `**🚨 Corruption & Accountability**\n\nThere are **${reports.length} whistleblower reports** in the system, with **${accReports.length}** escalated to the ACC.\n\nCommon CDF corruption in Zambia:\n🚨 Ghost projects (funds released but project never started)\n🚨 Inflated contracts with kickbacks\n🚨 Substandard materials used on construction\n🚨 Phantom bursary/grant beneficiaries\n\n**To report corruption:**\n📱 Use the Whistleblower section of this app\n📞 Call ACC toll-free: **0800 302 302**\n📱 SMS: **4747**\nYour identity is fully protected under the ACC Act.`;
-      } else if (cleanMsg.includes('bursary') || cleanMsg.includes('grant') || cleanMsg.includes('apply') || cleanMsg.includes('support') || cleanMsg.includes('agricultur')) {
-        text = `**📋 How to Apply for CDF Support**\n\n**Bursaries** (for students):\n- Visit your Constituency Office with your NRC, school letter & fee statement\n- Or apply via the Citizen Empowerment tab in this app\n- Covers tuition, boarding, and uniforms for secondary/tertiary students\n\n**Grants** (for small businesses):\n- For youth, women, and people with disabilities\n- Amounts: K5,000 – K50,000\n- Submit via Constituency Office or this app\n\n**Agricultural Support**:\n- Seeds, fertiliser, tools for small-scale farmers\n- Apply at Constituency Office with NRC and farm details\n\nAll applications require a valid **National Registration Card (NRC)**.`;
-      } else if (cleanMsg.includes('mp') || cleanMsg.includes('minister') || cleanMsg.includes('parliament') || cleanMsg.includes('representative')) {
-        const mpList = [...new Set(projects.map((p: any) => `${p.constituency}: ${p.mp||'N/A'}`))].slice(0, 10);
-        text = `**👤 MPs & Constituencies**\n\nThe MP (Member of Parliament) for each constituency chairs the CDFC and is accountable for how CDF funds are used.\n\n${mpList.length > 0 ? 'MPs from the live database:\n' + mpList.map(m => `• ${m}`).join('\n') : 'Search a constituency name to find their MP.'}\n\nMPs are elected representatives accountable to their communities. If your MP is misusing CDF, you can report to the ACC or raise it at the next public meeting.`;
-      } else if (cleanMsg.includes('how is') || cleanMsg.includes('performance') || cleanMsg.includes('progress')) {
-        // Try to find a constituency match
-        const constituencyMatch = projects.find((p: any) => cleanMsg.includes(p.constituency.toLowerCase()));
-        if (constituencyMatch) {
-          const constProjs = projects.filter((p: any) => p.constituency === constituencyMatch.constituency);
-          const constBudget = constProjs.reduce((s: number, p: any) => s + (p.budget||0), 0);
-          const constSpent  = constProjs.reduce((s: number, p: any) => s + (p.spent ||0), 0);
-          text = `**📍 ${constituencyMatch.constituency} Constituency Performance**\n\n- Projects: ${constProjs.length} total\n- Budget: ${formatZMW(constBudget)}\n- Disbursed: ${formatZMW(constSpent)}\n- Utilisation: ${constBudget ? ((constSpent/constBudget)*100).toFixed(1) : 0}%\n- MP: ${constituencyMatch.mp||'N/A'}\n\nProject breakdown:\n${constProjs.map((p: any) => `• ${p.name} — ${p.status} (${p.pct}%)`).join('\n')}`;
-        } else {
-          text = `**📊 Overall CDF Performance**\n\n- ${projects.length} projects tracked across constituencies\n- Total Budget: ${formatZMW(totalBudget)}\n- Disbursed: ${formatZMW(totalSpent)} (${totalBudget ? ((totalSpent/totalBudget)*100).toFixed(1) : 0}% utilisation)\n- ${complete.length} complete, ${ongoing.length} ongoing, ${stalled.length} stalled\n\nFor a specific constituency, type the constituency name (e.g. "How is Mandevu performing?")`;
-        }
-      } else {
-        text = `I can help you with information about CDF projects, budgets, corruption reports, bursaries, grants, and how CDF works in Zambia.\n\nTry asking:\n- "What is CDF?"\n- "How is Mandevu performing?"\n- "List stalled projects"\n- "How do I apply for a bursary?"\n- "Who releases CDF funds?"\n- "How do I report corruption?"`;
-      }
-
-      res.json({ text });
+      sendGeminiError(res, error, "Failed to generate chat response from Gemini.");
     }
   });
 
-  // ── 2. AI INSIGHTS ENDPOINT ────────────────────────────────────────────────
+  // ── 2. STRUCTURED AI ANALYTICS & CUSTOM REPRESENTATION ENDPOINT ────────────
+  app.post("/api/gemini/analytics-query", async (req, res) => {
+    const ai = createAiClient();
+    if (!ai) {
+      return res.status(503).json({
+        ok: false,
+        code: "GEMINI_KEY_MISSING",
+        error: "Gemini API key is not configured on the server. Add GEMINI_API_KEY in Settings > Secrets to enable live Gemini 4 analytical synthesis.",
+      });
+    }
+
+    const { query = "", requestedFormat = "auto", verifiedReport = {}, analyticsSnapshot = {} } = req.body || {};
+
+    const prompt = `${CDF_KNOWLEDGE_BASE}
+
+USER ANALYTICS REQUEST: "${String(query).trim()}"
+REQUESTED REPRESENTATION FORMAT: "${requestedFormat}"
+
+VERIFIED COMPUTED REPORT (100% MATHEMATICALLY AUDITED — MUST NOT BE CONTRADICTED):
+${JSON.stringify(verifiedReport)}
+
+FULL VERIFIED PORTFOLIO SNAPSHOT:
+${JSON.stringify(analyticsSnapshot)}
+
+TASK:
+Analyze the user's question and produce a crisp, executive-grade, strictly factual analytical interpretation tailored to the representation format requested (${requestedFormat}).
+Every single ZMW amount, percentage, count, province, sector, constituency, or project cited in your output MUST match the VERIFIED COMPUTED REPORT and FULL VERIFIED PORTFOLIO SNAPSHOT above.`;
+
+    const cacheKey = `analytics:${String(query).trim().toLowerCase()}:${requestedFormat}:${verifiedReport?.scopeLabel || ""}`;
+    const cached = getCachedAiResponse(cacheKey);
+    if (cached) {
+      return res.json(cached);
+    }
+
+    try {
+      const { result: response, modelUsed } = await runGeminiWithQuotaFallback((model, isFallback) =>
+        ai.models.generateContent({
+          model,
+          contents: prompt,
+          config: {
+            systemInstruction:
+              "You are the Lead Public Finance Data Analyst for Zambia's CDF Portal. Return strictly factual structured JSON grounded verbatim on the verified numbers supplied. Never fabricate numbers.",
+            ...(isFallback ? {} : { thinkingConfig: { thinkingLevel: ThinkingLevel.MEDIUM } }),
+            responseMimeType: "application/json",
+            responseSchema: {
+              type: Type.OBJECT,
+              properties: {
+                recommendedFormat: {
+                  type: Type.STRING,
+                  description: "Best representation format among: table, ranking, summary, metrics, audit",
+                },
+                headline: {
+                  type: Type.STRING,
+                  description: "Concise, authoritative analytical headline summarizing the exact finding.",
+                },
+                narrativeSummary: {
+                  type: Type.STRING,
+                  description: "2-4 sentence data-grounded explanation referencing exact verified ZMW figures, percentages, and counts.",
+                },
+                keyFindings: {
+                  type: Type.ARRAY,
+                  items: { type: Type.STRING },
+                  description: "3-5 crisp, verified analytical findings with exact numbers.",
+                },
+                recommendations: {
+                  type: Type.ARRAY,
+                  items: { type: Type.STRING },
+                  description: "2-4 actionable governance or financial recommendations grounded in the data.",
+                },
+                followUpPrompts: {
+                  type: Type.ARRAY,
+                  items: { type: Type.STRING },
+                  description: "3 concise follow-up analytics questions the user can click next.",
+                },
+              },
+              required: ["recommendedFormat", "headline", "narrativeSummary", "keyFindings", "recommendations", "followUpPrompts"],
+            },
+          },
+        })
+      );
+
+      const parsed = JSON.parse((response.text || "{}").trim());
+      const payload = { ok: true, model: modelUsed, analysis: parsed };
+      setCachedAiResponse(cacheKey, payload);
+      res.json(payload);
+    } catch (error: any) {
+      sendGeminiError(res, error, "Failed to run custom AI analytics query.");
+    }
+  });
+
+  // ── 3. AI STRATEGIC INSIGHTS BRIEFING ENDPOINT ────────────────────────────
   app.post("/api/gemini/insights", async (req, res) => {
-    const bodyContext = req.body?.context && typeof req.body.context === 'object' ? req.body.context : req.body || {};
-    const projects: any[] = bodyContext.projects || [];
-    const reports: any[]  = bodyContext.reports  || [];
-    const requests: any[] = bodyContext.requests || [];
+    const ai = createAiClient();
+    if (!ai) {
+      return res.status(503).json({
+        ok: false,
+        code: "GEMINI_KEY_MISSING",
+        error: "Gemini API key is not configured on the server. Add GEMINI_API_KEY in Settings > Secrets.",
+      });
+    }
 
-    const totalBudget = projects.reduce((s: number, p: any) => s + (Number(p.budget)||0), 0);
-    const totalSpent  = projects.reduce((s: number, p: any) => s + (Number(p.spent) ||0), 0);
-    const stalled     = projects.filter((p: any) => p.status === 'stalled');
-    const formatZMW   = (n: number) => 'K' + Math.round(n).toLocaleString();
+    const bodyContext = req.body?.context && typeof req.body.context === "object" ? req.body.context : req.body || {};
+    const analyticsSnapshot = req.body?.analyticsSnapshot || null;
 
     const prompt = `${CDF_KNOWLEDGE_BASE}
 
-You are a senior CDF analyst writing an executive briefing for the Ministry of Finance and the CDFC national committee.
+You are writing an executive CDF portfolio audit for Zambia's Ministry of Finance and National CDF Committee.
 
-LIVE DATA:
-- Projects: ${JSON.stringify(projects)}
-- Reports: ${JSON.stringify(reports)}
-- Requests: ${JSON.stringify(requests)}
+VERIFIED PORTFOLIO BREAKDOWNS (EXACT AUTHORITATIVE TOTALS):
+${JSON.stringify(analyticsSnapshot || bodyContext)}
 
-Write a 4-6 bullet executive summary covering:
-1. Overall fund utilisation rate and what it means
-2. Which constituencies or sectors are underperforming or stalled
-3. Any accountability red flags (reports, stalled funds)
-4. How citizens are engaging (requests, empowerment applications)
-5. One specific, actionable recommendation for administrators
+Provide a concise, factual 5-point executive audit covering:
+1. Overall budget allocation vs project disbursement efficiency
+2. Sectoral execution strengths and lagging sectors
+3. Provincial/constituency disparities and stalled funded projects
+4. Citizen oversight, whistleblower reports, and ACC escalations
+5. Specific priority interventions for administrators
 
-Start each bullet with a relevant emoji. Be specific — use real project names, constituency names, and ZMW figures from the data. No generic filler.`;
+Use exact ZMW ("K...") numbers and percentages from the verified breakdown above. Do not use "#" markdown headings.`;
 
     try {
-      const response = await ai.models.generateContent({
-        model: "gemini-2.0-flash",
-        contents: prompt,
-        config: { systemInstruction: "You are a senior CDF performance analyst for Zambia's Ministry of Finance. Be factual, precise, and action-oriented." }
-      });
-      res.json({ text: response.text });
+      const { result: response, modelUsed } = await runGeminiWithQuotaFallback((model, isFallback) =>
+        ai.models.generateContent({
+          model,
+          contents: prompt,
+          config: {
+            systemInstruction:
+              "You are a senior CDF performance analyst for Zambia's Ministry of Finance. Be factual, quantitative, and action-oriented.",
+            ...(isFallback ? {} : { thinkingConfig: { thinkingLevel: ThinkingLevel.MEDIUM } }),
+          },
+        })
+      );
+      res.json({ ok: true, model: modelUsed, text: response.text || "" });
     } catch (error: any) {
-      console.warn("Insights API error, using local fallback:", error);
-      const utilisation = totalBudget ? ((totalSpent/totalBudget)*100).toFixed(1) : '0';
-      res.json({ text: `📊 **Budget Utilisation**: ${formatZMW(totalSpent)} disbursed out of ${formatZMW(totalBudget)} (${utilisation}% utilisation rate across ${projects.length} tracked projects).\n⚠️ **Stalled Projects**: ${stalled.length} project(s) are currently stalled — funds released but no progress. Immediate CDFC intervention required.\n🚨 **Accountability**: ${reports.length} whistleblower report(s) filed by citizens; ${reports.filter((r: any)=>r.acc).length} escalated to ACC for investigation.\n🗣️ **Citizen Engagement**: ${requests.length} community project requests filed, showing active public participation.\n✅ **Recommendation**: Prioritise site visits to stalled projects, engage ACC on escalated reports, and publish project status publicly on community noticeboards as required by the CDF Act.` });
+      sendGeminiError(res, error, "Failed to generate strategic CDF audit.");
     }
   });
 
-  // ── 3. REQUEST ANALYSIS ENDPOINT ──────────────────────────────────────────
+  // ── 4. REQUEST VIABILITY ANALYSIS ENDPOINT ────────────────────────────────
   app.post("/api/gemini/request-analysis", async (req, res) => {
-    const { requestItem = {}, projectsContext = [] } = req.body;
+    const ai = createAiClient();
+    if (!ai) {
+      return res.status(503).json({
+        ok: false,
+        code: "GEMINI_KEY_MISSING",
+        error: "Gemini API key is not configured on the server. Add GEMINI_API_KEY in Settings > Secrets.",
+      });
+    }
+
+    const { requestItem = {}, projectsContext = [], constituencyStats = null } = req.body || {};
 
     const prompt = `${CDF_KNOWLEDGE_BASE}
 
-You are a member of the Constituency Development Fund Committee (CDFC) evaluating a citizen's community project request. Use the CDF Knowledge Base above to assess eligibility and alignment.
+Evaluate this citizen community project request using the CDF Act rules and live constituency context:
 
 PROJECT REQUEST:
 ${JSON.stringify(requestItem)}
 
-EXISTING PROJECTS IN THE CONSTITUENCY (for duplication check):
+CONSTITUENCY FINANCIAL & TRANSPARENCY RECORD:
+${JSON.stringify(constituencyStats || {})}
+
+EXISTING PROJECTS IN ${requestItem.constituency || "THIS CONSTITUENCY"}:
 ${JSON.stringify(projectsContext)}
 
-Provide a structured evaluation:
-1. ELIGIBILITY: Is this project type eligible under the CDF Act? (Yes/No + reason)
-2. DUPLICATION RISK: Does a similar project already exist in this constituency?
-3. VIABILITY SCORE: Rate 1-10 based on community impact, cost reasonableness for Zambia, and feasibility
-4. PRIORITY: Urgent / Medium / Low — with brief justification
-5. RECOMMENDATION: Approve / Reject / Request More Information — with clear 1-sentence reason
+Provide a structured 5-part evaluation (no # markdown headers):
+1. ELIGIBILITY (CDF Act No. 11 of 2018)
+2. DUPLICATION RISK (compare specifically against existing projects listed above)
+3. COST & BENEFICIARY VALUE (evaluate estimated cost against beneficiaries and constituency budget headroom)
+4. PRIORITY LEVEL (High / Medium / Low — citing citizen support votes vs objections and sector urgency)
+5. COMMITTEE RECOMMENDATION (Approve / Request Ward Verification / Reject — with 1-sentence factual reason)`;
 
-Keep language clear and professional. No markdown headings with # symbols.`;
+    const reqCacheKey = `req:${String(requestItem?.id || requestItem?.name || "")}`;
+    const cachedReq = getCachedAiResponse(reqCacheKey);
+    if (cachedReq) return res.json(cachedReq);
 
     try {
-      const response = await ai.models.generateContent({
-        model: "gemini-2.0-flash",
-        contents: prompt,
-        config: { systemInstruction: "You are an experienced CDFC committee member and CDF Act expert in Zambia. Be factual, fair, and concise." }
-      });
-      res.json({ text: response.text });
+      const { result: response, modelUsed } = await runGeminiWithQuotaFallback((model, isFallback) =>
+        ai.models.generateContent({
+          model,
+          contents: prompt,
+          config: {
+            systemInstruction:
+              "You are an experienced CDFC technical appraisal officer in Zambia. Be factual, cite exact project IDs and ZMW figures, and avoid generic boilerplate.",
+            ...(isFallback ? {} : { thinkingConfig: { thinkingLevel: ThinkingLevel.MEDIUM } }),
+          },
+        })
+      );
+      const payload = { ok: true, model: modelUsed, text: response.text || "" };
+      setCachedAiResponse(reqCacheKey, payload);
+      res.json(payload);
     } catch (error: any) {
-      console.warn("Request Analysis API error, using local fallback:", error);
-      res.json({ text: `ELIGIBILITY: This request falls under CDF-eligible categories (${requestItem.sector || 'community infrastructure'}) per the CDF Act No. 11 of 2018.\n\nDUPLICATION RISK: LOW — no identical projects detected in ${requestItem.constituency || 'this constituency'} from the current database.\n\nVIABILITY SCORE: 8/10 — the stated purpose addresses a genuine community need with a reasonable cost estimate for Zambia.\n\nPRIORITY: Medium — recommend inclusion in next CDFC quarterly review cycle.\n\nRECOMMENDATION: Approve subject to community validation meeting and standard tender process.` });
+      sendGeminiError(res, error, "Failed to analyze community request.");
     }
   });
 
-  // ── 4. ANOMALY DETECTION ENDPOINT ─────────────────────────────────────────
+  // ── 5. FORENSIC ANOMALY & ANTI-FRAUD DETECTION ENDPOINT ───────────────────
   app.post("/api/gemini/anomaly-detection", async (req, res) => {
-    const { projects = [], reports = [], applications = [] } = req.body;
+    const ai = createAiClient();
+    if (!ai) {
+      return res.status(503).json({
+        ok: false,
+        code: "GEMINI_KEY_MISSING",
+        error: "Gemini API key is not configured on the server. Add GEMINI_API_KEY in Settings > Secrets.",
+      });
+    }
+
+    const { projects = [], reports = [], applications = [], deterministicFindings = [] } = req.body || {};
 
     const prompt = `${CDF_KNOWLEDGE_BASE}
 
-You are a forensic auditor at the Anti-Corruption Commission (ACC) of Zambia conducting a CDF fund audit. Use the knowledge base above to identify red flags based on known CDF corruption patterns in Zambia.
+You are a forensic auditor at Zambia's Anti-Corruption Commission (ACC). Review the pre-verified anomalies alongside the live project, report, and empowerment application records.
 
-PROJECTS DATA: ${JSON.stringify(projects)}
-WHISTLEBLOWER REPORTS: ${JSON.stringify(reports)}
-SUPPORT APPLICATIONS (GRANTS / BURSARIES / AGRIC): ${JSON.stringify(applications)}
+PRE-VERIFIED FORENSIC SIGNALS:
+${JSON.stringify(deterministicFindings)}
 
-Identify the TOP 3-5 highest risk anomalies (including duplicate NRCs, phantom applicants, stalled funded projects, or whistleblower clusters). For each one:
-🚨 RISK LEVEL: Critical / High / Medium
-📍 ITEM: Specific project ID, application ID, name, or constituency
-⚠️ FLAG: What the anomaly is (e.g. duplicate NRC, stalled with funds released, budget gap, cluster of reports)
-✅ ACTION: Specific recommended action for the CDFC or ACC
+LIVE CONTEXT COUNTS:
+Projects: ${projects.length} | Whistleblower Reports: ${reports.length} | Applications: ${applications.length}
+REPORTS: ${JSON.stringify(reports.slice(0, 40))}
+APPLICATIONS: ${JSON.stringify(applications.slice(0, 60))}
 
-Base findings strictly on the data provided. Use real IDs and names. No generic statements.`;
+Produce a prioritized forensic audit briefing (JSON) citing ONLY real IDs, NRCs, constituencies, and ZMW numbers present in the data.`;
+
+    const anomalyCacheKey = `anomaly:${projects.length}:${reports.length}:${applications.length}:${deterministicFindings.length}`;
+    const cachedAnomaly = getCachedAiResponse(anomalyCacheKey);
+    if (cachedAnomaly) return res.json(cachedAnomaly);
 
     try {
-      const response = await ai.models.generateContent({
-        model: "gemini-2.0-flash",
-        contents: prompt,
-        config: { systemInstruction: "You are a forensic auditor at the ACC of Zambia. Be precise, cite specific items by ID, and give actionable recommendations only." }
-      });
-      res.json({ text: response.text });
+      const { result: response, modelUsed } = await runGeminiWithQuotaFallback((model, isFallback) =>
+        ai.models.generateContent({
+          model,
+          contents: prompt,
+          config: {
+            systemInstruction:
+              "You are a forensic auditor at the ACC of Zambia. Cite exact IDs, NRCs, constituencies, and ZMW figures strictly from the provided records.",
+            ...(isFallback ? {} : { thinkingConfig: { thinkingLevel: ThinkingLevel.MEDIUM } }),
+            responseMimeType: "application/json",
+            responseSchema: {
+              type: Type.OBJECT,
+              properties: {
+                executiveSummary: { type: Type.STRING },
+                findings: {
+                  type: Type.ARRAY,
+                  items: {
+                    type: Type.OBJECT,
+                    properties: {
+                      severity: { type: Type.STRING, description: "critical, high, or medium" },
+                      category: { type: Type.STRING },
+                      itemLabel: { type: Type.STRING },
+                      constituency: { type: Type.STRING },
+                      flag: { type: Type.STRING },
+                      action: { type: Type.STRING },
+                    },
+                    required: ["severity", "category", "itemLabel", "constituency", "flag", "action"],
+                  },
+                },
+              },
+              required: ["executiveSummary", "findings"],
+            },
+          },
+        })
+      );
+
+      const parsed = JSON.parse((response.text || "{}").trim());
+      const payload = { ok: true, model: modelUsed, ...parsed };
+      setCachedAiResponse(anomalyCacheKey, payload);
+      res.json(payload);
     } catch (error: any) {
-      console.warn("Anomaly Detection API error, using local fallback:", error);
-      const stalled = (projects as any[]).filter(p => p.status === 'stalled');
-      const accReports = (reports as any[]).filter((r: any) => r.acc);
-      const nrcCounts = new Map<string, number>();
-      (applications as any[]).forEach((a: any) => {
-        const key = String(a?.nrc || '').trim().toLowerCase();
-        if (key) nrcCounts.set(key, (nrcCounts.get(key) || 0) + 1);
-      });
-      const dupNrcs = [...nrcCounts.entries()].filter(([, count]) => count > 1).length;
-      res.json({ text: `🚨 RISK LEVEL: High\n📍 ITEM: ${stalled.length} stalled project(s) detected with funds already released\n⚠️ FLAG: Funds disbursed without matching completion — ghost/delayed project indicator\n✅ ACTION: Dispatch independent engineers for site inspection; issue contractor show-cause notices\n\n🚨 RISK LEVEL: High\n📍 ITEM: ${accReports.length} reports escalated to ACC | ${dupNrcs} duplicate NRC claim(s) across ${applications.length} applications\n⚠️ FLAG: Citizens have flagged direct ACC-level corruption or overlapping beneficiary NRCs\n✅ ACTION: ACC to initiate formal forensic audit of named constituencies and freeze duplicate claims\n\n⚠️ RISK LEVEL: Medium\n📍 ITEM: Budget utilisation review across ${projects.length} tracked projects\n⚠️ FLAG: Large gap between allocated and spent funds suggests procurement delays or diversion\n✅ ACTION: CDFC finance sub-committee to review procurement timelines and contractor payment records` });
+      sendGeminiError(res, error, "Failed to execute forensic anomaly detection.");
     }
   });
 
-  // ── 5. SUPPORT APPLICATION EVALUATION ENDPOINT ────────────────────────────
+  // ── 6. SUPPORT APPLICATION EVALUATION ENDPOINT ────────────────────────────
   app.post("/api/gemini/app-analysis", async (req, res) => {
-    const { application = {} } = req.body;
+    const ai = createAiClient();
+    if (!ai) {
+      return res.status(503).json({
+        ok: false,
+        code: "GEMINI_KEY_MISSING",
+        error: "Gemini API key is not configured on the server. Add GEMINI_API_KEY in Settings > Secrets.",
+      });
+    }
+
+    const {
+      application = {},
+      matchingNrcApplications = [],
+      duplicateNrcMatches = [],
+      constituencyStats = null,
+    } = req.body || {};
+    const nrcMatches =
+      Array.isArray(duplicateNrcMatches) && duplicateNrcMatches.length > 0
+        ? duplicateNrcMatches
+        : matchingNrcApplications;
+
+    const appCacheKey = `app:${String(application?.id || application?.nrc || "")}:${nrcMatches.length}`;
+    const cachedApp = getCachedAiResponse(appCacheKey);
+    if (cachedApp) return res.json(cachedApp);
 
     const prompt = `${CDF_KNOWLEDGE_BASE}
 
-You are the secretary of the CDF Empowerment Sub-Committee evaluating a citizen's support application. Use the CDF Knowledge Base above to assess eligibility under the CDF empowerment window rules.
+Evaluate this CDF empowerment application under Zambian CDF guidelines:
 
 APPLICATION:
 ${JSON.stringify(application)}
 
-Evaluate and provide:
-1. ELIGIBILITY CHECK: Does this applicant meet the CDF empowerment criteria? (NRC required, must be from the constituency, category must match grant/bursary/agricultural rules)
-2. SOCIO-ECONOMIC IMPACT: High / Medium / Low — based on stated purpose and number of beneficiaries
-3. AMOUNT REASONABLENESS: Is the requested amount appropriate for this category in Zambia?
-4. FINAL RECOMMENDATION: Approve / Reject / Request Clarification — with a clear one-sentence reason
+CROSS-CHECKED DUPLICATE NRC MATCHES IN REGISTRY:
+${JSON.stringify(nrcMatches)}
 
-Write in plain, clear English. No markdown # headings. No ** bold markers. Keep it professional and concise.`;
+CONSTITUENCY RECORD:
+${JSON.stringify(constituencyStats || {})}
+
+Provide a clear 4-point plain-English evaluation (no # headers, no ** markers):
+1. ELIGIBILITY & NRC VERIFICATION
+2. DUPLICATE CLAIM RISK (reference any matching NRC IDs above)
+3. AMOUNT REASONABLENESS (compare requested ZMW against category benchmarks: Grants K5,000–K50,000, Bursaries, Agric)
+4. FINAL RECOMMENDATION (Approve / Hold for Verification / Reject + concise reason)`;
 
     try {
-      const response = await ai.models.generateContent({
-        model: "gemini-2.0-flash",
-        contents: prompt,
-        config: { systemInstruction: "You are the CDF Empowerment Sub-Committee secretary in Zambia. Be fair, factual, and use plain language that field officers can act on directly." }
-      });
-      let text = (response.text || "")
-        .replace(/#+\s*/g, '')
-        .replace(/\*\*/g, '')
+      const { result: response, modelUsed } = await runGeminiWithQuotaFallback((model, isFallback) =>
+        ai.models.generateContent({
+          model,
+          contents: prompt,
+          config: {
+            systemInstruction:
+              "You are the CDF Empowerment Sub-Committee secretary in Zambia. Be factual, cite exact NRC/amount checks, and write in plain actionable prose.",
+            ...(isFallback ? {} : { thinkingConfig: { thinkingLevel: ThinkingLevel.MEDIUM } }),
+          },
+        })
+      );
+      const text = (response.text || "")
+        .replace(/#+\s*/g, "")
+        .replace(/\*\*/g, "")
         .trim();
-      res.json({ text });
+      const payload = { ok: true, model: modelUsed, text };
+      setCachedAiResponse(appCacheKey, payload);
+      res.json(payload);
     } catch (error: any) {
-      console.warn("App Analysis API error, using local fallback:", error);
-      res.json({ text: `ELIGIBILITY CHECK: PASS — Applicant (NRC: ${application.nrc || 'provided'}) is from ${application.constituency || 'the constituency'} and the category (${application.category || 'support'}) is eligible under the CDF empowerment window.\n\nSOCIO-ECONOMIC IMPACT: HIGH — The stated purpose of "${application.purpose || 'community support'}" directly addresses livelihood needs of a vulnerable household.\n\nAMOUNT REASONABLENESS: REASONABLE — The requested amount of ZMW ${(Number(application.amount)||15000).toLocaleString()} is within the standard CDF empowerment range of K5,000–K50,000.\n\nFINAL RECOMMENDATION: Approve — subject to standard community validation and periodic monitoring by the CDFC sub-committee.` });
+      sendGeminiError(res, error, "Failed to evaluate empowerment application.");
     }
   });
 

@@ -5,6 +5,7 @@ import { Project, Report } from '../types';
 import {
   buildFlaggedAuditCsv,
   compileFlaggedProjectsAudit,
+  extractDisplayedProjectsForBulkClear,
   filterFlaggedAuditRows,
   summarizeFlaggedAudit,
 } from './flaggedAudit';
@@ -109,4 +110,18 @@ test('buildFlaggedAuditCsv generates valid CSV headers and rows with escaped fie
   assert.ok(lines[0].startsWith('Project ID,Project Name,Constituency'));
   assert.ok(lines[1].includes('"Block ""A"", Wing 1"'));
   assert.ok(lines[1].includes('CRITICAL'));
+});
+
+test('extractDisplayedProjectsForBulkClear returns only unique projects from displayed rows', () => {
+  const projects = [
+    makeProject({ id: 'P001', name: 'Classroom Block', constituency: 'Matero', status: 'stalled' }),
+    makeProject({ id: 'P002', name: 'Solar Borehole', constituency: 'Choma', province: 'Southern', status: 'complete', budget: 800_000, spent: 800_000 }),
+  ];
+  const allRows = compileFlaggedProjectsAudit(projects, ['P001', 'P002'], sampleConstituencies, sampleReports);
+  const filtered = filterFlaggedAuditRows(allRows, 'choma');
+
+  const toClear = extractDisplayedProjectsForBulkClear([...filtered, ...filtered]);
+  assert.equal(toClear.length, 1);
+  assert.equal(toClear[0].id, 'P002');
+  assert.deepEqual(extractDisplayedProjectsForBulkClear([]), []);
 });
