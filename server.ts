@@ -1,5 +1,7 @@
 import express from "express";
+import fs from "fs";
 import path from "path";
+import crypto from "crypto";
 import { createServer as createViteServer } from "vite";
 import { GoogleGenAI, ThinkingLevel, Type } from "@google/genai";
 import dotenv from "dotenv";
@@ -167,10 +169,84 @@ async function startServer() {
   const PORT = 3000;
   app.use(express.json({ limit: "5mb" }));
 
+  // Ensure uploads directory exists for announcement & document attachments
+  const uploadsDir = path.join(process.cwd(), "uploads");
+  fs.mkdirSync(uploadsDir, { recursive: true });
+
   // Health check
   app.get("/api/health", (_req, res) =>
     res.json({ status: "ok", model: GEMINI_PRIMARY_MODEL, fallbackModel: GEMINI_FALLBACK_MODEL })
   );
+
+  // ── UPLOAD ANY FILE (VIDEO, PDF, EXCEL, IMAGE, DOCS — UP TO 50MB) ──────────
+  app.post(
+    "/api/uploads",
+    express.raw({ limit: "50mb", type: "*/*" }),
+    async (req, res) => {
+      try {
+        const buffer = Buffer.isBuffer(req.body) ? req.body : Buffer.from(req.body || "");
+        if (!buffer || buffer.length === 0) {
+          return res.status(400).json({ ok: false, error: "Empty file upload." });
+        }
+
+        const rawNameHeader = String(req.headers["x-file-name"] || "attachment");
+        let originalName = "attachment";
+        try {
+          originalName = decodeURIComponent(rawNameHeader);
+        } catch {
+          originalName = rawNameHeader;
+        }
+        originalName = path.basename(originalName).replace(/[\r\n"]/g, "_").slice(0, 180) || "attachment";
+
+        const rawMime = String(req.headers["x-file-type"] || "application/octet-stream")
+          .split(";")[0]
+          .trim()
+          .slice(0, 120) || "application/octet-stream";
+
+        const extMatch = /\.([a-zA-Z0-9]{1,12})$/.exec(originalName);
+        const safeExt = extMatch ? `.${extMatch[1].toLowerCase()}` : "";
+        const storedName = `att-${Date.now().toString(36)}-${crypto.randomBytes(5).toString("hex")}${safeExt}`;
+        const destPath = path.join(uploadsDir, storedName);
+
+        await fs.promises.writeFile(destPath, buffer);
+
+        const id = "ATT-" + Date.now().toString(36).toUpperCase() + "-" + crypto.randomBytes(2).toString("hex").toUpperCase();
+        return res.status(201).json({
+          ok: true,
+          id,
+          name: originalName,
+          type: rawMime,
+          size: buffer.length,
+          url: `/api/uploads/${encodeURIComponent(storedName)}`,
+          uploadedAt: new Date().toISOString(),
+        });
+      } catch (err: any) {
+        console.error("Upload error:", err);
+        return res.status(500).json({ ok: false, error: err?.message || "File upload failed." });
+      }
+    }
+  );
+
+  app.get("/api/uploads/:filename", (req, res) => {
+    const safeName = path.basename(String(req.params.filename || ""));
+    if (!safeName || safeName === "." || safeName === "..") {
+      return res.status(400).json({ ok: false, error: "Invalid filename." });
+    }
+    const targetPath = path.resolve(uploadsDir, safeName);
+    if (!targetPath.startsWith(uploadsDir + path.sep) || !fs.existsSync(targetPath)) {
+      return res.status(404).json({ ok: false, error: "File not found." });
+    }
+
+    res.setHeader("X-Content-Type-Options", "nosniff");
+    const forceDownload = req.query.download === "1";
+    const lower = safeName.toLowerCase();
+    const isActiveDoc = /\.(html?|svg|xhtml|js|mjs|xml)$/.test(lower);
+    if (forceDownload || isActiveDoc) {
+      const downloadName = String(req.query.name || safeName).replace(/[\r\n"]/g, "_");
+      res.setHeader("Content-Disposition", `attachment; filename="${downloadName}"`);
+    }
+    return res.sendFile(targetPath);
+  });
 
   // ── 1. MULTI-TURN AI CHAT ENDPOINT ─────────────────────────────────────────
   app.post("/api/gemini/chat", async (req, res) => {
@@ -597,7 +673,88 @@ Provide a clear 4-point plain-English evaluation (no # headers, no ** markers):
     }
   });
 
-  // ── 6. SMS ALERT ENDPOINT ──────────────────────────────────────────────────
+  // ── 7. ZAMBIAN LOCAL LANGUAGE TRANSLATION ENDPOINT ────────────────────────
+  app.post("/api/gemini/translate", async (req, res) => {
+    const { targetLanguage = "en", languageName = "English", items = [] } = req.body || {};
+    const safeItems: Array<{ id: string; text: string }> = (Array.isArray(items) ? items : [])
+      .filter((item: any) => item && typeof item.id === "string" && typeof item.text === "string" && item.text.trim().length > 0)
+      .slice(0, 60)
+      .map((item: any) => ({ id: item.id, text: item.text.trim().slice(0, 180) }));
+
+    if (!safeItems.length || targetLanguage === "en") {
+      return res.json({ ok: true, targetLanguage, translations: safeItems });
+    }
+
+    const ai = createAiClient();
+    if (!ai) {
+      return res.status(503).json({
+        ok: false,
+        code: "GEMINI_KEY_MISSING",
+        error: "Gemini API key is not configured on the server.",
+      });
+    }
+
+    const cacheKey = `translate:${String(targetLanguage)}:${crypto
+      .createHash("sha1")
+      .update(JSON.stringify(safeItems))
+      .digest("hex")}`;
+    const cached = getCachedAiResponse(cacheKey);
+    if (cached) {
+      return res.json(cached);
+    }
+
+    const prompt = `Translate the following Zambian Constituency Development Fund (CDF) infrastructure project titles into natural ${String(languageName)} (${String(targetLanguage)}).
+Keep proper geographic/place names (like Lusaka, Matero, Ndola, Kabwata, Choma, Mongu, Solwezi, Chipata), numbers, and project codes untouched, and translate descriptive infrastructure words (e.g. Clinic, Classroom Block, Borehole, Feeder Road, Bridge, Maternity Wing, Market Shelter, Solar Pump) naturally into ${String(languageName)}.
+
+ITEMS TO TRANSLATE:
+${JSON.stringify(safeItems)}`;
+
+    try {
+      const { result: response, modelUsed } = await runGeminiWithQuotaFallback((model, isFallback) =>
+        ai.models.generateContent({
+          model,
+          contents: prompt,
+          config: {
+            systemInstruction:
+              "You are a fluent Zambian multilingual translator specializing in Bemba (Icibemba), Nyanja (Chinyanja), Tonga (Chitonga), Lozi (Silozi), Lunda (Chilunda), Luvale (Chiluvale), and Kaonde (Kikaonde). Return exact JSON matching the schema.",
+            ...(isFallback ? {} : { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }),
+            responseMimeType: "application/json",
+            responseSchema: {
+              type: Type.OBJECT,
+              properties: {
+                translations: {
+                  type: Type.ARRAY,
+                  items: {
+                    type: Type.OBJECT,
+                    properties: {
+                      id: { type: Type.STRING },
+                      text: { type: Type.STRING },
+                    },
+                    required: ["id", "text"],
+                  },
+                },
+              },
+              required: ["translations"],
+            },
+          },
+        })
+      );
+
+      const parsed = JSON.parse((response.text || "{}").trim());
+      const payload = {
+        ok: true,
+        model: modelUsed,
+        targetLanguage,
+        translations: Array.isArray(parsed.translations) ? parsed.translations : safeItems,
+      };
+      setCachedAiResponse(cacheKey, payload, 600_000);
+      res.json(payload);
+    } catch (error: any) {
+      sendGeminiError(res, error, "Failed to translate project titles.");
+    }
+  });
+
+  // ── 8. SMS ALERT ENDPOINT ──────────────────────────────────────────────────
   // Sends a text message to a citizen (e.g. when their request/application/report
   // status changes). Uses Africa's Talking if AT_USERNAME + AT_API_KEY are set
   // (see .env.example). Without those configured, it logs the message and

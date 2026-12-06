@@ -22,11 +22,11 @@ export function esc(s: string): string {
 // CSS class for project status
 export function sClass(status: string): string {
   switch (status) {
-    case 'ongoing': return 'bg-blue-100 text-blue-700 font-medium';
-    case 'complete': return 'bg-emerald-100 text-emerald-700 font-bold';
-    case 'stalled': return 'bg-red-100 text-red-700 border border-red-200/50 font-bold';
-    case 'planned': return 'bg-slate-150 text-slate-600 font-medium border border-slate-200/30';
-    default: return 'bg-slate-100 text-slate-700';
+    case 'ongoing': return 'bg-sky-50 text-sky-800 border border-sky-200 font-semibold';
+    case 'complete': return 'bg-emerald-50 text-emerald-800 border border-emerald-200 font-semibold';
+    case 'stalled': return 'bg-red-50 text-red-800 border border-red-200 font-semibold';
+    case 'planned': return 'bg-slate-100 text-slate-700 border border-slate-200 font-medium';
+    default: return 'bg-slate-100 text-slate-700 border border-slate-200';
   }
 }
 
@@ -35,7 +35,7 @@ export function sLabel(status: string): string {
   switch (status) {
     case 'ongoing': return 'Ongoing';
     case 'complete': return 'Complete';
-    case 'stalled': return '⚠️ Stalled';
+    case 'stalled': return 'Stalled';
     case 'planned': return 'Planned';
     default: return status;
   }

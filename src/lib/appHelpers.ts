@@ -7,17 +7,59 @@ import {
   resolveProjectMp,
 } from './cdfCalculations';
 
-const IMAGE_EXT_REGEX = /\.(jpe?g|png|webp|gif|bmp|avif|heic|heif)$/i;
+const IMAGE_EXT_REGEX = /\.(jpe?g|png|webp|gif|bmp|avif|heic|heif|jfif|tiff?)$/i;
+const VIDEO_EXT_REGEX = /\.(mp4|webm|mov|m4v|avi|mkv|ogv|3gp)$/i;
+const AUDIO_EXT_REGEX = /\.(mp3|wav|ogg|m4a|aac|flac)$/i;
+const EXCEL_EXT_REGEX = /\.(xlsx?|xlsm|xlsb|csv|ods)$/i;
+const PDF_EXT_REGEX = /\.pdf$/i;
+
+export type AttachmentKind = 'image' | 'video' | 'pdf' | 'excel' | 'audio' | 'document';
 
 /**
  * Checks whether a selected file is an image even if a mobile browser
- * omits `file.type` (empty string) and only supplies a filename extension.
+ * omits `file.type` (empty string) or marks it `application/octet-stream`.
  */
 export function isImageFile(fileName: string, mimeType: string): boolean {
   const mime = (mimeType || '').trim().toLowerCase();
   if (mime.startsWith('image/')) return true;
-  if (!mime && IMAGE_EXT_REGEX.test((fileName || '').trim())) return true;
+  if ((!mime || mime === 'application/octet-stream') && IMAGE_EXT_REGEX.test((fileName || '').trim())) {
+    return true;
+  }
   return false;
+}
+
+/**
+ * Determines the visual/preview category for any uploaded file.
+ */
+export function getAttachmentKind(
+  fileName: string,
+  mimeType: string,
+  urlOrDataUrl?: string
+): AttachmentKind {
+  const name = (fileName || '').trim();
+  const mime = (mimeType || '').trim().toLowerCase();
+  const src = (urlOrDataUrl || '').trim().toLowerCase();
+
+  if (isImageFile(name, mime) || src.startsWith('data:image/')) return 'image';
+  if (mime.startsWith('video/') || src.startsWith('data:video/') || VIDEO_EXT_REGEX.test(name)) return 'video';
+  if (mime === 'application/pdf' || src.startsWith('data:application/pdf') || PDF_EXT_REGEX.test(name)) return 'pdf';
+  if (
+    EXCEL_EXT_REGEX.test(name) ||
+    mime.includes('spreadsheet') ||
+    mime.includes('excel') ||
+    mime === 'text/csv'
+  ) {
+    return 'excel';
+  }
+  if (mime.startsWith('audio/') || src.startsWith('data:audio/') || AUDIO_EXT_REGEX.test(name)) return 'audio';
+  return 'document';
+}
+
+export function formatFileSize(bytes?: number): string {
+  if (!bytes || !Number.isFinite(bytes) || bytes <= 0) return '';
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${Math.round(bytes / 1024)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
 /**

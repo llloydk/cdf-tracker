@@ -114,12 +114,12 @@ export const CitizenLoginModal: React.FC<CitizenLoginModalProps> = ({
 
   return (
     <div
-      className="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-center justify-center p-4"
+      className="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-center justify-center p-4 animate-modal-backdrop"
       role="dialog"
       aria-modal="true"
       aria-label="Citizen Log In"
     >
-      <div className="bg-white w-full max-w-sm rounded-2xl shadow-2xl overflow-hidden">
+      <div className="bg-white w-full max-w-sm rounded-2xl shadow-2xl overflow-hidden animate-modal-panel">
         <div className="p-5 border-b border-bo flex items-center justify-between">
           <h3 className="font-serif font-bold text-lg">👤 Citizen Log In</h3>
           <button

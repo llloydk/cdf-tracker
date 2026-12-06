@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useRef, useMemo, useCallback, useDeferredValue } from 'react';
+import { AnimatePresence, MotionConfig, motion } from 'motion/react';
 import {
   collection,
   onSnapshot,
@@ -32,12 +33,34 @@ import {
   ShieldAlert,
   Trash2,
   X,
+  BarChart3,
+  Check,
+  ChevronLeft,
+  ChevronRight,
+  Flag,
+  Gem,
+  HandHeart,
+  Landmark,
+  Megaphone,
+  Menu,
+  MessageSquare,
+  Search,
+  ThumbsDown,
+  ThumbsUp,
+  ExternalLink,
+  FileSpreadsheet,
+  Film,
+  Music,
+  Paperclip,
+  Upload,
+  Languages,
 } from 'lucide-react';
+import { useTranslation } from 'react-i18next';
 
 import { db, handleFirestoreError, OperationType } from './lib/firebase';
 import { seedDatabase, DEF_PROJECTS } from './lib/dbSeeder';
 import { ALL_CONSTITUENCIES, ALL_CONSTITUENCIES_ENRICHED, ConstituencyInfo } from './constituencies';
-import { Project, Report, ProjectRequest, PaymentMethod, CitizenAccount, SystemUser, Application, LiveUpdate, Announcement, RequestComment, ExpenditureAttachment } from './types';
+import { Project, Report, ProjectRequest, PaymentMethod, CitizenAccount, SystemUser, Application, LiveUpdate, Announcement, AnnouncementAttachment, RequestComment, ExpenditureAttachment } from './types';
 import { zmw, sClass, sLabel, hashPassword, expCSV } from './utils';
 import { sendOtpEmail, sendDecisionEmail } from './lib/emailService';
 import { sendDecisionSms } from './lib/smsService';
@@ -81,12 +104,22 @@ import {
 } from './lib/zambiaGeo';
 import { ReportMisuseSection, ReportDraftSubmission } from './components/ReportMisuseSection';
 import {
+  formatFileSize,
   generateNextSequentialId,
+  getAttachmentKind,
   sanitizeForFirestore,
   buildCompactAiContext,
 } from './lib/appHelpers';
+import { resolvePreviewBlobUrl, uploadFileAttachment } from './lib/imageUtils';
 import { AnalyticsAiStudio } from './components/AnalyticsAiStudio';
 import { AiChatbotWidget, ChatMessage } from './components/AiChatbotWidget';
+import { TypedHeroHeadline } from './components/TypedHeroHeadline';
+import {
+  ZAMBIAN_LANGUAGES,
+  ZambianLanguageCode,
+  getSavedHomeLanguage,
+  saveHomeLanguage,
+} from './lib/i18n';
 import {
   AnalyticsAnomalyItem,
   answerChatDeterministically,
@@ -119,6 +152,23 @@ export default function App() {
     return 'projects';
   });
   const [showMobileNav, setShowMobileNav] = useState(true);
+  const tabsScrollRef = useRef<HTMLDivElement | null>(null);
+  const [canScrollTabsLeft, setCanScrollTabsLeft] = useState(false);
+  const [canScrollTabsRight, setCanScrollTabsRight] = useState(false);
+
+  const updateTabScrollButtons = useCallback(() => {
+    const el = tabsScrollRef.current;
+    if (!el) return;
+    const maxScrollLeft = el.scrollWidth - el.clientWidth;
+    setCanScrollTabsLeft(el.scrollLeft > 4);
+    setCanScrollTabsRight(maxScrollLeft - el.scrollLeft > 4);
+  }, []);
+
+  const scrollTabsBy = useCallback((delta: number) => {
+    const el = tabsScrollRef.current;
+    if (!el) return;
+    el.scrollBy({ left: delta, behavior: 'smooth' });
+  }, []);
   const [appToast, setAppToast] = useState<{ type: 'success' | 'error' | 'info'; message: string } | null>(null);
   const showToast = (message: string, type: 'success' | 'error' | 'info' = 'info') => {
     setAppToast({ type, message });
@@ -169,6 +219,23 @@ export default function App() {
   const [showCompareModal, setShowCompareModal] = useState(false);
   const [showSupportMap, setShowSupportMap] = useState(true);
   const [supportMapCategoryFilter, setSupportMapCategoryFilter] = useState<'All' | 'Grant' | 'Bursary' | 'Agricultural Support'>('All');
+
+  // Home-tab Zambian language translation state (scoped strictly to Home tab)
+  const { t, i18n } = useTranslation();
+  const [homeLang, setHomeLang] = useState<ZambianLanguageCode>(() => getSavedHomeLanguage());
+  const [translatedProjectNames, setTranslatedProjectNames] = useState<Record<string, Record<string, string>>>({});
+  const [translatingProjects, setTranslatingProjects] = useState(false);
+  const [translateError, setTranslateError] = useState<string | null>(null);
+  const enT = useMemo(() => i18n.getFixedT('en'), [i18n]);
+  const isHomeTab = activeTab === 'projects';
+  const th = isHomeTab ? t : enT;
+
+  const handleChangeHomeLanguage = useCallback((code: ZambianLanguageCode) => {
+    setHomeLang(code);
+    saveHomeLanguage(code);
+    setTranslateError(null);
+    void i18n.changeLanguage(code);
+  }, [i18n]);
 
   // Constituency Tab State
   const [constSearchQuery, setConstSearchQuery] = useState('');
@@ -375,13 +442,14 @@ export default function App() {
     const inputCls = 'px-2 py-1.5 border border-bo rounded-lg text-[11px] bg-white focus:outline-none focus:border-indigo-400';
 
     return (
-      <div className="bg-white border border-bo rounded-2xl p-5 shadow-sm">
-        <div className="flex items-start justify-between gap-3 border-b border-bo pb-3 mb-3">
+      <div className="bg-white border border-bo rounded-xl p-5">
+        <div className="flex items-start justify-between gap-3 border-b border-bo pb-3.5 mb-3.5">
           <div>
-            <h3 className="font-serif font-bold text-sm md:text-base flex items-center gap-2 text-ink">
-              <span>📢 Live Transparency Feed</span>
+            <h3 className="font-serif font-bold text-base flex items-center gap-2 text-ink">
+              <Megaphone className="w-4 h-4 text-forest shrink-0" />
+              <span>Live Transparency Feed</span>
             </h3>
-            <p className="text-[11px] text-mu mt-0.5">
+            <p className="text-xs text-mu mt-0.5">
               {viewMode === 'public'
                 ? 'Public record of project, fund and registry changes'
                 : isNational
@@ -392,28 +460,28 @@ export default function App() {
           <div className="flex items-center gap-2 shrink-0">
             {isAdminViewer && (
               <>
-                <div className="flex rounded-lg border border-bo overflow-hidden text-[10px] font-bold">
+                <div className="flex rounded-lg border border-bo overflow-hidden text-[11px] font-semibold">
                   <button
                     onClick={() => setFeedView('admin')}
-                    className={`px-2 py-1 ${feedView === 'admin' ? 'bg-indigo-600 text-white' : 'bg-white text-mu hover:bg-bg'}`}
+                    className={`px-2.5 py-1 cursor-pointer transition-colors ${feedView === 'admin' ? 'bg-forest text-white' : 'bg-white text-mu hover:bg-bg'}`}
                   >Admin</button>
                   <button
                     onClick={() => setFeedView('public')}
-                    className={`px-2 py-1 ${feedView === 'public' ? 'bg-indigo-600 text-white' : 'bg-white text-mu hover:bg-bg'}`}
+                    className={`px-2.5 py-1 cursor-pointer transition-colors ${feedView === 'public' ? 'bg-forest text-white' : 'bg-white text-mu hover:bg-bg'}`}
                   >Public</button>
                 </div>
                 <button
                   onClick={exportFeedCsv}
                   disabled={list.length === 0}
-                  className="text-[10px] font-bold px-2 py-1 rounded-lg border border-bo bg-white text-ink hover:bg-bg disabled:opacity-40"
+                  className="text-[11px] font-semibold px-2.5 py-1 rounded-lg border border-bo bg-white text-ink hover:bg-bg disabled:opacity-40 cursor-pointer inline-flex items-center gap-1"
                   title="Download the entries currently shown as CSV"
-                >⬇ CSV</button>
+                >
+                  <Download className="w-3 h-3" />
+                  <span>CSV</span>
+                </button>
               </>
             )}
-            <span className="relative flex h-2.5 w-2.5 shrink-0">
-              <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-75"></span>
-              <span className="relative inline-flex rounded-full h-2.5 w-2.5 bg-emerald-500"></span>
-            </span>
+            <span className="text-[11px] font-mono font-medium text-emerald-700">Live sync</span>
           </div>
         </div>
 
@@ -622,16 +690,21 @@ export default function App() {
   const [newProjStatus, setNewProjStatus] = useState<'planned' | 'ongoing' | 'stalled' | 'complete'>('planned');
 
   // Admin Sub-Tab
-  const [adminSubTab, setAdminSubTab] = useState<'projects' | 'flagged' | 'constituencies' | 'payments' | 'support' | 'logs' | 'announcements'>(() => {
+  const [adminSubTab, setAdminSubTab] = useState<'projects' | 'requests' | 'reports' | 'flagged' | 'constituencies' | 'payments' | 'support' | 'logs' | 'announcements'>(() => {
     try {
       const saved = sessionStorage.getItem('cdf_admin_subtab');
-      if (saved && ['projects', 'flagged', 'constituencies', 'payments', 'support', 'logs', 'announcements'].includes(saved)) {
+      if (saved && ['projects', 'requests', 'reports', 'flagged', 'constituencies', 'payments', 'support', 'logs', 'announcements'].includes(saved)) {
         return saved as any;
       }
     } catch {}
     return 'projects';
   });
   const [adminProjSearch, setAdminProjSearch] = useState('');
+  const [adminReqSearch, setAdminReqSearch] = useState('');
+  const [adminReqStatusFilter, setAdminReqStatusFilter] = useState<'ALL' | 'Pending' | 'Under Review' | 'Approved' | 'Rejected'>('ALL');
+  const [adminRepSearch, setAdminRepSearch] = useState('');
+  const [adminRepStatusFilter, setAdminRepStatusFilter] = useState<'ALL' | 'Received' | 'Under review' | 'Escalated to ACC' | 'Closed'>('ALL');
+  const [adminRepAccOnly, setAdminRepAccOnly] = useState(false);
   const [selectedAdminProjIds, setSelectedAdminProjIds] = useState<string[]>([]);
   const [bulkProjStatus, setBulkProjStatus] = useState<Project['status']>('ongoing');
   const [bulkProjUpdating, setBulkProjUpdating] = useState(false);
@@ -639,6 +712,9 @@ export default function App() {
   const [newAnnBody, setNewAnnBody] = useState('');
   const [newAnnType, setNewAnnType] = useState<'Tender' | 'Meeting' | 'Budget Release' | 'General'>('General');
   const [newAnnConst, setNewAnnConst] = useState('');
+  const [newAnnAttachments, setNewAnnAttachments] = useState<AnnouncementAttachment[]>([]);
+  const [uploadingAnnFile, setUploadingAnnFile] = useState(false);
+  const [annUploadError, setAnnUploadError] = useState('');
 
   // Admin Constituencies States
   const [newConstName, setNewConstName] = useState('');
@@ -663,6 +739,17 @@ export default function App() {
   const [selectedProject, setSelectedProject] = useState<Project | null>(null);
   const [editingAdminProject, setEditingAdminProject] = useState<Project | null>(null);
   const [previewAttachment, setPreviewAttachment] = useState<ExpenditureAttachment | null>(null);
+
+  const resolvedPreview = useMemo(() => {
+    if (!previewAttachment?.dataUrl) return null;
+    return resolvePreviewBlobUrl(previewAttachment.dataUrl, previewAttachment.type);
+  }, [previewAttachment]);
+
+  useEffect(() => {
+    return () => {
+      resolvedPreview?.revoke();
+    };
+  }, [resolvedPreview]);
 
   // ── INLINE EDIT STATE (controlled inputs — kept synced with Firestore without keystroke double-renders) ────────
   const [projEdits, setProjEdits] = useState<Record<string, {
@@ -814,6 +901,42 @@ export default function App() {
   useEffect(() => {
     try { sessionStorage.setItem('cdf_active_tab', activeTab); } catch {}
   }, [activeTab]);
+
+  // Keep top tab scrollbar and arrow controls synced with viewport width & visible tabs
+  useEffect(() => {
+    const el = tabsScrollRef.current;
+    if (!el) return;
+
+    const raf = window.requestAnimationFrame(updateTabScrollButtons);
+    window.addEventListener('resize', updateTabScrollButtons);
+
+    let observer: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== 'undefined') {
+      observer = new ResizeObserver(updateTabScrollButtons);
+      observer.observe(el);
+      if (el.firstElementChild) {
+        observer.observe(el.firstElementChild);
+      }
+    }
+
+    return () => {
+      window.cancelAnimationFrame(raf);
+      window.removeEventListener('resize', updateTabScrollButtons);
+      observer?.disconnect();
+    };
+  }, [currentUser, announcements.length, showMobileNav, activeTab, updateTabScrollButtons]);
+
+  // Ensure the currently selected tab (e.g., Admin Dashboard) stays visible in the scrollable rail
+  useEffect(() => {
+    const el = tabsScrollRef.current;
+    if (!el) return;
+    const activeBtn = el.querySelector<HTMLElement>(`[data-tab-id="${activeTab}"]`);
+    if (activeBtn && typeof activeBtn.scrollIntoView === 'function') {
+      activeBtn.scrollIntoView({ behavior: 'smooth', inline: 'nearest', block: 'nearest' });
+    }
+    const timer = window.setTimeout(updateTabScrollButtons, 260);
+    return () => window.clearTimeout(timer);
+  }, [activeTab, currentUser, updateTabScrollButtons]);
 
   useEffect(() => {
     try { sessionStorage.setItem('cdf_admin_subtab', adminSubTab); } catch {}
@@ -1142,8 +1265,33 @@ export default function App() {
     }
   };
 
-  // Announcements board (admin-posted tenders, meetings, budget releases)
+  // Announcements board (admin-posted tenders, meetings, budget releases + media/files)
+  const handleAnnouncementFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    setAnnUploadError('');
+    const inputEl = e.currentTarget;
+    const files: File[] = inputEl.files ? Array.from(inputEl.files) : [];
+    if (files.length === 0) return;
+    setUploadingAnnFile(true);
+    try {
+      const uploaded: AnnouncementAttachment[] = [];
+      for (const file of files) {
+        const att = await uploadFileAttachment(file, API_BASE_URL);
+        uploaded.push(att);
+      }
+      setNewAnnAttachments((prev) => [...prev, ...uploaded]);
+    } catch (err: any) {
+      setAnnUploadError(err?.message || 'Could not upload selected file.');
+    } finally {
+      setUploadingAnnFile(false);
+      if (inputEl) inputEl.value = '';
+    }
+  };
+
   const handleAddAnnouncement = async () => {
+    if (uploadingAnnFile) {
+      showToast('Please wait for file uploads to finish before publishing.', 'info');
+      return;
+    }
     if (!newAnnTitle.trim() || !newAnnBody.trim()) {
       showToast('Provide a title and message for the announcement.', 'error');
       return;
@@ -1159,14 +1307,17 @@ export default function App() {
       postedBy: currentUser?.name || 'CDF Administration',
       postedByUsername: currentUser?.username || '',
       date: new Date().toISOString().split('T')[0],
+      ...(newAnnAttachments.length > 0 ? { attachments: newAnnAttachments } : {}),
     });
     try {
       await setDoc(doc(db, 'announcements', id), newAnn);
-      await logAdminAction('create_announcement', id, newAnn.title, `Posted a new ${newAnnType.toLowerCase()} announcement${annConstituency ? ` for ${annConstituency}` : ' (national)'}`, undefined, { constituency: annConstituency || '' });
+      await logAdminAction('create_announcement', id, newAnn.title, `Posted a new ${newAnnType.toLowerCase()} announcement${annConstituency ? ` for ${annConstituency}` : ' (national)'}${newAnnAttachments.length > 0 ? ` with ${newAnnAttachments.length} attachment(s)` : ''}`, undefined, { constituency: annConstituency || '' });
       setNewAnnTitle('');
       setNewAnnBody('');
       setNewAnnConst('');
       setNewAnnType('General');
+      setNewAnnAttachments([]);
+      setAnnUploadError('');
       showToast('Announcement published live!', 'success');
     } catch (err: any) {
       console.error('Failed to publish announcement:', err);
@@ -2377,27 +2528,96 @@ export default function App() {
     return [...list].sort((a, b) => b.score - a.score);
   }, [constituencyRanking, deferredConstSearch, constProvince, constSortOrder]);
 
+  const getLocalizedStatusLabel = useCallback((status: Project['status']) => {
+    if (!isHomeTab || homeLang === 'en') return sLabel(status);
+    if (status === 'planned') return th('filters.statusPlanned');
+    if (status === 'ongoing') return th('filters.statusOngoing');
+    if (status === 'stalled') return th('filters.statusStalled');
+    return th('filters.statusComplete');
+  }, [isHomeTab, homeLang, th]);
+
+  const getLocalizedSectorLabel = useCallback((sector: string) => {
+    if (!isHomeTab || homeLang === 'en') return sector;
+    const map: Record<string, string> = {
+      Education: th('filters.sectorEducation'),
+      Health: th('filters.sectorHealth'),
+      Roads: th('filters.sectorRoads'),
+      Water: th('filters.sectorWater'),
+      Agriculture: th('filters.sectorAgriculture'),
+      Youth: th('filters.sectorYouth'),
+    };
+    return map[sector] || sector;
+  }, [isHomeTab, homeLang, th]);
+
+  const handleTranslateVisibleProjects = useCallback(async () => {
+    if (homeLang === 'en' || translatingProjects) return;
+    const existingMap = translatedProjectNames[homeLang] || {};
+    const pendingItems = filteredProjects
+      .filter((p) => !existingMap[p.id])
+      .slice(0, 40)
+      .map((p) => ({ id: p.id, text: p.name }));
+
+    if (pendingItems.length === 0) {
+      return;
+    }
+
+    const langMeta = ZAMBIAN_LANGUAGES.find((l) => l.code === homeLang);
+    setTranslatingProjects(true);
+    setTranslateError(null);
+    try {
+      const resp = await fetch(`${API_BASE_URL}/api/gemini/translate`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          targetLanguage: homeLang,
+          languageName: langMeta?.label || homeLang,
+          items: pendingItems,
+        }),
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok || !data?.ok || !Array.isArray(data.translations)) {
+        throw new Error(data?.error || 'Could not translate project titles right now.');
+      }
+      setTranslatedProjectNames((prev) => {
+        const current = { ...(prev[homeLang] || {}) };
+        for (const item of data.translations) {
+          if (item && typeof item.id === 'string' && typeof item.text === 'string' && item.text.trim()) {
+            current[item.id] = item.text.trim();
+          }
+        }
+        return { ...prev, [homeLang]: current };
+      });
+    } catch (err: any) {
+      setTranslateError(err?.message || 'Translation service unavailable.');
+    } finally {
+      setTranslatingProjects(false);
+    }
+  }, [homeLang, translatingProjects, translatedProjectNames, filteredProjects]);
+
   // Memoized map marker arrays so keystrokes never recreate Leaflet layers
   const projectMapMarkers = useMemo<MapMarkerItem[]>(() => filteredProjects.map((p) => {
     const coords = resolveProjectCoordinates(p);
     const m = calculateProjectMetrics(p);
+    const displayName = isHomeTab && homeLang !== 'en'
+      ? (translatedProjectNames[homeLang]?.[p.id] || p.name)
+      : p.name;
     return {
       id: p.id,
       lat: coords.lat,
       lng: coords.lng,
-      title: p.name,
-      subtitle: `${p.constituency} • ${p.province} Province`,
+      title: displayName,
+      subtitle: `${p.constituency} • ${p.province}`,
       color: getProjectStatusColor(p.status),
-      badge: sLabel(p.status),
+      badge: getLocalizedStatusLabel(p.status),
       source: coords.source,
       details: [
-        `Sector: ${p.sector} • MP: ${getProjectMp(p)}`,
-        `Budget: ${zmw(m.budget)} • Used: ${zmw(m.spent)} (${m.utilizationPct.toFixed(1)}%)`,
-        `Transparency Score: ${m.transparencyPct}%`,
+        `${th('table.sector')}: ${getLocalizedSectorLabel(p.sector)} • MP: ${getProjectMp(p)}`,
+        `${th('table.budgetLabel')}: ${zmw(m.budget)} • ${th('table.usedLabel')}: ${zmw(m.spent)} (${m.utilizationPct.toFixed(1)}%)`,
+        `${th('summary.transparencyAvg')}: ${m.transparencyPct}%`,
       ],
-      actionLabel: 'Inspect Project Ledger',
+      actionLabel: th('map.inspectAction'),
     };
-  }), [filteredProjects, getProjectMp]);
+  }), [filteredProjects, getProjectMp, isHomeTab, homeLang, translatedProjectNames, getLocalizedStatusLabel, getLocalizedSectorLabel, th]);
 
   const supportMarkers = useMemo<MapMarkerItem[]>(() => {
     const filteredMapApps = applications.filter(
@@ -2457,241 +2677,253 @@ export default function App() {
     : [];
 
   return (
+    <MotionConfig reducedMotion="user">
     <div className="min-h-screen flex flex-col font-sans bg-bg text-ink selection:bg-pale">
 
       {/* TOPBAR */}
-      <header className="bg-slate-900 border-b border-slate-800 text-white flex items-center justify-between px-4 md:px-6 h-16 sticky top-0 z-50 shadow-sm">
-        <div className="flex items-center gap-3">
-          <div className="w-9 h-9 bg-indigo-600 rounded-lg flex items-center justify-center text-xl shadow-inner">
-            🏛️
-          </div>
-          <div>
-            <h1 className="font-serif font-bold text-base md:text-lg leading-tight">Zambia CDF Tracker</h1>
-            <p className="text-[10px] opacity-70 tracking-wide uppercase">Community Development Fund — Live Transparency Portal</p>
-          </div>
-        </div>
-
-        <div className="flex items-center gap-2.5">
-          <div className="hidden sm:flex items-center gap-1.5 bg-slate-800 border border-slate-700 rounded-full px-3 py-1 text-xs">
-            <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse"></span>
-            <span className="text-slate-300">Live Database Synchronized</span>
-          </div>
-
-          {citizenAccount && (
-            <button
-              onClick={() => { setActiveTab('pricing'); setPricingStep(5); }}
-              className="bg-white/10 hover:bg-white/20 text-white rounded-lg px-3 py-1.5 text-xs font-medium flex items-center gap-1 cursor-pointer transition-colors"
-            >
-              <User className="w-3.5 h-3.5" />
-              <span>{citizenAccount.name.split(' ')[0]} {citizenAccount.premium && '💎'}</span>
-            </button>
-          )}
-
-          {currentUser ? (
-            <div className="flex items-center gap-2">
-              <span className="bg-indigo-500/20 text-indigo-300 border border-indigo-500/30 text-[10px] md:text-xs font-semibold rounded-full px-3 py-1">
-                🛡️ {currentUser.role} {currentUser.constituency ? `(${currentUser.constituency})` : ''}
-              </span>
-              <button
-                onClick={handleSystemLogout}
-                className="text-white hover:text-red-300 p-1.5 hover:bg-white/5 rounded transition-colors"
-                title="Sign Out"
-              >
-                <LogOut className="w-4 h-4" />
-              </button>
+      <header className="bg-slate-900 border-b border-slate-800 text-white sticky top-0 z-50">
+        <div className="max-w-7xl mx-auto px-4 md:px-6 h-16 flex items-center justify-between gap-4">
+          <div className="flex items-center gap-3 min-w-0">
+            <div className="w-8 h-8 bg-forest rounded-lg flex items-center justify-center shrink-0">
+              <Landmark className="w-4 h-4 text-emerald-200" />
             </div>
-          ) : (
+            <h1 className="font-serif font-bold text-base md:text-lg tracking-tight text-white whitespace-nowrap shrink-0">
+              Zambia CDF Tracker
+            </h1>
+          </div>
+
+          <div className="flex items-center gap-3 shrink-0">
+            {citizenAccount && (
+              <button
+                onClick={() => { setActiveTab('pricing'); setPricingStep(5); }}
+                className="bg-slate-800 hover:bg-slate-700 text-slate-100 border border-slate-700 rounded-lg px-3 py-1.5 text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer transition-colors whitespace-nowrap shrink-0"
+              >
+                <User className="w-3.5 h-3.5 text-emerald-400" />
+                <span>{citizenAccount.name.split(' ')[0]}</span>
+                {citizenAccount.premium && <Gem className="w-3 h-3 text-amber-400" />}
+              </button>
+            )}
+
+            {currentUser ? (
+              <div className="flex items-center gap-2">
+                <span className="hidden sm:inline-flex items-center gap-1.5 text-xs font-medium text-emerald-300 whitespace-nowrap">
+                  <Shield className="w-3.5 h-3.5" />
+                  <span>{currentUser.role}{currentUser.constituency ? ` · ${currentUser.constituency}` : ''}</span>
+                </span>
+                <button
+                  onClick={handleSystemLogout}
+                  className="text-slate-300 hover:text-white px-2.5 py-1.5 hover:bg-slate-800 rounded-lg transition-colors text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0"
+                  title="Sign Out"
+                >
+                  <LogOut className="w-3.5 h-3.5" />
+                  <span className="hidden sm:inline">Sign Out</span>
+                </button>
+              </div>
+            ) : (
+              <button
+                onClick={() => setShowLoginModal(true)}
+                className="bg-forest hover:bg-leaf text-white font-semibold text-xs rounded-lg px-4 py-2 transition-colors cursor-pointer whitespace-nowrap shrink-0"
+              >
+                Sign In
+              </button>
+            )}
+
             <button
-              onClick={() => setShowLoginModal(true)}
-              className="bg-indigo-600 hover:bg-indigo-500 text-white font-medium text-xs rounded-lg px-4 py-2 shadow transition-all cursor-pointer whitespace-nowrap shrink-0"
+              type="button"
+              onClick={() => setShowMobileNav(!showMobileNav)}
+              aria-label={showMobileNav ? 'Hide navigation menu' : 'Show navigation menu'}
+              aria-expanded={showMobileNav}
+              className="md:hidden p-2 rounded-lg text-slate-300 hover:text-white hover:bg-slate-800 transition-colors cursor-pointer"
             >
-              Sign In 🔐
+              {showMobileNav ? <X className="w-5 h-5" /> : <Menu className="w-5 h-5" />}
             </button>
-          )}
+          </div>
         </div>
       </header>
 
-      {appToast && (
-        <div
-          role="status"
-          aria-live="polite"
-          className={`fixed bottom-5 left-1/2 -translate-x-1/2 z-[70] max-w-md w-[92%] sm:w-auto px-4 py-2.5 rounded-xl shadow-lg border text-xs font-semibold flex items-center justify-between gap-3 ${
-            appToast.type === 'success'
-              ? 'bg-emerald-900 text-white border-emerald-700'
-              : appToast.type === 'error'
-                ? 'bg-red-900 text-white border-red-700'
-                : 'bg-slate-900 text-white border-slate-700'
-          }`}
-        >
-          <span>{appToast.message}</span>
-          <button
-            type="button"
-            onClick={() => setAppToast(null)}
-            className="text-white/75 hover:text-white cursor-pointer font-bold"
-            aria-label="Dismiss notification"
-          >
-            ✕
-          </button>
-        </div>
-      )}
-
-      {/* MOBILE NAVIGATION TOGGLE BAR */}
-      <div className="md:hidden bg-slate-50 border-b border-slate-200 px-4 py-2 flex items-center justify-between sticky top-16 z-40">
-        <span className="text-xs font-semibold text-slate-600 flex items-center gap-1.5">
-          <span>📂</span> {showMobileNav ? 'Tabs Expanded' : 'Tabs Hidden'}
-        </span>
-        <button
-          onClick={() => setShowMobileNav(!showMobileNav)}
-          className="bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-medium px-3 py-1.5 rounded-md shadow-sm flex items-center gap-1 cursor-pointer transition-colors"
-        >
-          {showMobileNav ? '✕ Hide Navigation' : '☰ Show Navigation'}
-        </button>
-      </div>
-
-      {/* DYNAMIC TAB RAIL */}
-      <nav className={`bg-white border-b border-bo sticky z-40 shadow-md md:shadow-sm overflow-x-auto transition-all ${
-        showMobileNav ? 'block top-[104px] md:top-16' : 'hidden md:block md:top-16'
-      }`}>
-        <div className="max-w-7xl mx-auto flex flex-col md:flex-row divide-y divide-slate-100 md:divide-y-0">
-          <button
-            onClick={() => {
-              setActiveTab('projects');
-              if (window.innerWidth < 768) setShowMobileNav(false);
-            }}
-            className={`flex items-center justify-between md:justify-start gap-2 w-full md:w-auto text-left px-6 py-3.5 md:px-3.5 lg:px-4 md:py-3.5 md:text-sm border-l-4 md:border-l-0 md:border-b-3 whitespace-nowrap transition-all cursor-pointer ${
-              activeTab === 'projects'
-                ? 'border-leaf text-leaf bg-pale/20 font-bold'
-                : 'border-transparent text-mu hover:text-ink hover:bg-bg font-medium'
+      <AnimatePresence>
+        {appToast && (
+          <motion.div
+            key="app-toast"
+            role="status"
+            aria-live="polite"
+            initial={{ opacity: 0, y: 16, scale: 0.96 }}
+            animate={{ opacity: 1, y: 0, scale: 1 }}
+            exit={{ opacity: 0, y: 12, scale: 0.96 }}
+            transition={{ duration: 0.2, ease: [0.22, 1, 0.36, 1] }}
+            className={`fixed bottom-5 left-1/2 -translate-x-1/2 z-[70] max-w-md w-[92%] sm:w-auto px-4 py-2.5 rounded-lg shadow-lg border text-xs font-semibold flex items-center justify-between gap-3 ${
+              appToast.type === 'success'
+                ? 'bg-emerald-900 text-white border-emerald-700'
+                : appToast.type === 'error'
+                  ? 'bg-red-900 text-white border-red-700'
+                  : 'bg-slate-900 text-white border-slate-700'
             }`}
           >
-            <span>📋 Projects</span>
-            {activeTab === 'projects' && <span className="md:hidden text-leaf">✓</span>}
-          </button>
-          <button
-            onClick={() => {
-              setActiveTab('constituencies');
-              if (window.innerWidth < 768) setShowMobileNav(false);
-            }}
-            className={`flex items-center justify-between md:justify-start gap-2 w-full md:w-auto text-left px-6 py-3.5 md:px-3.5 lg:px-4 md:py-3.5 md:text-sm border-l-4 md:border-l-0 md:border-b-3 whitespace-nowrap transition-all cursor-pointer ${
-              activeTab === 'constituencies'
-                ? 'border-blue-500 text-blue-600 bg-blue-50/20 font-bold'
-                : 'border-transparent text-mu hover:text-ink hover:bg-bg font-medium'
-            }`}
-          >
-            <span>🗺️ Constituencies</span>
-            {activeTab === 'constituencies' && <span className="md:hidden text-blue-600">✓</span>}
-          </button>
-          <button
-            onClick={() => {
-              setActiveTab('analytics');
-              if (window.innerWidth < 768) setShowMobileNav(false);
-            }}
-            className={`flex items-center justify-between md:justify-start gap-2 w-full md:w-auto text-left px-6 py-3.5 md:px-3.5 lg:px-4 md:py-3.5 md:text-sm border-l-4 md:border-l-0 md:border-b-3 whitespace-nowrap transition-all cursor-pointer ${
-              activeTab === 'analytics'
-                ? 'border-amber-600 text-amber-700 bg-amber-50/20 font-bold'
-                : 'border-transparent text-mu hover:text-ink hover:bg-bg font-medium'
-            }`}
-          >
-            <span className="flex items-center gap-1.5">📊 Analytics <span className="text-[10px] text-amber-500">⭐</span></span>
-            {activeTab === 'analytics' && <span className="md:hidden text-amber-700">✓</span>}
-          </button>
-          <button
-            onClick={() => {
-              setActiveTab('report');
-              if (window.innerWidth < 768) setShowMobileNav(false);
-            }}
-            className={`flex items-center justify-between md:justify-start gap-2 w-full md:w-auto text-left px-6 py-3.5 md:px-3.5 lg:px-4 md:py-3.5 md:text-sm border-l-4 md:border-l-0 md:border-b-3 whitespace-nowrap transition-all cursor-pointer ${
-              activeTab === 'report'
-                ? 'border-red-500 text-red-600 bg-red-50/20 font-bold'
-                : 'border-transparent text-mu hover:text-ink hover:bg-bg font-medium'
-            }`}
-          >
-            <span className="flex items-center gap-1.5">🚨 Report Misuse <span className="text-[10px] text-red-500">⭐</span></span>
-            {activeTab === 'report' && <span className="md:hidden text-red-600">✓</span>}
-          </button>
-          <button
-            onClick={() => {
-              setActiveTab('requests');
-              if (window.innerWidth < 768) setShowMobileNav(false);
-            }}
-            className={`flex items-center justify-between md:justify-start gap-2 w-full md:w-auto text-left px-6 py-3.5 md:px-3.5 lg:px-4 md:py-3.5 md:text-sm border-l-4 md:border-l-0 md:border-b-3 whitespace-nowrap transition-all cursor-pointer ${
-              activeTab === 'requests'
-                ? 'border-yellow-600 text-yellow-700 bg-yellow-50/20 font-bold'
-                : 'border-transparent text-mu hover:text-ink hover:bg-bg font-medium'
-            }`}
-          >
-            <span className="flex items-center gap-1.5">💡 Request Project <span className="text-[10px] text-amber-500">⭐</span></span>
-            {activeTab === 'requests' && <span className="md:hidden text-yellow-700">✓</span>}
-          </button>
-          <button
-            onClick={() => {
-              setActiveTab('announcements');
-              if (window.innerWidth < 768) setShowMobileNav(false);
-            }}
-            className={`flex items-center justify-between md:justify-start gap-2 w-full md:w-auto text-left px-6 py-3.5 md:px-3.5 lg:px-4 md:py-3.5 md:text-sm border-l-4 md:border-l-0 md:border-b-3 whitespace-nowrap transition-all cursor-pointer ${
-              activeTab === 'announcements'
-                ? 'border-sky-600 text-sky-700 bg-sky-50/20 font-bold'
-                : 'border-transparent text-mu hover:text-ink hover:bg-bg font-medium'
-            }`}
-          >
-            <span className="flex items-center gap-1.5">
-              📢 Announcements
-              {announcements.length > 0 && (
-                <span className="text-[9px] bg-sky-600 text-white rounded-full px-1.5 py-0.5">{announcements.length}</span>
-              )}
-            </span>
-            {activeTab === 'announcements' && <span className="md:hidden text-sky-700">✓</span>}
-          </button>
-          <button
-            onClick={() => {
-              setActiveTab('support');
-              if (window.innerWidth < 768) setShowMobileNav(false);
-            }}
-            className={`flex items-center justify-between md:justify-start gap-2 w-full md:w-auto text-left px-6 py-3.5 md:px-3.5 lg:px-4 md:py-3.5 md:text-sm border-l-4 md:border-l-0 md:border-b-3 whitespace-nowrap transition-all cursor-pointer ${
-              activeTab === 'support'
-                ? 'border-emerald-600 text-emerald-700 bg-emerald-50/20 font-bold'
-                : 'border-transparent text-mu hover:text-ink hover:bg-bg font-medium'
-            }`}
-          >
-            <span className="flex items-center gap-1.5">🤝 Apply for Support <span className="text-[10px] text-emerald-500">⭐</span></span>
-            {activeTab === 'support' && <span className="md:hidden text-emerald-700">✓</span>}
-          </button>
-          <button
-            onClick={() => {
-              setActiveTab('pricing');
-              if (window.innerWidth < 768) setShowMobileNav(false);
-            }}
-            className={`flex items-center justify-between md:justify-start gap-2 w-full md:w-auto text-left px-6 py-3.5 md:px-3.5 lg:px-4 md:py-3.5 md:text-sm border-l-4 md:border-l-0 md:border-b-3 whitespace-nowrap transition-all cursor-pointer ${
-              activeTab === 'pricing'
-                ? 'border-purple-600 text-purple-700 bg-purple-50/20 font-bold'
-                : 'border-transparent text-mu hover:text-ink hover:bg-bg font-medium'
-            }`}
-          >
-            <span>💎 Pricing</span>
-            {activeTab === 'pricing' && <span className="md:hidden text-purple-700">✓</span>}
-          </button>
-          {currentUser && (
+            <span>{appToast.message}</span>
             <button
-              onClick={() => {
-                setActiveTab('admin');
-                if (window.innerWidth < 768) setShowMobileNav(false);
-              }}
-              className={`flex items-center justify-between md:justify-start gap-2 w-full md:w-auto text-left px-6 py-3.5 md:px-3.5 lg:px-4 md:py-3.5 md:text-sm border-l-4 md:border-l-0 md:border-b-3 whitespace-nowrap transition-all cursor-pointer ${
-                activeTab === 'admin'
-                  ? 'border-emerald-700 text-emerald-800 bg-emerald-50/20 font-bold'
-                  : 'border-transparent text-mu hover:text-ink hover:bg-bg font-medium'
-              }`}
+              type="button"
+              onClick={() => setAppToast(null)}
+              className="text-white/75 hover:text-white cursor-pointer font-bold"
+              aria-label="Dismiss notification"
             >
-              <span className="flex items-center gap-1.5">
-                🛡️ Admin Dashboard
-                {flaggedAuditRows.length > 0 && (
-                  <span className="text-[10px] bg-red-600 text-white rounded-full px-1.5 py-0.5 font-bold tabular-nums">
-                    {flaggedAuditRows.length}
-                  </span>
+              <X className="w-4 h-4" />
+            </button>
+          </motion.div>
+        )}
+      </AnimatePresence>
+
+      {/* WORKSPACE TAB RAIL */}
+      <nav
+        aria-label="Primary portal sections"
+        className={`bg-white border-b border-bo sticky top-16 z-40 transition-colors ${
+          showMobileNav ? 'block' : 'hidden md:block'
+        }`}
+      >
+        <div className="max-w-7xl mx-auto relative flex items-center">
+          {canScrollTabsLeft && (
+            <button
+              type="button"
+              onClick={() => scrollTabsBy(-220)}
+              aria-label="Scroll navigation tabs left"
+              className="shrink-0 px-2 py-3 bg-white border-r border-bo text-slate-600 hover:text-ink hover:bg-slate-50 transition-colors cursor-pointer z-10"
+            >
+              <ChevronLeft className="w-4 h-4" />
+            </button>
+          )}
+          <div
+            ref={tabsScrollRef}
+            onScroll={updateTabScrollButtons}
+            className="flex-1 overflow-x-auto tab-scrollbar scroll-smooth"
+          >
+            <div className="px-3 md:px-6 flex flex-row items-center gap-1 min-w-max">
+              <button
+                data-tab-id="projects"
+                onClick={() => setActiveTab('projects')}
+                className={`flex items-center gap-1.5 px-3 py-3 text-xs sm:text-sm border-b-2 whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
+                  activeTab === 'projects'
+                    ? 'border-forest text-forest font-semibold'
+                    : 'border-transparent text-mu hover:text-ink font-medium'
+                }`}
+              >
+                <FileText className="w-4 h-4 shrink-0" />
+                <span>Projects</span>
+              </button>
+              <button
+                data-tab-id="constituencies"
+                onClick={() => setActiveTab('constituencies')}
+                className={`flex items-center gap-1.5 px-3 py-3 text-xs sm:text-sm border-b-2 whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
+                  activeTab === 'constituencies'
+                    ? 'border-forest text-forest font-semibold'
+                    : 'border-transparent text-mu hover:text-ink font-medium'
+                }`}
+              >
+                <MapPin className="w-4 h-4 shrink-0" />
+                <span>Constituencies</span>
+              </button>
+              <button
+                data-tab-id="analytics"
+                onClick={() => setActiveTab('analytics')}
+                className={`flex items-center gap-1.5 px-3 py-3 text-xs sm:text-sm border-b-2 whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
+                  activeTab === 'analytics'
+                    ? 'border-forest text-forest font-semibold'
+                    : 'border-transparent text-mu hover:text-ink font-medium'
+                }`}
+              >
+                <BarChart3 className="w-4 h-4 shrink-0" />
+                <span>Analytics</span>
+              </button>
+              <button
+                data-tab-id="report"
+                onClick={() => setActiveTab('report')}
+                className={`flex items-center gap-1.5 px-3 py-3 text-xs sm:text-sm border-b-2 whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
+                  activeTab === 'report'
+                    ? 'border-red-700 text-red-700 font-semibold'
+                    : 'border-transparent text-mu hover:text-ink font-medium'
+                }`}
+              >
+                <ShieldAlert className="w-4 h-4 shrink-0" />
+                <span>Report Misuse</span>
+              </button>
+              <button
+                data-tab-id="requests"
+                onClick={() => setActiveTab('requests')}
+                className={`flex items-center gap-1.5 px-3 py-3 text-xs sm:text-sm border-b-2 whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
+                  activeTab === 'requests'
+                    ? 'border-forest text-forest font-semibold'
+                    : 'border-transparent text-mu hover:text-ink font-medium'
+                }`}
+              >
+                <Lightbulb className="w-4 h-4 shrink-0" />
+                <span>Request Project</span>
+              </button>
+              <button
+                data-tab-id="announcements"
+                onClick={() => setActiveTab('announcements')}
+                className={`flex items-center gap-1.5 px-3 py-3 text-xs sm:text-sm border-b-2 whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
+                  activeTab === 'announcements'
+                    ? 'border-forest text-forest font-semibold'
+                    : 'border-transparent text-mu hover:text-ink font-medium'
+                }`}
+              >
+                <Megaphone className="w-4 h-4 shrink-0" />
+                <span>Announcements</span>
+                {announcements.length > 0 && (
+                  <span className="text-[11px] font-mono text-mu tabular-nums">({announcements.length})</span>
                 )}
-                <span className="text-[10px]">🔒</span>
-              </span>
-              {activeTab === 'admin' && <span className="md:hidden text-emerald-800">✓</span>}
+              </button>
+              <button
+                data-tab-id="support"
+                onClick={() => setActiveTab('support')}
+                className={`flex items-center gap-1.5 px-3 py-3 text-xs sm:text-sm border-b-2 whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
+                  activeTab === 'support'
+                    ? 'border-forest text-forest font-semibold'
+                    : 'border-transparent text-mu hover:text-ink font-medium'
+                }`}
+              >
+                <HandHeart className="w-4 h-4 shrink-0" />
+                <span>Apply for Support</span>
+              </button>
+              <button
+                data-tab-id="pricing"
+                onClick={() => setActiveTab('pricing')}
+                className={`flex items-center gap-1.5 px-3 py-3 text-xs sm:text-sm border-b-2 whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
+                  activeTab === 'pricing'
+                    ? 'border-forest text-forest font-semibold'
+                    : 'border-transparent text-mu hover:text-ink font-medium'
+                }`}
+              >
+                <Gem className="w-4 h-4 shrink-0" />
+                <span>Pricing</span>
+              </button>
+              {currentUser && (
+                <button
+                  data-tab-id="admin"
+                  onClick={() => setActiveTab('admin')}
+                  className={`flex items-center gap-1.5 px-3 py-3 text-xs sm:text-sm border-b-2 whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
+                    activeTab === 'admin'
+                      ? 'border-forest text-forest font-semibold'
+                      : 'border-transparent text-mu hover:text-ink font-medium'
+                  }`}
+                >
+                  <Shield className="w-4 h-4 shrink-0" />
+                  <span>Admin Dashboard</span>
+                  {flaggedAuditRows.length > 0 && (
+                    <span className="text-[11px] font-mono font-semibold text-red-700 tabular-nums">
+                      ({flaggedAuditRows.length})
+                    </span>
+                  )}
+                </button>
+              )}
+            </div>
+          </div>
+          {canScrollTabsRight && (
+            <button
+              type="button"
+              onClick={() => scrollTabsBy(220)}
+              aria-label="Scroll navigation tabs right"
+              className="shrink-0 px-2 py-3 bg-white border-l border-bo text-slate-600 hover:text-ink hover:bg-slate-50 transition-colors cursor-pointer z-10"
+            >
+              <ChevronRight className="w-4 h-4" />
             </button>
           )}
         </div>
@@ -2700,42 +2932,88 @@ export default function App() {
       {/* HERO SECTION */}
       <section
         data-testid="hero-summary"
-        className="bg-gradient-to-br from-slate-900 via-slate-850 to-indigo-950 text-white px-6 py-12 relative overflow-hidden border-b border-slate-800"
+        className="bg-slate-900 text-white px-6 py-8 md:py-10 border-b border-slate-800"
       >
-        <div className="absolute top-0 right-0 w-80 h-80 bg-radial from-indigo-500/10 to-transparent pointer-events-none"></div>
-        <div className="max-w-6xl mx-auto grid grid-cols-1 md:grid-cols-12 gap-8 items-center">
-          <div className="md:col-span-7">
-            <h2 className="font-serif font-extrabold text-3xl md:text-4xl leading-tight mb-3">
-              Track <span className="text-indigo-400 font-bold">every single Kwacha</span> of Zambia&apos;s CDF live
-            </h2>
-            <p className="text-sm text-slate-300 leading-relaxed max-w-xl">
-              {constScope
-                ? `${zmw(dashboardSummary.totalConstituencyAllocation)} allocation • ${constScope} Constituency (${dashboardSummary.constituenciesCount} constituency scoped) • Avg constituency transparency: ${dashboardSummary.avgConstituencyTransparencyPct}%`
-                : `${zmw(dashboardSummary.avgConstituencyAllocation)} avg per constituency (${zmw(dashboardSummary.totalConstituencyAllocation)} total allocation) • ${dashboardSummary.constituenciesCount} constituencies • Avg constituency transparency: ${dashboardSummary.avgConstituencyTransparencyPct}%`}
-            </p>
-          </div>
-          <div className="md:col-span-5 grid grid-cols-2 gap-3">
-            <div className="bg-slate-800/40 backdrop-blur-md border border-slate-700/40 rounded-xl p-4">
-              <span className="text-[10px] text-slate-400 uppercase tracking-wider block">Total Disbursed</span>
-              <span className="font-serif font-extrabold text-2xl text-indigo-300 tabular-nums">{zmw(dashboardSummary.totalDisbursed)}</span>
-              <span className="text-[10px] text-slate-400 block mt-0.5 tabular-nums">of {zmw(dashboardSummary.totalProjectBudget)} project budgets</span>
+        <div className="max-w-6xl mx-auto grid grid-cols-1 lg:grid-cols-12 gap-8 items-center">
+          <motion.div
+            initial={{ opacity: 0, y: 10 }}
+            animate={{ opacity: 1, y: 0 }}
+            transition={{ duration: 0.32, ease: [0.22, 1, 0.36, 1] }}
+            className="lg:col-span-7 flex flex-col sm:flex-row sm:items-center gap-5"
+          >
+            <div className="shrink-0 w-40 sm:w-44 mx-auto sm:mx-0 bg-[#eeeeee] rounded-xl p-1.5 shadow-md ring-1 ring-white/15 transition-transform duration-200 hover:scale-[1.03]">
+              <img
+                src="/assets/aistudio/FB_IMG_1756303891967-300x231_f04c0d07.jpg"
+                alt="Constituency Development Fund — Empowering People, Transforming Communities"
+                width={300}
+                height={231}
+                className="w-full h-auto rounded-lg block object-contain"
+              />
             </div>
-            <div className="bg-slate-800/40 backdrop-blur-md border border-slate-700/40 rounded-xl p-4">
-              <span className="text-[10px] text-slate-400 uppercase tracking-wider block">Total Projects</span>
-              <span className="font-serif font-extrabold text-2xl text-indigo-300 tabular-nums">{dashboardSummary.projectsCount}</span>
-              <span className="text-[10px] text-slate-400 block mt-0.5 tabular-nums">{dashboardSummary.completeCount} complete · {dashboardSummary.ongoingCount} ongoing</span>
+            <div className="space-y-2.5 min-w-0 text-center sm:text-left">
+              <p className="text-xs font-medium text-emerald-400 tracking-wide">
+                {th('hero.kicker')}
+              </p>
+              <TypedHeroHeadline
+                constScope={constScope}
+                prefixText={th('hero.trackPrefix')}
+                highlightText={th('hero.highlight')}
+                connectorText={th('hero.connector')}
+                liveSuffix={th('hero.liveSuffix')}
+                possessiveSuffix={isHomeTab && homeLang !== 'en' ? '' : "'s"}
+              />
+              <p className="text-sm text-slate-300 leading-relaxed max-w-2xl">
+                {constScope
+                  ? th('hero.scopedSubtitle', {
+                      alloc: zmw(dashboardSummary.totalConstituencyAllocation),
+                      constName: constScope,
+                      count: dashboardSummary.constituenciesCount,
+                      pct: dashboardSummary.avgConstituencyTransparencyPct,
+                    })
+                  : th('hero.nationalSubtitle', {
+                      avg: zmw(dashboardSummary.avgConstituencyAllocation),
+                      total: zmw(dashboardSummary.totalConstituencyAllocation),
+                      count: dashboardSummary.constituenciesCount,
+                      pct: dashboardSummary.avgConstituencyTransparencyPct,
+                    })}
+              </p>
             </div>
-            <div className="bg-slate-800/40 backdrop-blur-md border border-slate-700/40 rounded-xl p-4">
-              <span className="text-[10px] text-slate-400 uppercase tracking-wider block">Disbursement Ratio</span>
-              <span className="font-serif font-extrabold text-2xl text-indigo-300 tabular-nums">{dashboardSummary.disbursementRatioPct.toFixed(1)}%</span>
-              <span className="text-[10px] text-slate-400 block mt-0.5 tabular-nums">Avg project transp: {dashboardSummary.avgProjectTransparencyPct}%</span>
+          </motion.div>
+          <motion.div
+            initial={{ opacity: 0, y: 10 }}
+            animate={{ opacity: 1, y: 0 }}
+            transition={{ duration: 0.36, delay: 0.08, ease: [0.22, 1, 0.36, 1] }}
+            className="lg:col-span-5 bg-slate-800/60 border border-slate-700/80 rounded-xl grid grid-cols-2 divide-x divide-y divide-slate-700/80 overflow-hidden"
+          >
+            <div className="p-4 space-y-1 transition-colors duration-150 hover:bg-slate-800/80">
+              <span className="text-[11px] text-slate-400 block">{th('hero.totalDisbursed')}</span>
+              <span className="font-mono font-semibold text-xl text-white tabular-nums block">{zmw(dashboardSummary.totalDisbursed)}</span>
+              <span className="text-[11px] text-slate-400 block tabular-nums">
+                {th('hero.ofBudgets', { amount: zmw(dashboardSummary.totalProjectBudget) })}
+              </span>
             </div>
-            <div className="bg-slate-800/40 backdrop-blur-md border border-slate-700/40 rounded-xl p-4">
-              <span className="text-[10px] text-slate-400 uppercase tracking-wider block">Stalled Projects</span>
-              <span className="font-serif font-extrabold text-2xl text-red-400 tabular-nums">{dashboardSummary.stalledCount}</span>
-              <span className="text-[10px] text-slate-400 block mt-0.5 tabular-nums">{dashboardSummary.reportsCount} report(s) · {dashboardSummary.requestsCount} req(s)</span>
+            <div className="p-4 space-y-1 transition-colors duration-150 hover:bg-slate-800/80">
+              <span className="text-[11px] text-slate-400 block">{th('hero.totalProjects')}</span>
+              <span className="font-mono font-semibold text-xl text-white tabular-nums block">{dashboardSummary.projectsCount}</span>
+              <span className="text-[11px] text-slate-400 block tabular-nums">
+                {th('hero.completeOngoing', { complete: dashboardSummary.completeCount, ongoing: dashboardSummary.ongoingCount })}
+              </span>
             </div>
-          </div>
+            <div className="p-4 space-y-1 transition-colors duration-150 hover:bg-slate-800/80">
+              <span className="text-[11px] text-slate-400 block">{th('hero.disbursementRatio')}</span>
+              <span className="font-mono font-semibold text-xl text-emerald-400 tabular-nums block">{dashboardSummary.disbursementRatioPct.toFixed(1)}%</span>
+              <span className="text-[11px] text-slate-400 block tabular-nums">
+                {th('hero.avgProjTransp', { pct: dashboardSummary.avgProjectTransparencyPct })}
+              </span>
+            </div>
+            <div className="p-4 space-y-1 transition-colors duration-150 hover:bg-slate-800/80">
+              <span className="text-[11px] text-slate-400 block">{th('hero.stalledProjects')}</span>
+              <span className="font-mono font-semibold text-xl text-red-400 tabular-nums block">{dashboardSummary.stalledCount}</span>
+              <span className="text-[11px] text-slate-400 block tabular-nums">
+                {th('hero.reportsReqs', { reports: dashboardSummary.reportsCount, reqs: dashboardSummary.requestsCount })}
+              </span>
+            </div>
+          </motion.div>
         </div>
       </section>
 
@@ -2743,32 +3021,155 @@ export default function App() {
       <main className="max-w-6xl w-full mx-auto p-4 md:p-6 flex-grow">
         {/* TAB: PROJECTS */}
         {activeTab === 'projects' && (
-          <div className="space-y-6">
+          <div className="space-y-6 animate-tab-enter">
+            {/* Home Tab Zambian Language Switcher */}
+            <div
+              data-testid="home-language-switcher"
+              className="bg-white border border-bo rounded-xl px-4 py-3 flex flex-col gap-2"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-ink mr-1 whitespace-nowrap">
+                    <Languages className="w-4 h-4 text-forest shrink-0" />
+                    <span>{t('switcher.label')}:</span>
+                  </span>
+                  <div className="flex flex-wrap items-center gap-1.5" role="group" aria-label="Quick Zambian language selection">
+                    {ZAMBIAN_LANGUAGES.slice(0, 5).map((lang) => {
+                      const active = homeLang === lang.code;
+                      return (
+                        <button
+                          key={lang.code}
+                          type="button"
+                          onClick={() => handleChangeHomeLanguage(lang.code)}
+                          aria-pressed={active}
+                          className={`px-2.5 py-1.5 rounded-lg text-xs font-medium border transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
+                            active
+                              ? 'bg-forest text-white border-forest font-semibold'
+                              : 'bg-slate-50 text-ink border-bo hover:bg-slate-100'
+                          }`}
+                        >
+                          {lang.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                  <select
+                    aria-label="All Zambian languages"
+                    value={homeLang}
+                    onChange={(e) => handleChangeHomeLanguage(e.target.value as ZambianLanguageCode)}
+                    className="px-2.5 py-1.5 rounded-lg border border-bo bg-white text-xs font-medium text-ink focus:outline-none focus:border-forest cursor-pointer"
+                  >
+                    {ZAMBIAN_LANGUAGES.map((lang) => (
+                      <option key={lang.code} value={lang.code}>
+                        {lang.label} · {lang.region}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                {homeLang !== 'en' && (() => {
+                  const cachedMap = translatedProjectNames[homeLang] || {};
+                  const allVisibleTranslated =
+                    filteredProjects.length > 0 &&
+                    filteredProjects.slice(0, 40).every((p) => Boolean(cachedMap[p.id]));
+                  return (
+                    <div className="flex items-center gap-2 shrink-0">
+                      <button
+                        type="button"
+                        onClick={handleTranslateVisibleProjects}
+                        disabled={translatingProjects || allVisibleTranslated || filteredProjects.length === 0}
+                        className="px-3 py-1.5 rounded-lg border border-forest/30 bg-pale hover:bg-emerald-100/80 text-forest text-xs font-semibold transition-colors cursor-pointer disabled:opacity-60 disabled:cursor-default whitespace-nowrap shrink-0"
+                      >
+                        {translatingProjects
+                          ? t('switcher.translating')
+                          : allVisibleTranslated
+                            ? t('switcher.translated')
+                            : t('switcher.translateProjects')}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleChangeHomeLanguage('en')}
+                        className="px-2.5 py-1.5 rounded-lg border border-bo bg-white hover:bg-slate-50 text-mu hover:text-ink text-xs font-medium transition-colors cursor-pointer whitespace-nowrap shrink-0"
+                      >
+                        {t('switcher.resetEnglish')}
+                      </button>
+                    </div>
+                  );
+                })()}
+              </div>
+              {translateError && (
+                <p className="text-xs text-red-700 font-medium">{translateError}</p>
+              )}
+            </div>
+
             <SynchronizedSummaryBar
               testId="projects-summary-bar"
               summary={dashboardSummary}
               constScope={constScope}
               filteredProjectsCount={filteredProjects.length}
-              title="Projects & Financial Registry Summary"
-              subtitle="Live figures synchronized identically across Constituencies, Analytics Insights, and Admin sections."
+              title={th('summary.title')}
+              subtitle={th('summary.subtitle')}
+              labels={{
+                showingFiltered: th('summary.showingFiltered', {
+                  shown: filteredProjects.length,
+                  total: dashboardSummary.projectsCount,
+                }),
+                scopeText: constScope
+                  ? th('summary.scopedLabel', { name: constScope, count: dashboardSummary.constituenciesCount })
+                  : th('summary.nationalLabel', { count: dashboardSummary.constituenciesCount }),
+                cdfAllocation: th('summary.cdfAllocation'),
+                constituencyUnit: `${dashboardSummary.constituenciesCount} ${
+                  dashboardSummary.constituenciesCount === 1
+                    ? th('summary.constituencyOne')
+                    : th('summary.constituencyMany')
+                }`,
+                projectBudgets: th('summary.projectBudgets'),
+                totalProjectsCount: th('summary.totalProjectsCount', { count: dashboardSummary.projectsCount }),
+                totalDisbursed: th('summary.totalDisbursed'),
+                pctOfBudgets: th('summary.pctOfBudgets', { pct: dashboardSummary.disbursementRatioPct.toFixed(1) }),
+                allocationRemaining: th('summary.allocationRemaining'),
+                pctAllocUsed: th('summary.pctAllocUsed', { pct: dashboardSummary.allocationUtilizationPct.toFixed(1) }),
+                transparencyAvg: th('summary.transparencyAvg'),
+                projConstAvg: th('summary.projConstAvg', {
+                  proj: dashboardSummary.avgProjectTransparencyPct,
+                  constPct: dashboardSummary.avgConstituencyTransparencyPct,
+                }),
+                completeOngoing: th('summary.completeOngoing', {
+                  complete: dashboardSummary.completeCount,
+                  ongoing: dashboardSummary.ongoingCount,
+                }),
+                stalledOversight: th('summary.stalledOversight'),
+                stalledPlanned: th('summary.stalledPlanned', {
+                  stalled: dashboardSummary.stalledCount,
+                  planned: dashboardSummary.plannedCount,
+                }),
+                reportsReqs: th('summary.reportsReqs', {
+                  reports: dashboardSummary.reportsCount,
+                  acc: dashboardSummary.accReportsCount,
+                  reqs: dashboardSummary.requestsCount,
+                }),
+              }}
             />
 
             {/* Filter controls */}
-            <div className="bg-white border border-bo rounded-2xl p-4 shadow-sm flex flex-wrap gap-3 items-center justify-between">
+            <div className="bg-white border border-bo rounded-xl p-4 flex flex-wrap gap-3 items-center justify-between">
               <div className="flex flex-wrap gap-2.5 flex-grow">
-                <input
-                  type="text"
-                  placeholder="Search project, constituency or MP..."
-                  value={searchQuery}
-                  onChange={(e) => setSearchQuery(e.target.value)}
-                  className="px-3.5 py-2 border border-bo rounded-xl text-sm focus:outline-none focus:border-leaf flex-grow max-w-sm"
-                />
+                <div className="relative flex-grow max-w-sm">
+                  <Search className="w-4 h-4 text-mu absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                  <input
+                    type="text"
+                    placeholder={th('filters.searchPlaceholder')}
+                    value={searchQuery}
+                    onChange={(e) => setSearchQuery(e.target.value)}
+                    className="w-full pl-9 pr-3.5 py-2 border border-bo rounded-lg text-sm focus:outline-none focus:border-forest"
+                  />
+                </div>
                 <select
                   value={filterProvince}
                   onChange={(e) => setFilterProvince(e.target.value)}
-                  className="px-3 py-2 border border-bo rounded-xl text-sm focus:outline-none focus:border-leaf"
+                  className="px-3 py-2 border border-bo rounded-lg text-sm focus:outline-none focus:border-forest bg-white"
                 >
-                  <option value="">All Provinces</option>
+                  <option value="">{th('filters.allProvinces')}</option>
                   {['Lusaka', 'Copperbelt', 'Eastern', 'Southern', 'Central', 'Northern', 'Western', 'North-Western', 'Luapula', 'Muchinga'].map((p) => (
                     <option key={p} value={p}>{p}</option>
                   ))}
@@ -2776,32 +3177,32 @@ export default function App() {
                 <select
                   value={filterStatus}
                   onChange={(e) => setFilterStatus(e.target.value)}
-                  className="px-3 py-2 border border-bo rounded-xl text-sm focus:outline-none focus:border-leaf"
+                  className="px-3 py-2 border border-bo rounded-lg text-sm focus:outline-none focus:border-forest bg-white"
                 >
-                  <option value="">All Statuses</option>
-                  <option value="planned">Planned</option>
-                  <option value="ongoing">Ongoing</option>
-                  <option value="stalled">Stalled</option>
-                  <option value="complete">Complete</option>
+                  <option value="">{th('filters.allStatuses')}</option>
+                  <option value="planned">{th('filters.statusPlanned')}</option>
+                  <option value="ongoing">{th('filters.statusOngoing')}</option>
+                  <option value="stalled">{th('filters.statusStalled')}</option>
+                  <option value="complete">{th('filters.statusComplete')}</option>
                 </select>
                 <select
                   value={filterSector}
                   onChange={(e) => setFilterSector(e.target.value)}
-                  className="px-3 py-2 border border-bo rounded-xl text-sm focus:outline-none focus:border-leaf"
+                  className="px-3 py-2 border border-bo rounded-lg text-sm focus:outline-none focus:border-forest bg-white"
                 >
-                  <option value="">All Sectors</option>
+                  <option value="">{th('filters.allSectors')}</option>
                   {['Education', 'Health', 'Roads', 'Water', 'Agriculture', 'Youth'].map((s) => (
-                    <option key={s} value={s}>{s}</option>
+                    <option key={s} value={s}>{getLocalizedSectorLabel(s)}</option>
                   ))}
                 </select>
               </div>
 
               <button
                 onClick={() => expCSV(filteredProjects, getProjectMp)}
-                className="bg-white border border-bo hover:bg-bg text-mu hover:text-ink px-4 py-2 rounded-xl text-sm font-medium flex items-center gap-2 transition-all cursor-pointer"
+                className="bg-white border border-bo hover:bg-slate-50 text-ink px-4 py-2 rounded-lg text-xs font-semibold inline-flex items-center gap-2 transition-colors cursor-pointer whitespace-nowrap shrink-0"
               >
-                <Download className="w-4 h-4" />
-                <span>Export CSV</span>
+                <Download className="w-3.5 h-3.5 text-mu" />
+                <span>{th('filters.exportCsv')}</span>
               </button>
             </div>
 
@@ -2810,33 +3211,34 @@ export default function App() {
               const exactGpsCount = projectMapMarkers.filter((m) => m.source === 'gps').length;
 
               return (
-                <div className="bg-white border border-bo rounded-2xl overflow-hidden shadow-sm">
-                  <div className="px-5 py-3.5 border-b border-bo bg-bg/50 flex flex-wrap items-center justify-between gap-3">
+                <div className="bg-white border border-bo rounded-xl overflow-hidden">
+                  <div className="px-5 py-3.5 border-b border-bo flex flex-wrap items-center justify-between gap-3">
                     <div className="space-y-0.5">
                       <h3 className="font-serif font-bold text-base flex items-center gap-2 text-ink">
-                        <MapPin className="w-4 h-4 text-leaf" />
-                        <span>CDF Projects Geospatial Map</span>
-                        <span className="text-[11px] font-sans font-semibold bg-indigo-50 text-indigo-700 border border-indigo-100 px-2.5 py-0.5 rounded-full whitespace-nowrap shrink-0">
-                          {projectMapMarkers.length} pinned{exactGpsCount > 0 ? ` (${exactGpsCount} GPS)` : ''}
+                        <MapPin className="w-4 h-4 text-forest shrink-0" />
+                        <span>{th('map.title')}</span>
+                        <span className="text-xs font-sans font-normal text-mu tabular-nums">
+                          · {th('map.pinned', { count: projectMapMarkers.length })}
+                          {exactGpsCount > 0 ? th('map.gpsNote', { gps: exactGpsCount }) : ''}
                         </span>
                       </h3>
-                      <p className="text-[11px] text-mu">
-                        Click any marker to inspect project budget, disbursement progress, and transparency ledger.
+                      <p className="text-xs text-mu">
+                        {th('map.subtitle')}
                       </p>
                     </div>
                     <div className="flex flex-wrap items-center gap-3">
-                      <div className="flex flex-wrap items-center gap-2.5 text-[11px] font-medium text-slate-600">
-                        <span className="inline-flex items-center gap-1"><span className="w-2.5 h-2.5 rounded-full bg-emerald-500 inline-block" /> Complete</span>
-                        <span className="inline-flex items-center gap-1"><span className="w-2.5 h-2.5 rounded-full bg-blue-500 inline-block" /> Ongoing</span>
-                        <span className="inline-flex items-center gap-1"><span className="w-2.5 h-2.5 rounded-full bg-red-500 inline-block" /> Stalled</span>
-                        <span className="inline-flex items-center gap-1"><span className="w-2.5 h-2.5 rounded-full bg-amber-500 inline-block" /> Planned</span>
+                      <div className="flex flex-wrap items-center gap-3 text-xs text-slate-600">
+                        <span className="inline-flex items-center gap-1.5"><span className="w-2 h-2 rounded-full bg-emerald-600 inline-block" /> {th('filters.statusComplete')}</span>
+                        <span className="inline-flex items-center gap-1.5"><span className="w-2 h-2 rounded-full bg-blue-600 inline-block" /> {th('filters.statusOngoing')}</span>
+                        <span className="inline-flex items-center gap-1.5"><span className="w-2 h-2 rounded-full bg-red-600 inline-block" /> {th('filters.statusStalled')}</span>
+                        <span className="inline-flex items-center gap-1.5"><span className="w-2 h-2 rounded-full bg-amber-500 inline-block" /> {th('filters.statusPlanned')}</span>
                       </div>
                       <button
                         type="button"
                         onClick={() => setShowProjectsMap((v) => !v)}
-                        className="bg-white border border-bo hover:bg-bg text-ink px-3 py-1.5 rounded-xl text-xs font-semibold cursor-pointer transition-colors"
+                        className="bg-white border border-bo hover:bg-slate-50 text-ink px-3 py-1.5 rounded-lg text-xs font-semibold cursor-pointer transition-colors whitespace-nowrap"
                       >
-                        {showProjectsMap ? 'Hide Map' : 'Show Map'}
+                        {showProjectsMap ? th('map.hideMap') : th('map.showMap')}
                       </button>
                     </div>
                   </div>
@@ -2850,7 +3252,7 @@ export default function App() {
                           const found = filteredProjects.find((item) => item.id === projId);
                           if (found) setSelectedProject(found);
                         }}
-                        emptyMessage="No projects match your current filters to plot on the map."
+                        emptyMessage={th('map.emptyMessage')}
                       />
                     </div>
                   )}
@@ -2859,14 +3261,14 @@ export default function App() {
             })()}
 
             {/* Main project register table */}
-            <div className="bg-white border border-bo rounded-2xl overflow-hidden shadow-sm">
-              <div className="px-5 py-4 border-b border-bo bg-bg/50 flex justify-between items-center flex-wrap gap-3">
+            <div className="bg-white border border-bo rounded-xl overflow-hidden">
+              <div className="px-5 py-4 border-b border-bo flex justify-between items-center flex-wrap gap-3">
                 <div>
-                  <h3 className="font-serif font-bold text-base flex items-center gap-2">
-                    Active Community Projects Database
+                  <h3 className="font-serif font-bold text-base text-ink">
+                    {th('table.title')}
                   </h3>
                   <p className="text-xs text-mu mt-0.5">
-                    Select any 2 projects via checkboxes to compare budget efficiency, transparency score, and status side-by-side.
+                    {th('table.subtitle')}
                   </p>
                 </div>
                 <div className="flex flex-wrap items-center gap-2">
@@ -2875,35 +3277,35 @@ export default function App() {
                       <button
                         type="button"
                         onClick={() => setCompareProjectIds([])}
-                        className="px-3 py-1.5 rounded-lg border border-bo bg-white hover:bg-bg text-mu hover:text-ink text-xs font-medium cursor-pointer transition-colors"
+                        className="px-3 py-1.5 rounded-lg border border-bo bg-white hover:bg-slate-50 text-mu hover:text-ink text-xs font-medium cursor-pointer transition-colors whitespace-nowrap"
                       >
-                        Clear ({compareProjectIds.length}/2)
+                        {th('table.clear', { count: compareProjectIds.length })}
                       </button>
                       <button
                         type="button"
                         disabled={compareProjectIds.length !== 2}
                         onClick={() => setShowCompareModal(true)}
-                        className="px-3.5 py-1.5 rounded-lg bg-leaf hover:bg-sage text-white text-xs font-semibold cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed transition-colors whitespace-nowrap"
+                        className="px-3.5 py-1.5 rounded-lg bg-forest hover:bg-leaf text-white text-xs font-semibold cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed transition-colors whitespace-nowrap"
                       >
-                        {compareProjectIds.length === 2 ? 'Compare Selected (2)' : 'Pick 1 more to compare'}
+                        {compareProjectIds.length === 2 ? th('table.compareSelected') : th('table.pickMore')}
                       </button>
                     </div>
                   )}
-                  <span className="text-xs text-mu font-medium tabular-nums">{filteredProjects.length} Projects displayed</span>
+                  <span className="text-xs text-mu font-mono tabular-nums">{th('table.projectsCount', { count: filteredProjects.length })}</span>
                 </div>
               </div>
               <div className="overflow-x-auto">
                 <table className="w-full text-left border-collapse">
                   <thead>
-                    <tr className="bg-bg/25 border-b border-bo text-mu text-[10px] uppercase font-semibold tracking-wider">
-                      <th className="py-4 pl-4 pr-2 w-12 text-center">Compare</th>
-                      <th className="py-4 px-5">Project Details</th>
-                      <th className="py-4 px-5">Constituency</th>
-                      <th className="py-4 px-5">Sector</th>
-                      <th className="py-4 px-5">Budget & Funds</th>
-                      <th className="py-4 px-5">Utilization & Transparency</th>
-                      <th className="py-4 px-5">Status</th>
-                      <th className="py-4 px-5 text-center">Monitor</th>
+                    <tr className="bg-slate-50 border-b border-bo text-mu text-[11px] font-semibold">
+                      <th className="py-3 pl-4 pr-2 w-12 text-center">{th('table.compare')}</th>
+                      <th className="py-3 px-4">{th('table.projectDetails')}</th>
+                      <th className="py-3 px-4">{th('table.constituency')}</th>
+                      <th className="py-3 px-4">{th('table.sector')}</th>
+                      <th className="py-3 px-4">{th('table.budgetFunds')}</th>
+                      <th className="py-3 px-4">{th('table.utilizationTransp')}</th>
+                      <th className="py-3 px-4">{th('table.status')}</th>
+                      <th className="py-3 px-4 text-center">{th('table.flag')}</th>
                     </tr>
                   </thead>
                   <tbody>
@@ -2912,16 +3314,19 @@ export default function App() {
                         const m = calculateProjectMetrics(p);
                         const isSelectedForCompare = compareProjectIds.includes(p.id);
                         const selectionFull = compareProjectIds.length >= 2 && !isSelectedForCompare;
+                        const displayProjectName = homeLang !== 'en'
+                          ? (translatedProjectNames[homeLang]?.[p.id] || p.name)
+                          : p.name;
                         return (
                         <tr
                           key={p.id}
                           onClick={() => setSelectedProject(p)}
-                          className={`border-b border-bo/60 transition-colors cursor-pointer ${
-                            isSelectedForCompare ? 'bg-indigo-50/60 hover:bg-indigo-50' : 'hover:bg-pale/10'
+                          className={`border-b border-bo transition-colors cursor-pointer ${
+                            isSelectedForCompare ? 'bg-pale/70 hover:bg-pale' : 'hover:bg-slate-50/80'
                           }`}
                         >
                           <td
-                            className="py-4 pl-4 pr-2 text-center"
+                            className="py-3.5 pl-4 pr-2 text-center"
                             onClick={(e) => e.stopPropagation()}
                           >
                             <label
@@ -2936,59 +3341,60 @@ export default function App() {
                                 onChange={() =>
                                   setCompareProjectIds((prev) => toggleProjectSelection(prev, p.id, 2))
                                 }
-                                className="w-4 h-4 rounded border-slate-300 text-indigo-600 focus:ring-indigo-500 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+                                className="w-4 h-4 rounded border-slate-300 accent-forest cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
                               />
                             </label>
                           </td>
-                          <td className="py-4 px-5">
-                            <div className="font-semibold text-sm text-ink">{p.name}</div>
+                          <td className="py-3.5 px-4">
+                            <div className="font-semibold text-sm text-ink">{displayProjectName}</div>
                             <div className="text-xs text-mu mt-0.5">
                               {getProjectMp(p)}
-                              {m.latestContractor ? ` • ${m.latestContractor}` : ''}
+                              {m.latestContractor ? ` · ${m.latestContractor}` : ''}
                             </div>
                           </td>
-                          <td className="py-4 px-5 text-sm">
-                            <div>{p.constituency}</div>
-                            <div className="text-[10px] text-mu">{p.province}</div>
+                          <td className="py-3.5 px-4 text-sm">
+                            <div className="font-medium text-ink">{p.constituency}</div>
+                            <div className="text-xs text-mu">{p.province}</div>
                           </td>
-                          <td className="py-4 px-5">
-                            <span className="text-xs font-semibold px-2.5 py-1 bg-pale text-forest rounded-full">
-                              {p.sector}
+                          <td className="py-3.5 px-4">
+                            <span className="text-xs font-medium text-slate-700">
+                              {getLocalizedSectorLabel(p.sector)}
                             </span>
                           </td>
-                          <td className="py-4 px-5 text-sm tabular-nums">
-                            <div className="font-medium text-ink">Budget: {zmw(m.budget)}</div>
-                            <div className="text-xs text-emerald-700 mt-0.5">Used: {zmw(m.spent)}</div>
-                            <div className={`text-[11px] ${m.overBudget ? 'text-red-600 font-semibold' : 'text-amber-700'}`}>
-                              {m.overBudget ? `Over by ${zmw(m.overBudgetAmount)}` : `Remaining: ${zmw(m.remaining)}`}
+                          <td className="py-3.5 px-4 text-xs font-mono tabular-nums">
+                            <div className="font-semibold text-ink">{th('table.budgetLabel')}: {zmw(m.budget)}</div>
+                            <div className="text-emerald-700 mt-0.5">{th('table.usedLabel')}: {zmw(m.spent)}</div>
+                            <div className={m.overBudget ? 'text-red-700 font-semibold' : 'text-mu'}>
+                              {m.overBudget ? `${th('table.overByLabel')} ${zmw(m.overBudgetAmount)}` : `${th('table.remLabel')}: ${zmw(m.remaining)}`}
                             </div>
                           </td>
-                          <td className="py-4 px-5">
-                            <div className="w-24 bg-gray-100 rounded-full h-2 overflow-hidden mb-1">
+                          <td className="py-3.5 px-4">
+                            <div className="w-24 bg-slate-100 rounded-full h-1.5 overflow-hidden mb-1.5">
                               <div
-                                className="h-full rounded-full transition-all duration-500"
+                                className="h-full rounded-full transition-[width] duration-500 ease-out"
                                 style={{
                                   width: `${m.pct}%`,
-                                  backgroundColor: p.status === 'stalled' || m.overBudget ? '#ef4444' : p.status === 'complete' ? '#10b981' : '#3b82f6',
+                                  backgroundColor: p.status === 'stalled' || m.overBudget ? '#dc2626' : p.status === 'complete' ? '#059669' : '#0284c7',
                                 }}
                               ></div>
                             </div>
-                            <div className="flex items-center gap-2 text-[11px] font-mono tabular-nums">
-                              <span className={`font-medium ${m.overBudget ? 'text-red-600 font-bold' : 'text-mu'}`}>
-                                {m.utilizationPct.toFixed(1)}% used
+                            <div className="flex items-center gap-2 text-xs font-mono tabular-nums">
+                              <span className={m.overBudget ? 'text-red-700 font-semibold' : 'text-mu'}>
+                                {m.utilizationPct.toFixed(1)}%
                               </span>
-                              <span className={`font-bold ${
+                              <span className="text-slate-300" aria-hidden="true">·</span>
+                              <span className={`font-semibold ${
                                 m.transparencyPct >= 75 ? 'text-emerald-700' :
-                                m.transparencyPct >= 45 ? 'text-amber-600' : 'text-red-600'
-                              }`}>{m.transparencyPct}% transp.</span>
+                                m.transparencyPct >= 45 ? 'text-amber-700' : 'text-red-700'
+                              }`}>{m.transparencyPct}{th('table.transpSuffix')}</span>
                             </div>
                           </td>
-                          <td className="py-4 px-5">
-                            <span className={`text-[10px] font-bold uppercase tracking-wider px-2 py-0.5 rounded-full ${sClass(p.status)}`}>
-                              {sLabel(p.status)}
+                          <td className="py-3.5 px-4">
+                            <span className={`text-[11px] px-2 py-0.5 rounded-md whitespace-nowrap inline-block ${sClass(p.status)}`}>
+                              {getLocalizedStatusLabel(p.status)}
                             </span>
                           </td>
-                          <td className="py-4 px-5 text-center">
+                          <td className="py-3.5 px-4 text-center">
                             {(() => {
                               const isFlagged = flaggedProjectIds.has(p.id) || p.flagged === true;
                               return (
@@ -3001,11 +3407,11 @@ export default function App() {
                                     e.stopPropagation();
                                     toggleFlag(p.id);
                                   }}
-                                  className={`p-1.5 rounded-lg transition-colors cursor-pointer ${
-                                    isFlagged ? 'bg-red-50 text-red-500 ring-1 ring-red-200' : 'text-mu hover:bg-gray-100 hover:text-ink'
+                                  className={`p-2 rounded-lg transition-colors cursor-pointer inline-flex items-center justify-center ${
+                                    isFlagged ? 'bg-red-50 text-red-700 ring-1 ring-red-200' : 'text-mu hover:bg-slate-100 hover:text-ink'
                                   }`}
                                 >
-                                  🚩
+                                  <Flag className="w-4 h-4" fill={isFlagged ? 'currentColor' : 'none'} />
                                 </button>
                               );
                             })()}
@@ -3016,7 +3422,7 @@ export default function App() {
                     ) : (
                       <tr>
                         <td colSpan={8} className="text-center py-10 text-mu text-sm">
-                          No active projects match your selected filters.
+                          {th('table.emptyTitle')}
                         </td>
                       </tr>
                     )}
@@ -3033,7 +3439,7 @@ export default function App() {
               return (
                 <div
                   data-testid="project-compare-bar"
-                  className="sticky bottom-3 z-40 max-w-3xl mx-auto bg-slate-900 text-white border border-slate-700 rounded-xl shadow-xl px-4 py-2.5 flex flex-wrap items-center justify-between gap-3"
+                  className="sticky bottom-3 z-40 max-w-3xl mx-auto bg-slate-900 text-white border border-slate-700 rounded-xl shadow-xl px-4 py-2.5 flex flex-wrap items-center justify-between gap-3 animate-modal-panel"
                 >
                   <div className="text-xs flex items-center gap-2 min-w-0">
                     <span className="font-semibold text-indigo-300 shrink-0 tabular-nums">
@@ -3070,7 +3476,7 @@ export default function App() {
 
         {/* TAB: CONSTITUENCIES */}
         {activeTab === 'constituencies' && (
-          <div className="space-y-6">
+          <div className="space-y-6 animate-tab-enter">
             <SynchronizedSummaryBar
               testId="constituencies-summary-bar"
               summary={dashboardSummary}
@@ -3124,24 +3530,24 @@ export default function App() {
                         <div
                           key={`${c.name}-${c.province}`}
                           onClick={() => setSelectedConstName(c.name)}
-                          className={`p-4 flex justify-between items-center transition-all cursor-pointer ${
-                            isSelected ? 'bg-pale/10 border-l-4 border-leaf' : 'hover:bg-bg/30'
+                          className={`p-4 flex justify-between items-center transition-colors cursor-pointer ${
+                            isSelected ? 'bg-pale/70 ring-1 ring-inset ring-emerald-200' : 'hover:bg-slate-50'
                           }`}
                         >
-                          <div className="space-y-1">
-                            <h4 className="font-bold text-sm text-ink">{c.name}</h4>
-                            <p className="text-[11px] text-mu">
-                              {c.province} • MP: {c.mp}
+                          <div className="space-y-1 min-w-0 pr-3">
+                            <h4 className="font-semibold text-sm text-ink">{c.name}</h4>
+                            <p className="text-xs text-mu">
+                              {c.province} · MP: {c.mp}
                             </p>
-                            <p className="text-[11px] font-semibold text-forest tabular-nums">
-                              {c.projectsCount} Projects ({zmw(c.totalProjectBudget)}) • {zmw(c.spent)} disbursed ({c.disbursementRatioPct.toFixed(1)}%) • {zmw(c.remaining)} alloc left
+                            <p className="text-xs font-mono text-forest tabular-nums">
+                              {c.projectsCount} Projects ({zmw(c.totalProjectBudget)}) · {zmw(c.spent)} disbursed ({c.disbursementRatioPct.toFixed(1)}%) · {zmw(c.remaining)} left
                             </p>
                           </div>
-                          <div className="text-right">
-                            <span className={`font-serif font-extrabold text-lg block ${scoreColor}`}>
+                          <div className="text-right shrink-0">
+                            <span className={`font-mono font-bold text-lg block tabular-nums ${scoreColor}`}>
                               {c.score}%
                             </span>
-                            <span className="text-[9px] text-mu block uppercase tracking-wider">transparency</span>
+                            <span className="text-[11px] text-mu block">transparency</span>
                           </div>
                         </div>
                       );
@@ -3151,105 +3557,105 @@ export default function App() {
               </div>
 
               {/* Constituency Detail Panel */}
-              <div className="lg:col-span-6 bg-white border border-bo rounded-2xl shadow-sm p-5 space-y-6 min-h-[300px]">
+              <div className="lg:col-span-6 bg-white border border-bo rounded-xl p-6 space-y-6 min-h-[300px]">
                 {selectedConstDetails ? (
                   <>
                     <div className="border-b border-bo pb-4">
-                      <span className="text-[10px] uppercase font-bold text-leaf tracking-wider block">CONSTITUENCY PROFILE</span>
-                      <h3 className="font-serif font-bold text-xl text-ink">{selectedConstDetails.name}</h3>
-                      <p className="text-xs text-mu">{selectedConstDetails.province} Province • MP: {selectedConstDetails.mp}</p>
+                      <span className="text-xs font-medium text-forest block">Constituency Profile</span>
+                      <h3 className="font-serif font-bold text-xl text-ink mt-0.5">{selectedConstDetails.name}</h3>
+                      <p className="text-xs text-mu mt-0.5">{selectedConstDetails.province} Province · MP: {selectedConstDetails.mp}</p>
                     </div>
 
-                    <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
-                      <div className="bg-bg/50 rounded-xl p-3 text-center border border-bo">
-                        <span className="text-[10px] text-mu uppercase block">CDF Allocation</span>
-                        <span className="font-serif font-extrabold text-sm text-forest tabular-nums">{zmw(selectedConstDetails.allocated)}</span>
-                        <span className="text-[9px] text-mu block tabular-nums">Proj budgets: {zmw(selectedConstDetails.totalProjectBudget)}</span>
+                    <div className="border border-bo rounded-xl divide-y divide-bo overflow-hidden bg-slate-50/40">
+                      <div className="grid grid-cols-2 sm:grid-cols-4 divide-y sm:divide-y-0 sm:divide-x divide-bo">
+                        <div className="p-3 space-y-0.5">
+                          <span className="text-[11px] text-mu block">CDF Allocation</span>
+                          <span className="font-mono font-semibold text-sm text-ink tabular-nums block">{zmw(selectedConstDetails.allocated)}</span>
+                          <span className="text-[11px] text-mu block tabular-nums">Budgets: {zmw(selectedConstDetails.totalProjectBudget)}</span>
+                        </div>
+                        <div className="p-3 space-y-0.5">
+                          <span className="text-[11px] text-mu block">Total Disbursed</span>
+                          <span className="font-mono font-semibold text-sm text-emerald-700 tabular-nums block">{zmw(selectedConstDetails.spent)}</span>
+                          <span className="text-[11px] text-mu block tabular-nums">{selectedConstDetails.disbursementRatioPct.toFixed(1)}% used</span>
+                        </div>
+                        <div className="p-3 space-y-0.5">
+                          <span className="text-[11px] text-mu block">Alloc Remaining</span>
+                          <span className="font-mono font-semibold text-sm text-amber-700 tabular-nums block">{zmw(selectedConstDetails.remaining)}</span>
+                          <span className="text-[11px] text-mu block tabular-nums">{selectedConstDetails.allocationUtilizationPct.toFixed(1)}% alloc used</span>
+                        </div>
+                        <div className="p-3 space-y-0.5">
+                          <span className="text-[11px] text-mu block">Projects Total</span>
+                          <span className="font-mono font-semibold text-sm text-ink tabular-nums block">{selectedConstDetails.projectsCount}</span>
+                          <span className="text-[11px] text-mu block">in registry</span>
+                        </div>
                       </div>
-                      <div className="bg-bg/50 rounded-xl p-3 text-center border border-bo">
-                        <span className="text-[10px] text-mu uppercase block">Total Disbursed</span>
-                        <span className="font-serif font-extrabold text-sm text-emerald-600 tabular-nums">{zmw(selectedConstDetails.spent)}</span>
-                        <span className="text-[9px] text-mu block tabular-nums">{selectedConstDetails.disbursementRatioPct.toFixed(1)}% of project budgets</span>
-                      </div>
-                      <div className="bg-amber-50/70 rounded-xl p-3 text-center border border-amber-200">
-                        <span className="text-[10px] text-mu uppercase block">Allocation Remaining</span>
-                        <span className="font-serif font-extrabold text-sm text-amber-700 tabular-nums">{zmw(selectedConstDetails.remaining)}</span>
-                        <span className="text-[9px] text-mu block tabular-nums">{selectedConstDetails.allocationUtilizationPct.toFixed(1)}% allocation used</span>
-                      </div>
-                      <div className="bg-bg/50 rounded-xl p-3 text-center border border-bo">
-                        <span className="text-[10px] text-mu uppercase block">Projects Total</span>
-                        <span className="font-serif font-extrabold text-sm text-indigo-700 tabular-nums">{selectedConstDetails.projectsCount}</span>
-                        <span className="text-[9px] text-mu block">in registry</span>
-                      </div>
-                      <div className="bg-emerald-50 rounded-xl p-3 text-center border border-emerald-100">
-                        <span className="text-[10px] text-mu uppercase block">Complete</span>
-                        <span className="font-serif font-extrabold text-sm text-emerald-700">{selectedConstDetails.completeCount ?? 0}</span>
-                      </div>
-                      <div className="bg-blue-50 rounded-xl p-3 text-center border border-blue-100">
-                        <span className="text-[10px] text-mu uppercase block">Ongoing</span>
-                        <span className="font-serif font-extrabold text-sm text-blue-700">{selectedConstDetails.ongoingCount ?? 0}</span>
-                      </div>
-                      <div className="bg-slate-100 rounded-xl p-3 text-center border border-slate-200">
-                        <span className="text-[10px] text-mu uppercase block">Planned</span>
-                        <span className="font-serif font-extrabold text-sm text-slate-700">{selectedConstDetails.plannedCount ?? 0}</span>
-                      </div>
-                      <div className="bg-red-50 rounded-xl p-3 text-center border border-red-100">
-                        <span className="text-[10px] text-mu uppercase block">Stalled</span>
-                        <span className="font-serif font-extrabold text-sm text-red-700">{selectedConstDetails.stalledCount ?? 0}</span>
-                        {(selectedConstDetails.stalledCount ?? 0) > 0 && <span className="text-[9px] text-red-500 block">⚠️ Needs attention</span>}
+                      <div className="grid grid-cols-4 divide-x divide-bo bg-white text-center">
+                        <div className="p-2.5">
+                          <span className="text-[11px] text-mu block">Complete</span>
+                          <span className="font-mono font-semibold text-sm text-emerald-700 tabular-nums">{selectedConstDetails.completeCount ?? 0}</span>
+                        </div>
+                        <div className="p-2.5">
+                          <span className="text-[11px] text-mu block">Ongoing</span>
+                          <span className="font-mono font-semibold text-sm text-sky-700 tabular-nums">{selectedConstDetails.ongoingCount ?? 0}</span>
+                        </div>
+                        <div className="p-2.5">
+                          <span className="text-[11px] text-mu block">Planned</span>
+                          <span className="font-mono font-semibold text-sm text-slate-700 tabular-nums">{selectedConstDetails.plannedCount ?? 0}</span>
+                        </div>
+                        <div className="p-2.5">
+                          <span className="text-[11px] text-mu block">Stalled</span>
+                          <span className="font-mono font-semibold text-sm text-red-700 tabular-nums">{selectedConstDetails.stalledCount ?? 0}</span>
+                        </div>
                       </div>
                     </div>
 
                     {/* Transparency score bar */}
                     <div className="space-y-1.5">
                       <div className="flex justify-between items-center">
-                        <span className="text-[10px] font-bold text-mu uppercase tracking-wider">Auto-Calculated Transparency Score</span>
-                        <span className={`text-sm font-extrabold font-serif ${selectedConstDetails.score >= 80 ? 'text-emerald-600' : selectedConstDetails.score >= 60 ? 'text-amber-500' : 'text-red-600'}`}>{selectedConstDetails.score}%</span>
+                        <span className="text-xs font-medium text-ink">Auto-Calculated Transparency Score</span>
+                        <span className={`text-sm font-mono font-bold tabular-nums ${selectedConstDetails.score >= 80 ? 'text-emerald-700' : selectedConstDetails.score >= 60 ? 'text-amber-600' : 'text-red-700'}`}>{selectedConstDetails.score}%</span>
                       </div>
-                      <div className="w-full bg-slate-100 rounded-full h-2">
+                      <div className="w-full bg-slate-100 rounded-full h-2 overflow-hidden">
                         <div
-                          className={`h-2 rounded-full transition-all ${selectedConstDetails.score >= 80 ? 'bg-emerald-500' : selectedConstDetails.score >= 60 ? 'bg-amber-400' : 'bg-red-500'}`}
+                          className={`h-2 rounded-full transition-[width] duration-500 ease-out ${selectedConstDetails.score >= 80 ? 'bg-emerald-600' : selectedConstDetails.score >= 60 ? 'bg-amber-500' : 'bg-red-600'}`}
                           style={{ width: `${selectedConstDetails.score}%` }}
                         />
                       </div>
-                      <p className="text-[10px] text-mu">Synchronized directly with Project Maintenance Registry entries (funds used vs budget, daily material/contractor/receipt logs, stalled/over-budget adjustments, and whistleblower reports). Starts at 0% until projects are logged.</p>
+                      <p className="text-xs text-mu">Synchronized directly with Project Maintenance Registry entries (funds used vs budget, daily material/contractor/receipt logs, stalled/over-budget adjustments, and whistleblower reports).</p>
                     </div>
 
                     {/* Reports summary */}
                     {(selectedConstDetails.reportCount ?? 0) > 0 && (
-                      <div className="bg-red-50 border border-red-100 rounded-xl p-3 text-xs text-red-700 flex items-start gap-2">
-                        <span className="text-base">🚨</span>
-                        <span><strong>{selectedConstDetails.reportCount} whistleblower report(s)</strong> have been filed for this constituency. These have been factored into the transparency score.</span>
+                      <div className="bg-red-50 border border-red-200 rounded-lg p-3.5 text-xs text-red-900 flex items-start gap-2.5">
+                        <AlertTriangle className="w-4 h-4 text-red-700 shrink-0 mt-0.5" />
+                        <span><strong>{selectedConstDetails.reportCount} whistleblower report(s)</strong> have been filed for this constituency and factored into the transparency score.</span>
                       </div>
                     )}
 
                     <div>
-                      <h4 className="font-serif font-bold text-sm mb-3">Linked CDF Projects</h4>
+                      <h4 className="font-serif font-bold text-sm mb-3 text-ink">Linked CDF Projects</h4>
                       {selectedConstProjects.length > 0 ? (
-                        <div className="space-y-2 max-h-[250px] overflow-y-auto pr-1">
+                        <div className="divide-y divide-bo border border-bo rounded-lg max-h-[260px] overflow-y-auto">
                           {selectedConstProjects.map((p) => {
                             const pm = calculateProjectMetrics(p);
                             return (
                             <div
                               key={p.id}
                               onClick={() => setSelectedProject(p)}
-                              className="p-3 border border-bo hover:border-leaf/30 rounded-xl flex justify-between items-center gap-3 transition-all cursor-pointer"
+                              className="p-3.5 hover:bg-slate-50 flex justify-between items-center gap-3 transition-colors cursor-pointer"
                             >
                               <div className="min-w-0 flex-grow">
                                 <h5 className="font-semibold text-xs text-ink truncate">{p.name}</h5>
-                                <div className="flex flex-wrap items-center gap-1.5 mt-1">
-                                  <span className="text-[10px] bg-pale text-forest px-1.5 py-0.5 rounded-full inline-block">
-                                    {p.sector}
-                                  </span>
-                                  <span className="text-[10px] text-mu tabular-nums">
-                                    Budget: {zmw(pm.budget)} • Used: {zmw(pm.spent)} ({pm.utilizationPct.toFixed(1)}%) • {pm.overBudget ? `Over by ${zmw(pm.overBudgetAmount)}` : `Rem: ${zmw(pm.remaining)}`}
-                                  </span>
+                                <div className="text-xs text-mu mt-0.5 tabular-nums">
+                                  <span>{p.sector}</span>
+                                  <span aria-hidden="true"> · </span>
+                                  <span className="font-mono">Budget {zmw(pm.budget)} · Used {zmw(pm.spent)} ({pm.utilizationPct.toFixed(1)}%)</span>
                                 </div>
                               </div>
-                              <div className="text-right flex-shrink-0">
-                                <span className="font-mono text-xs block font-bold">{pm.transparencyPct}% transp.</span>
-                                <span className={`text-[9px] uppercase font-semibold px-1.5 py-0.5 rounded-full inline-block ${sClass(p.status)}`}>
-                                  {p.status}
+                              <div className="text-right shrink-0 space-y-1">
+                                <span className="font-mono text-xs block font-semibold text-ink tabular-nums">{pm.transparencyPct}% transp</span>
+                                <span className={`text-[11px] px-2 py-0.5 rounded-md inline-block ${sClass(p.status)}`}>
+                                  {sLabel(p.status)}
                                 </span>
                               </div>
                             </div>
@@ -3274,19 +3680,19 @@ export default function App() {
 
         {/* TAB: ANALYTICS */}
         {activeTab === 'analytics' && (
-          <div className="space-y-6">
+          <div className="space-y-6 animate-tab-enter">
             {!isPremiumUser ? (
-              <div className="bg-white border border-bo rounded-2xl p-10 text-center flex flex-col items-center justify-center max-w-lg mx-auto shadow-sm space-y-4">
-                <Lock className="w-12 h-12 text-amber-600" />
-                <h3 className="font-serif font-extrabold text-xl text-ink">Unlocked AI Analytics Studio</h3>
-                <p className="text-sm text-mu">
+              <div className="bg-white border border-bo rounded-xl p-10 text-center flex flex-col items-center justify-center max-w-lg mx-auto space-y-4">
+                <Lock className="w-10 h-10 text-amber-600" />
+                <h3 className="font-serif font-bold text-xl text-ink">AI Analytics Studio</h3>
+                <p className="text-sm text-mu leading-relaxed">
                   Ask questions in natural language, generate verified custom tables, ranked scorecards, executive briefings, and forensic audit ledgers grounded on live CDF data.
                 </p>
                 <button
                   onClick={() => setActiveTab('pricing')}
-                  className="bg-amber-600 hover:bg-amber-500 text-white font-medium text-xs rounded-xl px-5 py-2.5 shadow transition-all cursor-pointer"
+                  className="bg-forest hover:bg-leaf text-white font-semibold text-xs rounded-lg px-5 py-2.5 transition-colors cursor-pointer"
                 >
-                  Go to Premium Pricing
+                  View Membership Plans
                 </button>
               </div>
             ) : (
@@ -3328,23 +3734,33 @@ export default function App() {
 
         {/* TAB: REPORT MISUSE */}
         {activeTab === 'report' && (
-          <div className="space-y-6">
+          <div className="space-y-6 animate-tab-enter">
             {!isPremiumUser ? (
-              <div className="bg-white border border-bo rounded-2xl p-10 text-center flex flex-col items-center justify-center max-w-lg mx-auto shadow-sm space-y-4">
-                <Shield className="w-12 h-12 text-red-600 animate-pulse" />
-                <h3 className="font-serif font-extrabold text-xl text-ink">Anonymous Whistleblowing Locked</h3>
-                <p className="text-sm text-mu">Filing reports and dispatching tender irregularities directly to the Anti-Corruption Commission (ACC) requires Premium access to ensure system verification and filter spam.</p>
+              <div className="bg-white border border-bo rounded-xl p-10 text-center flex flex-col items-center justify-center max-w-lg mx-auto space-y-4">
+                <Shield className="w-10 h-10 text-red-700" />
+                <h3 className="font-serif font-bold text-xl text-ink">Anonymous Whistleblowing</h3>
+                <p className="text-sm text-mu leading-relaxed">Filing reports and dispatching tender irregularities directly to the Anti-Corruption Commission (ACC) requires Premium access to ensure verification and prevent spam.</p>
                 <button
                   onClick={() => setActiveTab('pricing')}
-                  className="bg-red-600 hover:bg-red-500 text-white font-medium text-xs rounded-xl px-5 py-2.5 shadow transition-all cursor-pointer"
+                  className="bg-red-700 hover:bg-red-800 text-white font-semibold text-xs rounded-lg px-5 py-2.5 transition-colors cursor-pointer inline-flex items-center gap-1.5"
                 >
-                  🔒 Unlock Premium Secure Tools
+                  <Unlock className="w-3.5 h-3.5" />
+                  <span>Unlock Secure Tools</span>
                 </button>
               </div>
             ) : (
               <ReportMisuseSection
                 constituencies={dbConstituencies}
                 onSubmitReport={handleSubmitReportPayload}
+                onPreviewPhoto={(dataUrl) =>
+                  setPreviewAttachment({
+                    id: 'DRAFT-PHOTO',
+                    name: 'Evidence Photo Preview',
+                    type: 'image/jpeg',
+                    dataUrl,
+                    uploadedAt: new Date().toISOString(),
+                  })
+                }
               />
             )}
           </div>
@@ -3352,25 +3768,27 @@ export default function App() {
 
         {/* TAB: REQUEST PROJECT */}
         {activeTab === 'requests' && (
-          <div className="space-y-6">
+          <div className="space-y-6 animate-tab-enter">
             {!isPremiumUser ? (
-              <div className="bg-white border border-bo rounded-2xl p-10 text-center flex flex-col items-center justify-center max-w-lg mx-auto shadow-sm space-y-4">
-                <Lightbulb className="w-12 h-12 text-yellow-600 animate-pulse" />
-                <h3 className="font-serif font-extrabold text-xl text-ink">Community Requests Vault</h3>
-                <p className="text-sm text-mu">Filing community suggestions, estimated costs, and tracking approval milestones through the active registry is restricted to Premium citizens and administrative staff.</p>
+              <div className="bg-white border border-bo rounded-xl p-10 text-center flex flex-col items-center justify-center max-w-lg mx-auto space-y-4">
+                <Lightbulb className="w-10 h-10 text-forest" />
+                <h3 className="font-serif font-bold text-xl text-ink">Community Requests Vault</h3>
+                <p className="text-sm text-mu leading-relaxed">Filing community suggestions, estimated costs, and tracking approval milestones through the active registry is restricted to Premium citizens and administrative staff.</p>
                 <button
                   onClick={() => setActiveTab('pricing')}
-                  className="bg-yellow-600 hover:bg-yellow-500 text-white font-medium text-xs rounded-xl px-5 py-2.5 shadow transition-all cursor-pointer"
+                  className="bg-forest hover:bg-leaf text-white font-semibold text-xs rounded-lg px-5 py-2.5 transition-colors cursor-pointer inline-flex items-center gap-1.5"
                 >
-                  🔒 Unlock Premium Secure Tools
+                  <Unlock className="w-3.5 h-3.5" />
+                  <span>Unlock Secure Tools</span>
                 </button>
               </div>
             ) : (
               <div className="grid grid-cols-1 md:grid-cols-12 gap-6 items-start">
-                <div className="md:col-span-8 bg-white border border-bo rounded-2xl p-5 shadow-sm space-y-4">
-                  <div className="border-b border-bo pb-3">
-                    <h3 className="font-serif font-bold text-lg text-yellow-700 flex items-center gap-2">
-                      <Lightbulb className="w-5 h-5 text-yellow-600" /> Request Community Project
+                <div className="md:col-span-8 bg-white border border-bo rounded-xl p-6 space-y-4">
+                  <div className="border-b border-bo pb-3.5">
+                    <h3 className="font-serif font-bold text-lg text-ink flex items-center gap-2">
+                      <Lightbulb className="w-5 h-5 text-forest" />
+                      <span>Request Community Project</span>
                     </h3>
                     <p className="text-xs text-mu mt-1">Submit school block, borehole, local road rehabilitation suggestions directly to the Constituency Development Fund Committee.</p>
                   </div>
@@ -3504,41 +3922,41 @@ export default function App() {
                   </form>
                 </div>
 
-                <div className="md:col-span-4 bg-white border border-bo rounded-2xl p-4 shadow-sm space-y-4 max-h-[720px] overflow-y-auto">
-                  <div className="flex items-center justify-between">
-                    <h4 className="font-serif font-bold text-sm text-ink">🗳️ Active Suggestion Registry</h4>
-                    <span className="text-[9px] uppercase font-bold bg-yellow-50 text-yellow-800 px-2 py-0.5 rounded-full">{allRequests.length} filed</span>
+                <div className="md:col-span-4 bg-white border border-bo rounded-xl p-5 space-y-4 max-h-[720px] overflow-y-auto">
+                  <div className="flex items-center justify-between gap-2 border-b border-bo pb-3">
+                    <h4 className="font-serif font-bold text-sm text-ink">Active Suggestion Registry</h4>
+                    <span className="text-xs font-mono text-mu tabular-nums">{allRequests.length} filed</span>
                   </div>
                   <p className="text-xs text-mu leading-relaxed">
-                    Once submitted, your request is immediately synced to our active database for transparency tracking. Upvote requests you support, or leave a comment — both are shared with local administrators.
+                    Submissions sync immediately to the live registry. Support proposals or leave a comment for local administrators.
                   </p>
 
                   <div className="space-y-1">
-                    <label className="text-[10px] text-mu font-semibold block">Your name (shown on comments, optional)</label>
+                    <label className="text-xs text-mu font-medium block">Your name (shown on comments, optional)</label>
                     <input
                       type="text"
                       placeholder="e.g. Mary Mwansa"
                       value={commenterName}
                       onChange={(e) => setCommenterName(e.target.value)}
-                      className="w-full px-3 py-1.5 border border-bo rounded-lg text-xs focus:outline-none focus:border-yellow-500"
+                      className="w-full px-3 py-2 border border-bo rounded-lg text-xs focus:outline-none focus:border-forest"
                     />
                   </div>
 
-                  <div className="space-y-3 divide-y divide-bo/50">
+                  <div className="space-y-3 divide-y divide-bo">
                     {[...allRequests].sort((a, b) => (b.votes || 0) - (a.votes || 0)).map((r) => {
                       const myVote = getMyVoteForRequest(r);
                       return (
-                      <div key={r.id} className="pt-3 first:pt-0 space-y-2">
+                      <div key={r.id} className="pt-3 first:pt-0 space-y-2.5">
                         <div className="flex justify-between items-start gap-2">
                           <div>
-                            <h5 className="font-bold text-xs text-ink">{r.name}</h5>
-                            <p className="text-[10px] text-mu">{r.constituency}</p>
+                            <h5 className="font-semibold text-xs text-ink">{r.name}</h5>
+                            <p className="text-[11px] text-mu">{r.constituency}</p>
                           </div>
-                          <span className={`text-[9px] uppercase font-bold px-2 py-0.5 rounded-full shrink-0 ${
-                            r.status === 'Approved' ? 'bg-emerald-100 text-emerald-700' :
-                            r.status === 'Rejected' ? 'bg-red-100 text-red-700' :
-                            r.status === 'Under Review' ? 'bg-blue-100 text-blue-700' :
-                            'bg-amber-100 text-amber-700'
+                          <span className={`text-[11px] font-medium px-2 py-0.5 rounded-md shrink-0 border ${
+                            r.status === 'Approved' ? 'bg-emerald-50 text-emerald-800 border-emerald-200' :
+                            r.status === 'Rejected' ? 'bg-red-50 text-red-800 border-red-200' :
+                            r.status === 'Under Review' ? 'bg-sky-50 text-sky-800 border-sky-200' :
+                            'bg-amber-50 text-amber-800 border-amber-200'
                           }`}>{r.status}</span>
                         </div>
 
@@ -3546,41 +3964,47 @@ export default function App() {
                           <button
                             onClick={() => handleUpvoteRequest(r.id)}
                             disabled={!!myVote}
-                            className={`flex items-center gap-1 text-[10px] font-bold px-2 py-1 rounded-lg transition-colors ${
+                            className={`inline-flex items-center gap-1 text-[11px] font-medium px-2.5 py-1 rounded-lg transition-colors ${
                               myVote === 'yes'
-                                ? 'bg-yellow-100 text-yellow-700 cursor-default'
+                                ? 'bg-pale text-forest cursor-default border border-emerald-200'
                                 : myVote === 'no'
                                 ? 'bg-bg text-mu/50 cursor-default border border-bo opacity-60'
-                                : 'bg-bg hover:bg-yellow-50 text-mu hover:text-yellow-700 cursor-pointer border border-bo'
+                                : 'bg-white hover:bg-pale text-ink hover:text-forest cursor-pointer border border-bo'
                             }`}
                           >
-                            👍 {r.votes || 0} {myVote === 'yes' ? 'Supported' : 'Support'}
+                            <ThumbsUp className="w-3 h-3" />
+                            <span className="font-mono tabular-nums">{r.votes || 0}</span>
+                            <span>{myVote === 'yes' ? 'Supported' : 'Support'}</span>
                           </button>
                           <button
                             onClick={() => handleDownvoteRequest(r.id)}
                             disabled={!!myVote}
-                            className={`flex items-center gap-1 text-[10px] font-bold px-2 py-1 rounded-lg transition-colors ${
+                            className={`inline-flex items-center gap-1 text-[11px] font-medium px-2.5 py-1 rounded-lg transition-colors ${
                               myVote === 'no'
-                                ? 'bg-red-100 text-red-700 cursor-default'
+                                ? 'bg-red-50 text-red-700 cursor-default border border-red-200'
                                 : myVote === 'yes'
                                 ? 'bg-bg text-mu/50 cursor-default border border-bo opacity-60'
-                                : 'bg-bg hover:bg-red-50 text-mu hover:text-red-700 cursor-pointer border border-bo'
+                                : 'bg-white hover:bg-red-50 text-ink hover:text-red-700 cursor-pointer border border-bo'
                             }`}
                           >
-                            👎 {r.rejects || 0} {myVote === 'no' ? 'Rejected' : 'Reject'}
+                            <ThumbsDown className="w-3 h-3" />
+                            <span className="font-mono tabular-nums">{r.rejects || 0}</span>
+                            <span>{myVote === 'no' ? 'Rejected' : 'Reject'}</span>
                           </button>
                           {r.comments && r.comments.length > 0 && (
-                            <span className="text-[10px] text-mu">💬 {r.comments.length}</span>
+                            <span className="text-[11px] text-mu inline-flex items-center gap-1 font-mono tabular-nums">
+                              <MessageSquare className="w-3 h-3" /> {r.comments.length}
+                            </span>
                           )}
                           {!myVote && !getVoterIdentity() && (
-                            <span className="text-[9px] text-mu italic">log in to vote</span>
+                            <span className="text-[11px] text-mu italic">log in to vote</span>
                           )}
                         </div>
 
                         {r.comments && r.comments.length > 0 && (
-                          <div className="space-y-1 pl-1 border-l-2 border-bo/60">
+                          <div className="space-y-1 bg-slate-50 border border-bo rounded-lg p-2.5">
                             {r.comments.slice(-3).map((c) => (
-                              <p key={c.id} className="text-[10px] text-mu pl-2">
+                              <p key={c.id} className="text-[11px] text-mu">
                                 <span className="font-semibold text-ink">{c.author}:</span> {c.text}
                               </p>
                             ))}
@@ -3594,11 +4018,11 @@ export default function App() {
                             value={commentDrafts[r.id] || ''}
                             onChange={(e) => setCommentDrafts((prev) => ({ ...prev, [r.id]: e.target.value }))}
                             onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); handleAddComment(r.id); } }}
-                            className="flex-1 px-2.5 py-1.5 border border-bo rounded-lg text-[10px] focus:outline-none focus:border-yellow-500"
+                            className="flex-1 px-2.5 py-1.5 border border-bo rounded-lg text-xs focus:outline-none focus:border-forest"
                           />
                           <button
                             onClick={() => handleAddComment(r.id)}
-                            className="bg-yellow-600 hover:bg-yellow-500 text-white text-[10px] font-bold px-2.5 rounded-lg cursor-pointer transition-colors"
+                            className="bg-forest hover:bg-leaf text-white text-xs font-semibold px-3 py-1.5 rounded-lg cursor-pointer transition-colors"
                           >
                             Post
                           </button>
@@ -3618,47 +4042,124 @@ export default function App() {
 
         {/* TAB: ANNOUNCEMENTS BOARD */}
         {activeTab === 'announcements' && (
-          <div className="max-w-3xl mx-auto space-y-6">
+          <div className="max-w-3xl mx-auto space-y-6 animate-tab-enter">
             <div className="text-center space-y-2">
-              <span className="text-xs uppercase tracking-widest font-bold text-sky-600">PUBLIC NOTICE BOARD</span>
-              <h2 className="font-serif font-extrabold text-2xl md:text-3xl">Announcements</h2>
+              <span className="text-xs font-semibold text-forest tracking-wide">Public Notice Board</span>
+              <h2 className="font-serif font-bold text-2xl md:text-3xl text-ink text-balance">Announcements</h2>
               <p className="text-sm text-mu max-w-lg mx-auto">Tenders, public meetings, and budget releases posted directly by CDF administrators.</p>
             </div>
 
             {announcements.length > 0 ? (
               <div className="space-y-4">
                 {announcements.map((a) => (
-                  <div key={a.id} className="bg-white border border-bo rounded-2xl p-5 shadow-sm space-y-2">
+                  <article key={a.id} className="bg-white border border-bo rounded-xl p-5 space-y-2.5 transition-all duration-200 hover:-translate-y-0.5 hover:shadow-md hover:border-slate-300">
                     <div className="flex items-start justify-between gap-3">
-                      <div>
-                        <span className={`text-[9px] uppercase font-bold px-2 py-0.5 rounded-full ${
-                          a.type === 'Tender' ? 'bg-purple-50 text-purple-700' :
-                          a.type === 'Meeting' ? 'bg-blue-50 text-blue-700' :
-                          a.type === 'Budget Release' ? 'bg-emerald-50 text-emerald-700' :
-                          'bg-slate-100 text-slate-700'
-                        }`}>
-                          {a.type === 'Tender' && '📄 '}
-                          {a.type === 'Meeting' && '🗓️ '}
-                          {a.type === 'Budget Release' && '💰 '}
-                          {a.type === 'General' && '📌 '}
-                          {a.type}
-                        </span>
-                        <h3 className="font-serif font-bold text-base text-ink mt-1.5">{a.title}</h3>
+                      <div className="space-y-1">
+                        <div className="flex items-center gap-2 text-xs text-mu">
+                          <span className={`font-semibold ${
+                            a.type === 'Tender' ? 'text-indigo-700' :
+                            a.type === 'Meeting' ? 'text-sky-700' :
+                            a.type === 'Budget Release' ? 'text-emerald-700' :
+                            'text-slate-700'
+                          }`}>{a.type}</span>
+                          <span aria-hidden="true">·</span>
+                          <span className="font-mono">{a.date}</span>
+                        </div>
+                        <h3 className="font-serif font-bold text-base text-ink">{a.title}</h3>
                       </div>
-                      <span className="text-[10px] text-mu whitespace-nowrap">{a.date}</span>
                     </div>
                     <p className="text-sm text-ink leading-relaxed">{a.body}</p>
-                    <div className="flex items-center gap-2 pt-1 border-t border-bo/50 mt-2 text-[10px] text-mu">
-                      <span className="font-semibold text-sky-700">👤 {a.postedBy}</span>
-                      <span>·</span>
-                      <span className="font-semibold">📍 {a.constituency || 'National — all constituencies'}</span>
+                    {a.attachments && a.attachments.length > 0 && (
+                      <div className="pt-2 space-y-2">
+                        <span className="text-[11px] font-semibold text-mu uppercase tracking-wider block">
+                          Attachments ({a.attachments.length})
+                        </span>
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                          {a.attachments.map((att) => {
+                            const kind = getAttachmentKind(att.name, att.type, att.url);
+                            const sizeLabel = formatFileSize(att.size);
+                            return (
+                              <div
+                                key={att.id}
+                                className="border border-bo rounded-xl p-2 bg-slate-50/70 flex items-center justify-between gap-2.5 hover:border-forest/60 transition-colors"
+                              >
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setPreviewAttachment({
+                                      id: att.id,
+                                      name: att.name,
+                                      type: att.type,
+                                      size: att.size,
+                                      dataUrl: att.url,
+                                      uploadedAt: att.uploadedAt,
+                                    })
+                                  }
+                                  className="flex items-center gap-2.5 min-w-0 flex-1 text-left cursor-pointer group"
+                                >
+                                  {kind === 'image' ? (
+                                    <img
+                                      src={att.url}
+                                      alt={att.name}
+                                      className="w-12 h-12 rounded-lg object-cover border border-bo shrink-0"
+                                    />
+                                  ) : (
+                                    <div className="w-10 h-10 rounded-lg bg-white border border-bo flex items-center justify-center shrink-0">
+                                      {kind === 'video' ? (
+                                        <Film className="w-5 h-5 text-purple-600" />
+                                      ) : kind === 'excel' ? (
+                                        <FileSpreadsheet className="w-5 h-5 text-emerald-700" />
+                                      ) : kind === 'audio' ? (
+                                        <Music className="w-5 h-5 text-amber-600" />
+                                      ) : (
+                                        <FileText className="w-5 h-5 text-indigo-600" />
+                                      )}
+                                    </div>
+                                  )}
+                                  <div className="min-w-0 flex-1">
+                                    <span className="text-xs font-semibold text-ink group-hover:text-forest block truncate">
+                                      {att.name}
+                                    </span>
+                                    <span className="text-[10px] text-mu block">
+                                      {kind === 'video'
+                                        ? 'Video · Click to play'
+                                        : kind === 'image'
+                                          ? 'Image · Click to open'
+                                          : kind === 'pdf'
+                                            ? 'PDF · Click to view'
+                                            : kind === 'excel'
+                                              ? 'Spreadsheet · Click to open'
+                                              : 'File · Click to open'}
+                                      {sizeLabel ? ` · ${sizeLabel}` : ''}
+                                    </span>
+                                  </div>
+                                </button>
+                                <a
+                                  href={att.url}
+                                  download={att.name}
+                                  className="p-2 text-mu hover:text-forest rounded-lg hover:bg-white transition-colors shrink-0"
+                                  title={`Download ${att.name}`}
+                                  aria-label={`Download ${att.name}`}
+                                >
+                                  <Download className="w-4 h-4" />
+                                </a>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    )}
+                    <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-bo text-xs text-mu">
+                      <span className="font-medium text-ink">{a.postedBy}</span>
+                      <span aria-hidden="true">·</span>
+                      <span>{a.constituency || 'National — all constituencies'}</span>
                     </div>
-                  </div>
+                  </article>
                 ))}
               </div>
             ) : (
-              <div className="bg-white border border-bo rounded-2xl p-10 text-center shadow-sm">
-                <p className="text-sm text-mu italic">No announcements have been posted yet. Check back soon.</p>
+              <div className="bg-white border border-bo rounded-xl p-10 text-center">
+                <p className="text-sm text-mu">No announcements have been posted yet. Check back soon.</p>
               </div>
             )}
           </div>
@@ -3666,15 +4167,15 @@ export default function App() {
 
         {/* TAB: PRICING */}
         {activeTab === 'pricing' && (
-          <div className="max-w-4xl mx-auto space-y-6">
+          <div className="max-w-4xl mx-auto space-y-6 animate-tab-enter">
             <div className="text-center space-y-2">
-              <span className="text-xs uppercase tracking-widest font-bold text-amber-600">MEMBERSHIP PLANS</span>
-              <h2 className="font-serif font-extrabold text-2xl md:text-3xl">Affordable Premium Options</h2>
-              <p className="text-sm text-mu max-w-lg mx-auto">Help maintain the active transparency portal, unlock reports, submit live project proposals, and access high-frequency sync audits.</p>
+              <span className="text-xs font-semibold text-forest tracking-wide">Membership Plans</span>
+              <h2 className="font-serif font-bold text-2xl md:text-3xl text-ink text-balance">Citizen &amp; Oversight Membership</h2>
+              <p className="text-sm text-mu max-w-lg mx-auto">Support the active transparency portal, file encrypted whistleblower reports, submit project proposals, and access AI analytics.</p>
               {!citizenAccount && (
                 <button
                   onClick={() => setShowCitizenLoginModal(true)}
-                  className="text-xs font-semibold text-sky-600 hover:text-sky-700 underline underline-offset-2 cursor-pointer"
+                  className="text-xs font-semibold text-forest hover:text-leaf underline underline-offset-2 cursor-pointer"
                 >
                   Already registered? Log in
                 </button>
@@ -3682,59 +4183,61 @@ export default function App() {
             </div>
 
             {pricingStep === 1 && (
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-6 items-stretch">
                 {/* Free tier */}
-                <div className="bg-white border border-bo rounded-2xl p-6 shadow-sm flex flex-col justify-between space-y-4">
-                  <div className="space-y-2">
-                    <span className="text-xs uppercase font-bold text-mu tracking-wider">Free Citizen tier</span>
-                    <h3 className="font-serif font-extrabold text-3xl">K0 <span className="text-xs text-mu">/ forever</span></h3>
-                    <ul className="text-xs text-mu space-y-2.5 pt-4">
-                      <li className="flex items-center gap-2">✔️ View all 156 constituencies</li>
-                      <li className="flex items-center gap-2">✔️ Track ongoing project progress</li>
-                      <li className="flex items-center gap-2">✔️ View general budget allocations</li>
-                      <li className="text-bo">❌ Access reports & ACC flags</li>
-                      <li className="text-bo">❌ File community project requests</li>
-                      <li className="text-bo">❌ Recharts interactive analytical curves</li>
+                <div className="bg-white border border-bo rounded-xl p-6 flex flex-col justify-between space-y-5 transition-all duration-200 hover:-translate-y-0.5 hover:shadow-md">
+                  <div className="space-y-3">
+                    <span className="text-xs font-semibold text-mu">Free Citizen Tier</span>
+                    <h3 className="font-serif font-bold text-3xl text-ink">K0 <span className="text-xs font-sans font-normal text-mu">/ forever</span></h3>
+                    <ul className="text-xs text-mu space-y-2.5 pt-3 border-t border-bo">
+                      <li className="flex items-center gap-2 text-ink"><Check className="w-3.5 h-3.5 text-emerald-700 shrink-0" /> View all 156 constituencies</li>
+                      <li className="flex items-center gap-2 text-ink"><Check className="w-3.5 h-3.5 text-emerald-700 shrink-0" /> Track ongoing project progress</li>
+                      <li className="flex items-center gap-2 text-ink"><Check className="w-3.5 h-3.5 text-emerald-700 shrink-0" /> View general budget allocations</li>
+                      <li className="flex items-center gap-2 text-slate-400"><X className="w-3.5 h-3.5 shrink-0" /> Access reports &amp; ACC flags</li>
+                      <li className="flex items-center gap-2 text-slate-400"><X className="w-3.5 h-3.5 shrink-0" /> File community project requests</li>
+                      <li className="flex items-center gap-2 text-slate-400"><X className="w-3.5 h-3.5 shrink-0" /> AI Analytics Studio</li>
                     </ul>
                   </div>
                   <button
                     onClick={() => setActiveTab('projects')}
-                    className="w-full bg-white border border-bo hover:bg-bg text-ink py-2.5 rounded-xl text-xs font-semibold cursor-pointer"
+                    className="w-full bg-white border border-bo hover:bg-slate-50 text-ink py-2.5 px-4 rounded-lg text-xs font-semibold cursor-pointer transition-colors"
                   >
-                    Continue Free tier
+                    Continue Free Tier
                   </button>
                 </div>
 
                 {/* Premium tier */}
-                <div className="bg-gradient-to-b from-white to-amber-50/10 border-2 border-amber-500 rounded-2xl p-6 shadow-sm flex flex-col justify-between space-y-4 relative">
-                  <span className="absolute -top-3 right-6 bg-amber-500 text-white text-[9px] uppercase font-bold px-3 py-1 rounded-full">RECOMMENDED</span>
-                  <div className="space-y-2">
-                    <span className="text-xs uppercase font-bold text-amber-600 tracking-wider">Premium Activist tier</span>
-                    <div className="flex gap-2">
+                <div className="bg-white border-2 border-forest rounded-xl p-6 flex flex-col justify-between space-y-5 transition-all duration-200 hover:-translate-y-0.5 hover:shadow-md">
+                  <div className="space-y-3">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-xs font-semibold text-forest">Premium Activist Tier</span>
+                      <span className="text-[11px] font-semibold text-forest">Recommended</span>
+                    </div>
+                    <div className="flex gap-2 p-1 bg-slate-100 rounded-lg w-fit">
                       <button
                         onClick={() => setSelectedPlan('monthly')}
-                        className={`px-3 py-1 text-xs rounded-lg font-semibold border ${selectedPlan === 'monthly' ? 'bg-amber-100 text-amber-800 border-amber-300' : 'bg-white border-bo text-mu'}`}
+                        className={`px-3 py-1.5 text-xs rounded-md font-semibold cursor-pointer transition-colors ${selectedPlan === 'monthly' ? 'bg-white text-ink shadow-sm' : 'text-mu hover:text-ink'}`}
                       >
                         Monthly K50
                       </button>
                       <button
                         onClick={() => setSelectedPlan('yearly')}
-                        className={`px-3 py-1 text-xs rounded-lg font-semibold border ${selectedPlan === 'yearly' ? 'bg-amber-100 text-amber-800 border-amber-300' : 'bg-white border-bo text-mu'}`}
+                        className={`px-3 py-1.5 text-xs rounded-md font-semibold cursor-pointer transition-colors ${selectedPlan === 'yearly' ? 'bg-white text-ink shadow-sm' : 'text-mu hover:text-ink'}`}
                       >
                         Yearly K500
                       </button>
                     </div>
-                    <ul className="text-xs text-ink space-y-2.5 pt-4">
-                      <li className="flex items-center gap-2 text-emerald-800 font-medium">✔️ Everything in Free tier</li>
-                      <li className="flex items-center gap-2">✔️ File anonymous whistleblowing reports</li>
-                      <li className="flex items-center gap-2">✔️ Submit community project requests</li>
-                      <li className="flex items-center gap-2">✔️ Full interactive analytical charts (Recharts)</li>
-                      <li className="flex items-center gap-2">✔️ Flag project anomalies & track milestones</li>
+                    <ul className="text-xs text-ink space-y-2.5 pt-3 border-t border-bo">
+                      <li className="flex items-center gap-2 font-medium text-forest"><Check className="w-3.5 h-3.5 shrink-0" /> Everything in Free tier</li>
+                      <li className="flex items-center gap-2"><Check className="w-3.5 h-3.5 text-emerald-700 shrink-0" /> File anonymous whistleblowing reports</li>
+                      <li className="flex items-center gap-2"><Check className="w-3.5 h-3.5 text-emerald-700 shrink-0" /> Submit community project requests</li>
+                      <li className="flex items-center gap-2"><Check className="w-3.5 h-3.5 text-emerald-700 shrink-0" /> Full AI Analytics &amp; Custom Studio</li>
+                      <li className="flex items-center gap-2"><Check className="w-3.5 h-3.5 text-emerald-700 shrink-0" /> Flag project anomalies &amp; track milestones</li>
                     </ul>
                   </div>
                   <button
                     onClick={() => setPricingStep(2)}
-                    className="w-full bg-amber-600 hover:bg-amber-500 text-white py-2.5 rounded-xl text-xs font-semibold cursor-pointer"
+                    className="w-full bg-forest hover:bg-leaf text-white py-2.5 px-4 rounded-lg text-xs font-semibold cursor-pointer transition-colors"
                   >
                     Unlock Premium Activist
                   </button>
@@ -3910,10 +4413,10 @@ export default function App() {
             )}
 
             {pricingStep === 5 && citizenAccount && (
-              <div className="bg-white border border-bo rounded-2xl p-6 shadow-sm space-y-6 max-w-md mx-auto">
+              <div className="bg-white border border-bo rounded-xl p-6 shadow-sm space-y-6 max-w-md mx-auto">
                 <div className="border-b border-bo pb-3 text-center">
-                  <h3 className="font-serif font-bold text-lg flex items-center justify-center gap-1.5">
-                    Premium Dashboard {citizenAccount.premium && '💎'}
+                  <h3 className="font-serif font-bold text-lg flex items-center justify-center gap-1.5 text-ink">
+                    Premium Dashboard {citizenAccount.premium && <Gem className="w-4 h-4 text-amber-600" />}
                   </h3>
                   <p className="text-xs text-mu mt-0.5">{citizenAccount.email}</p>
                 </div>
@@ -3933,15 +4436,17 @@ export default function App() {
                   </div>
                   <div className="flex justify-between py-1.5 border-b border-bo/60">
                     <span className="text-mu">Ledger Activation Status</span>
-                    <strong className={citizenAccount.premium ? 'text-emerald-600' : 'text-amber-500 animate-pulse'}>
+                    <strong className={citizenAccount.premium ? 'text-emerald-700' : 'text-amber-700'}>
                       {citizenAccount.premium ? 'Approved (Active)' : 'Pending Admin Code'}
                     </strong>
                   </div>
                 </div>
 
                 {!citizenAccount.premium && (
-                  <div className="bg-amber-50/25 border border-amber-500/20 rounded-xl p-4 space-y-3">
-                    <h4 className="text-xs font-semibold text-amber-800">🔑 Enter Activated Access Code</h4>
+                  <div className="bg-amber-50/40 border border-amber-200 rounded-xl p-4 space-y-3">
+                    <h4 className="text-xs font-semibold text-amber-900 flex items-center gap-1.5">
+                      <Key className="w-3.5 h-3.5" /> Enter Activated Access Code
+                    </h4>
                     <p className="text-[10px] text-mu leading-relaxed">Admin will verify your matching wallet transfer and dispatch your token key. For tests, enter: <strong className="font-mono">CDF-PREMIUM-2026</strong></p>
                     <div className="flex gap-2">
                       <input
@@ -3976,7 +4481,7 @@ export default function App() {
 
         {/* TAB: SUPPORT APPLICATIONS */}
         {activeTab === 'support' && (
-          <div className="max-w-4xl mx-auto space-y-6">
+          <div className="max-w-4xl mx-auto space-y-6 animate-tab-enter">
             {/* Support Applications Distribution Map */}
             {(() => {
               const gpsCount = supportMarkers.filter((m) => m.source === 'gps').length;
@@ -4522,7 +5027,7 @@ export default function App() {
 
         {/* TAB: ADMIN SECTION */}
         {activeTab === 'admin' && currentUser && (
-          <div className="space-y-6">
+          <div className="space-y-6 animate-tab-enter">
             {/* Admin Header Panel */}
             <div className="bg-white border border-bo rounded-2xl p-5 shadow-sm flex flex-col sm:flex-row sm:items-center justify-between gap-4">
               <div className="space-y-1">
@@ -4559,26 +5064,64 @@ export default function App() {
             />
 
             {/* Nested Sub-Tab Row */}
-            <div className="flex flex-wrap border-b border-bo gap-1">
+            <div className="flex overflow-x-auto custom-scrollbar border-b border-bo gap-1 pb-0.5">
               <button
                 onClick={() => setAdminSubTab('projects')}
-                className={`px-3.5 py-2.5 text-xs font-semibold border-b-2 -mb-px whitespace-nowrap transition-all cursor-pointer ${
+                className={`px-3.5 py-2.5 text-xs font-semibold border-b-2 -mb-px whitespace-nowrap transition-all cursor-pointer shrink-0 ${
                   adminSubTab === 'projects'
                     ? 'border-forest text-forest bg-forest/5'
                     : 'border-transparent text-mu hover:text-ink hover:bg-bg/40'
                 }`}
               >
-                📂 Projects &amp; Oversight
+                📂 Projects &amp; Registry
+              </button>
+              <button
+                onClick={() => setAdminSubTab('requests')}
+                className={`px-3.5 py-2.5 text-xs font-semibold border-b-2 -mb-px whitespace-nowrap transition-all cursor-pointer flex items-center gap-1.5 shrink-0 ${
+                  adminSubTab === 'requests'
+                    ? 'border-amber-600 text-amber-800 bg-amber-50/60'
+                    : 'border-transparent text-mu hover:text-ink hover:bg-bg/40'
+                }`}
+              >
+                <span>🗣️ Citizen Requests</span>
+                <span
+                  className={`text-[10px] font-bold px-1.5 py-0.5 rounded-full tabular-nums ${
+                    requests.some((r) => r.status === 'Pending')
+                      ? 'bg-amber-600 text-white'
+                      : 'bg-slate-100 text-mu'
+                  }`}
+                >
+                  {requests.length}
+                </span>
+              </button>
+              <button
+                onClick={() => setAdminSubTab('reports')}
+                className={`px-3.5 py-2.5 text-xs font-semibold border-b-2 -mb-px whitespace-nowrap transition-all cursor-pointer flex items-center gap-1.5 shrink-0 ${
+                  adminSubTab === 'reports'
+                    ? 'border-red-600 text-red-700 bg-red-50/50'
+                    : 'border-transparent text-mu hover:text-ink hover:bg-bg/40'
+                }`}
+              >
+                <span>🛡️ Misuse Reports (ACC)</span>
+                <span
+                  className={`text-[10px] font-bold px-1.5 py-0.5 rounded-full tabular-nums ${
+                    reports.some((r) => r.status !== 'Closed')
+                      ? 'bg-red-600 text-white'
+                      : 'bg-slate-100 text-mu'
+                  }`}
+                >
+                  {reports.length}
+                </span>
               </button>
               <button
                 onClick={() => setAdminSubTab('flagged')}
-                className={`px-3.5 py-2.5 text-xs font-semibold border-b-2 -mb-px whitespace-nowrap transition-all cursor-pointer flex items-center gap-1.5 ${
+                className={`px-3.5 py-2.5 text-xs font-semibold border-b-2 -mb-px whitespace-nowrap transition-all cursor-pointer flex items-center gap-1.5 shrink-0 ${
                   adminSubTab === 'flagged'
                     ? 'border-red-600 text-red-700 bg-red-50/40'
                     : 'border-transparent text-mu hover:text-ink hover:bg-bg/40'
                 }`}
               >
-                <span>🚩 Flagged Audit Dashboard</span>
+                <span>🚩 Flagged Audit</span>
                 <span
                   className={`text-[10px] font-bold px-1.5 py-0.5 rounded-full tabular-nums ${
                     flaggedAuditRows.length > 0 ? 'bg-red-600 text-white' : 'bg-slate-100 text-mu'
@@ -4588,18 +5131,38 @@ export default function App() {
                 </span>
               </button>
               <button
+                onClick={() => setAdminSubTab('support')}
+                className={`px-3.5 py-2.5 text-xs font-semibold border-b-2 -mb-px whitespace-nowrap transition-all cursor-pointer shrink-0 ${
+                  adminSubTab === 'support'
+                    ? 'border-forest text-forest bg-forest/5'
+                    : 'border-transparent text-mu hover:text-ink hover:bg-bg/40'
+                }`}
+              >
+                🤝 Support Apps ({applications.length})
+              </button>
+              <button
+                onClick={() => setAdminSubTab('announcements')}
+                className={`px-3.5 py-2.5 text-xs font-semibold border-b-2 -mb-px whitespace-nowrap transition-all cursor-pointer shrink-0 ${
+                  adminSubTab === 'announcements'
+                    ? 'border-forest text-forest bg-forest/5'
+                    : 'border-transparent text-mu hover:text-ink hover:bg-bg/40'
+                }`}
+              >
+                📣 Announcements ({announcements.length})
+              </button>
+              <button
                 onClick={() => setAdminSubTab('constituencies')}
-                className={`px-3.5 py-2.5 text-xs font-semibold border-b-2 -mb-px whitespace-nowrap transition-all cursor-pointer ${
+                className={`px-3.5 py-2.5 text-xs font-semibold border-b-2 -mb-px whitespace-nowrap transition-all cursor-pointer shrink-0 ${
                   adminSubTab === 'constituencies'
                     ? 'border-forest text-forest bg-forest/5'
                     : 'border-transparent text-mu hover:text-ink hover:bg-bg/40'
                 }`}
               >
-                🗺️ Constituencies (System Data)
+                🗺️ Constituencies
               </button>
               <button
                 onClick={() => setAdminSubTab('payments')}
-                className={`px-3.5 py-2.5 text-xs font-semibold border-b-2 -mb-px whitespace-nowrap transition-all cursor-pointer ${
+                className={`px-3.5 py-2.5 text-xs font-semibold border-b-2 -mb-px whitespace-nowrap transition-all cursor-pointer shrink-0 ${
                   adminSubTab === 'payments'
                     ? 'border-forest text-forest bg-forest/5'
                     : 'border-transparent text-mu hover:text-ink hover:bg-bg/40'
@@ -4608,34 +5171,14 @@ export default function App() {
                 📱 Payment Gateways
               </button>
               <button
-                onClick={() => setAdminSubTab('support')}
-                className={`px-3.5 py-2.5 text-xs font-semibold border-b-2 -mb-px whitespace-nowrap transition-all cursor-pointer ${
-                  adminSubTab === 'support'
-                    ? 'border-forest text-forest bg-forest/5'
-                    : 'border-transparent text-mu hover:text-ink hover:bg-bg/40'
-                }`}
-              >
-                🤝 Support Applications ({applications.length})
-              </button>
-              <button
-                onClick={() => setAdminSubTab('announcements')}
-                className={`px-3.5 py-2.5 text-xs font-semibold border-b-2 -mb-px whitespace-nowrap transition-all cursor-pointer ${
-                  adminSubTab === 'announcements'
-                    ? 'border-forest text-forest bg-forest/5'
-                    : 'border-transparent text-mu hover:text-ink hover:bg-bg/40'
-                }`}
-              >
-                📣 Announcements Board ({announcements.length})
-              </button>
-              <button
                 onClick={() => setAdminSubTab('logs')}
-                className={`px-3.5 py-2.5 text-xs font-semibold border-b-2 -mb-px whitespace-nowrap transition-all cursor-pointer ${
+                className={`px-3.5 py-2.5 text-xs font-semibold border-b-2 -mb-px whitespace-nowrap transition-all cursor-pointer shrink-0 ${
                   adminSubTab === 'logs'
                     ? 'border-forest text-forest bg-forest/5'
                     : 'border-transparent text-mu hover:text-ink hover:bg-bg/40'
                 }`}
               >
-                📢 Live Transparency Feed
+                📢 Live Feed
               </button>
             </div>
 
@@ -5031,218 +5574,538 @@ export default function App() {
                     </form>
                   </div>
 
-                  {/* Citizen Requests Oversight */}
-                  <div className="bg-white border border-bo rounded-2xl p-5 shadow-sm space-y-4 max-h-[420px] overflow-y-auto">
-                    <h3 className="font-serif font-bold text-sm border-b border-bo pb-2 sticky top-0 bg-white z-10 flex items-center justify-between">
-                      <span>
-                        🗣️ Citizen Requests Oversight
-                        {constScope && <span className="ml-2 text-[10px] font-normal text-yellow-600 bg-yellow-50 px-2 py-0.5 rounded-full">📍 {constScope} only</span>}
-                      </span>
-                      <div className="inline-flex bg-bg border border-bo rounded-lg p-0.5 text-[9px]">
+                  {/* Citizen Submissions Quick-Jump Inbox */}
+                  <div className="bg-white border border-bo rounded-2xl p-5 shadow-sm space-y-3.5">
+                    <div className="border-b border-bo pb-2">
+                      <h3 className="font-serif font-bold text-sm text-ink flex items-center justify-between gap-2">
+                        <span>📥 Incoming Citizen Inbox</span>
+                        {constScope && (
+                          <span className="text-[10px] font-normal text-yellow-700 bg-yellow-50 px-2 py-0.5 rounded-full">
+                            📍 {constScope}
+                          </span>
+                        )}
+                      </h3>
+                      <p className="text-[11px] text-mu mt-0.5">
+                        Review community project proposals and whistleblower alerts in their dedicated desks.
+                      </p>
+                    </div>
+
+                    <div className="space-y-2.5">
+                      <button
+                        type="button"
+                        onClick={() => setAdminSubTab('requests')}
+                        className="w-full text-left p-3.5 rounded-xl border border-amber-200 bg-amber-50/50 hover:bg-amber-50 transition-colors cursor-pointer group"
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="font-serif font-bold text-xs text-amber-900">
+                            🗣️ Citizen Project Requests
+                          </span>
+                          <span className="text-[10px] font-bold bg-amber-600 text-white px-2 py-0.5 rounded-full tabular-nums">
+                            {requests.length} total
+                          </span>
+                        </div>
+                        <p className="text-[11px] text-amber-800/90 mt-1">
+                          {requests.filter((r) => r.status === 'Pending').length} pending review ·{' '}
+                          {requests.filter((r) => r.status === 'Approved').length} approved
+                        </p>
+                        <span className="inline-block text-[11px] font-semibold text-amber-900 group-hover:underline mt-1.5">
+                          Open Requests Desk →
+                        </span>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => setAdminSubTab('reports')}
+                        className="w-full text-left p-3.5 rounded-xl border border-red-200 bg-red-50/50 hover:bg-red-50 transition-colors cursor-pointer group"
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="font-serif font-bold text-xs text-red-900 flex items-center gap-1.5">
+                            <ShieldAlert className="w-3.5 h-3.5 text-red-600" />
+                            <span>Misuse Reports (ACC)</span>
+                          </span>
+                          <span className="text-[10px] font-bold bg-red-600 text-white px-2 py-0.5 rounded-full tabular-nums">
+                            {reports.length} total
+                          </span>
+                        </div>
+                        <p className="text-[11px] text-red-800/90 mt-1">
+                          {reports.filter((r) => r.status !== 'Closed').length} active case(s) ·{' '}
+                          {reports.filter((r) => r.acc).length} ACC flagged
+                        </p>
+                        <span className="inline-block text-[11px] font-semibold text-red-900 group-hover:underline mt-1.5">
+                          Open Reports Desk →
+                        </span>
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {/* TAB CONTENT: DEDICATED CITIZEN REQUESTS DESK */}
+            {adminSubTab === 'requests' && (() => {
+              const q = adminReqSearch.trim().toLowerCase();
+              const filteredAdminRequests = [...requests]
+                .filter((r) => {
+                  const matchesStatus = adminReqStatusFilter === 'ALL' || r.status === adminReqStatusFilter;
+                  const matchesQuery =
+                    !q ||
+                    r.name.toLowerCase().includes(q) ||
+                    r.id.toLowerCase().includes(q) ||
+                    r.constituency.toLowerCase().includes(q) ||
+                    (r.subName || '').toLowerCase().includes(q) ||
+                    (r.desc || '').toLowerCase().includes(q);
+                  return matchesStatus && matchesQuery;
+                })
+                .sort((a, b) =>
+                  requestSortMode === 'votes'
+                    ? (b.votes || 0) - (a.votes || 0)
+                    : (b.date || '').localeCompare(a.date || '')
+                );
+
+              return (
+                <div className="space-y-5">
+                  <div className="bg-white border border-bo rounded-2xl p-5 shadow-sm space-y-4">
+                    <div className="flex flex-wrap items-center justify-between gap-3 border-b border-bo pb-3">
+                      <div>
+                        <h3 className="font-serif font-bold text-lg text-ink flex items-center gap-2">
+                          <span>🗣️ Citizen Project Requests Desk</span>
+                          {constScope && (
+                            <span className="text-[10px] font-semibold text-yellow-700 bg-yellow-50 border border-yellow-200 px-2.5 py-0.5 rounded-full">
+                              📍 {constScope} only
+                            </span>
+                          )}
+                        </h3>
+                        <p className="text-xs text-mu mt-0.5">
+                          Review community project suggestions, inspect citizen votes and comments, evaluate viability with AI, or update approval status.
+                        </p>
+                      </div>
+                      <div className="inline-flex bg-bg border border-bo rounded-xl p-1 text-xs">
                         <button
+                          type="button"
                           onClick={() => setRequestSortMode('votes')}
-                          className={`px-2 py-1 rounded-md font-bold cursor-pointer ${requestSortMode === 'votes' ? 'bg-white shadow-sm text-ink' : 'text-mu'}`}
+                          className={`px-3 py-1.5 rounded-lg font-semibold cursor-pointer ${
+                            requestSortMode === 'votes' ? 'bg-white shadow-sm text-ink' : 'text-mu'
+                          }`}
                         >
                           👍 Most Supported
                         </button>
                         <button
+                          type="button"
                           onClick={() => setRequestSortMode('date')}
-                          className={`px-2 py-1 rounded-md font-bold cursor-pointer ${requestSortMode === 'date' ? 'bg-white shadow-sm text-ink' : 'text-mu'}`}
+                          className={`px-3 py-1.5 rounded-lg font-semibold cursor-pointer ${
+                            requestSortMode === 'date' ? 'bg-white shadow-sm text-ink' : 'text-mu'
+                          }`}
                         >
                           🕒 Newest
                         </button>
                       </div>
-                    </h3>
-                    {requests.length > 0 ? (
-                      <div className="space-y-3 divide-y divide-bo/50">
-                        {[...requests].sort((a, b) =>
-                          requestSortMode === 'votes'
-                            ? (b.votes || 0) - (a.votes || 0)
-                            : (b.date || '').localeCompare(a.date || '')
-                        ).map((r) => (
-                          <div key={r.id} className="pt-3 first:pt-0 space-y-2">
-                            {/* Title row */}
-                            <div className="flex justify-between items-start gap-2">
-                              <div>
-                                <h4 className="font-bold text-xs text-ink">{r.name}</h4>
-                                <p className="text-[10px] text-mu">{r.id} · {r.constituency} · {r.date}</p>
+                    </div>
+
+                    {/* KPI Summary Strip */}
+                    <div className="grid grid-cols-2 sm:grid-cols-5 gap-2.5 text-center">
+                      {([
+                        { key: 'ALL', label: 'All Requests', count: requests.length, color: 'text-ink border-bo bg-slate-50/70' },
+                        { key: 'Pending', label: 'Pending', count: requests.filter((r) => r.status === 'Pending').length, color: 'text-amber-800 border-amber-200 bg-amber-50/60' },
+                        { key: 'Under Review', label: 'Under Review', count: requests.filter((r) => r.status === 'Under Review').length, color: 'text-sky-800 border-sky-200 bg-sky-50/60' },
+                        { key: 'Approved', label: 'Approved', count: requests.filter((r) => r.status === 'Approved').length, color: 'text-emerald-800 border-emerald-200 bg-emerald-50/60' },
+                        { key: 'Rejected', label: 'Rejected', count: requests.filter((r) => r.status === 'Rejected').length, color: 'text-red-800 border-red-200 bg-red-50/60' },
+                      ] as const).map((kpi) => (
+                        <button
+                          key={kpi.key}
+                          type="button"
+                          onClick={() => setAdminReqStatusFilter(kpi.key)}
+                          className={`rounded-xl border p-2.5 cursor-pointer transition-all ${kpi.color} ${
+                            adminReqStatusFilter === kpi.key ? 'ring-2 ring-forest/40 shadow-sm' : 'opacity-85 hover:opacity-100'
+                          }`}
+                        >
+                          <span className="text-[10px] font-bold uppercase block">{kpi.label}</span>
+                          <strong className="font-serif text-lg tabular-nums">{kpi.count}</strong>
+                        </button>
+                      ))}
+                    </div>
+
+                    {/* Search Bar */}
+                    <div className="flex flex-col sm:flex-row gap-2.5 items-stretch sm:items-center">
+                      <input
+                        type="text"
+                        placeholder="Search by project name, request ID, constituency, submitter, or description..."
+                        value={adminReqSearch}
+                        onChange={(e) => setAdminReqSearch(e.target.value)}
+                        className="flex-1 px-3.5 py-2 border border-bo rounded-xl text-xs bg-white focus:outline-none focus:border-forest"
+                      />
+                      {(adminReqSearch || adminReqStatusFilter !== 'ALL') && (
+                        <button
+                          type="button"
+                          onClick={() => { setAdminReqSearch(''); setAdminReqStatusFilter('ALL'); }}
+                          className="px-3 py-2 border border-bo rounded-xl text-xs font-semibold text-mu hover:text-ink bg-slate-50 cursor-pointer shrink-0"
+                        >
+                          Reset Filters
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  {filteredAdminRequests.length > 0 ? (
+                    <div className="grid grid-cols-1 xl:grid-cols-2 gap-4">
+                      {filteredAdminRequests.map((r) => (
+                        <div key={r.id} className="bg-white border border-bo rounded-2xl p-5 shadow-sm space-y-3 flex flex-col justify-between">
+                          <div className="space-y-3">
+                            <div className="flex justify-between items-start gap-3">
+                              <div className="min-w-0">
+                                <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-mu mb-1">
+                                  <span className="font-mono font-bold text-ink">{r.id}</span>
+                                  <span>·</span>
+                                  <span className="font-semibold text-forest">{r.constituency}</span>
+                                  {r.sector && (
+                                    <>
+                                      <span>·</span>
+                                      <span>{r.sector}</span>
+                                    </>
+                                  )}
+                                  <span>·</span>
+                                  <span>{r.date}</span>
+                                </div>
+                                <h4 className="font-serif font-bold text-base text-ink leading-snug">{r.name}</h4>
+                                {(r.subName || r.cost) && (
+                                  <p className="text-[11px] text-mu mt-1">
+                                    {r.subName ? `Submitted by ${r.subName}` : ''}
+                                    {r.subName && r.cost ? ' · ' : ''}
+                                    {r.cost ? `Est. Budget: ${zmw(Number(r.cost))}` : ''}
+                                    {r.beneficiaries ? ` · ${Number(r.beneficiaries).toLocaleString()} beneficiaries` : ''}
+                                  </p>
+                                )}
                               </div>
                               <div className="flex flex-col items-end gap-1 shrink-0">
-                                <span className={`text-[9px] uppercase font-bold px-2 py-0.5 rounded-full ${
-                                  r.status === 'Approved' ? 'bg-emerald-100 text-emerald-700' :
-                                  r.status === 'Rejected' ? 'bg-red-100 text-red-700' :
-                                  r.status === 'Under Review' ? 'bg-blue-100 text-blue-700' :
-                                  'bg-amber-100 text-amber-700'
+                                <span className={`text-[10px] uppercase font-bold px-2.5 py-0.5 rounded-full ${
+                                  r.status === 'Approved' ? 'bg-emerald-100 text-emerald-800' :
+                                  r.status === 'Rejected' ? 'bg-red-100 text-red-800' :
+                                  r.status === 'Under Review' ? 'bg-blue-100 text-blue-800' :
+                                  'bg-amber-100 text-amber-800'
                                 }`}>{r.status}</span>
-                                <span className="text-[9px] font-bold text-yellow-700 bg-yellow-50 px-2 py-0.5 rounded-full">👍 {r.votes || 0}</span>
-                                <span className="text-[9px] font-bold text-red-700 bg-red-50 px-2 py-0.5 rounded-full">👎 {r.rejects || 0}</span>
+                                <div className="flex items-center gap-1">
+                                  <span className="text-[10px] font-bold text-emerald-800 bg-emerald-50 border border-emerald-200 px-2 py-0.5 rounded-full tabular-nums">👍 {r.votes || 0}</span>
+                                  <span className="text-[10px] font-bold text-red-700 bg-red-50 border border-red-200 px-2 py-0.5 rounded-full tabular-nums">👎 {r.rejects || 0}</span>
+                                </div>
                               </div>
                             </div>
 
-                            {/* Truncated description preview */}
-                            <p className="text-[10px] text-mu leading-relaxed line-clamp-2">{r.desc}</p>
+                            <p className="text-xs text-ink leading-relaxed bg-slate-50/70 border border-bo/60 rounded-xl p-3">
+                              {r.desc}
+                            </p>
 
-                            {/* Citizen comments — surfaced for admin review */}
                             {r.comments && r.comments.length > 0 && (
-                              <div className="bg-bg/60 border border-bo/50 rounded-lg p-2 space-y-1">
-                                <p className="text-[9px] font-bold text-mu uppercase">💬 {r.comments.length} citizen comment{r.comments.length > 1 ? 's' : ''}</p>
+                              <div className="bg-bg/60 border border-bo/60 rounded-xl p-3 space-y-1">
+                                <p className="text-[10px] font-bold text-mu uppercase">
+                                  💬 {r.comments.length} citizen comment{r.comments.length > 1 ? 's' : ''}
+                                </p>
                                 {r.comments.slice(-3).map((c) => (
-                                  <p key={c.id} className="text-[10px] text-ink leading-snug">
+                                  <p key={c.id} className="text-[11px] text-ink leading-snug">
                                     <span className="font-semibold">{c.author}</span> <span className="text-mu">({c.date}):</span> {c.text}
                                   </p>
                                 ))}
                               </div>
                             )}
+                          </div>
 
-                            {/* Action buttons */}
-                            <div className="flex flex-wrap gap-1.5 pt-1">
-                              {/* REVIEW button — opens full detail modal */}
+                          <div className="space-y-2 pt-2 border-t border-bo/60">
+                            <div className="flex flex-wrap gap-1.5">
                               <button
+                                type="button"
                                 onClick={() => { setSelectedRequest(r); setReqReviewOpen(true); }}
-                                className="flex items-center gap-1 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 text-[9px] font-bold px-2.5 py-1 rounded cursor-pointer transition-colors"
+                                className="flex items-center gap-1 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 text-[11px] font-bold px-3 py-1.5 rounded-lg cursor-pointer transition-colors"
                               >
-                                <Eye className="w-3 h-3" /> Review
+                                <Eye className="w-3.5 h-3.5" /> Full Review
                               </button>
                               <button
+                                type="button"
                                 onClick={() => handleUpdateReqStatus(r.id, 'Approved')}
-                                className="bg-emerald-100 hover:bg-emerald-200 text-emerald-800 text-[9px] font-bold px-2.5 py-1 rounded cursor-pointer transition-colors"
+                                className="bg-emerald-100 hover:bg-emerald-200 text-emerald-800 text-[11px] font-bold px-3 py-1.5 rounded-lg cursor-pointer transition-colors"
                               >
                                 ✅ Approve
                               </button>
                               <button
+                                type="button"
                                 onClick={() => handleUpdateReqStatus(r.id, 'Under Review')}
-                                className="bg-blue-50 hover:bg-blue-100 text-blue-700 text-[9px] font-bold px-2.5 py-1 rounded cursor-pointer transition-colors"
+                                className="bg-blue-50 hover:bg-blue-100 text-blue-700 text-[11px] font-bold px-3 py-1.5 rounded-lg cursor-pointer transition-colors"
                               >
                                 🔍 Under Review
                               </button>
                               <button
+                                type="button"
                                 onClick={() => handleUpdateReqStatus(r.id, 'Rejected')}
-                                className="bg-red-100 hover:bg-red-200 text-red-800 text-[9px] font-bold px-2.5 py-1 rounded cursor-pointer transition-colors"
+                                className="bg-red-100 hover:bg-red-200 text-red-800 text-[11px] font-bold px-3 py-1.5 rounded-lg cursor-pointer transition-colors"
                               >
                                 ❌ Reject
                               </button>
                               <button
+                                type="button"
                                 onClick={() => { setSelectedRequest(r); handleAnalyzeRequest(r); }}
-                                className="bg-purple-50 hover:bg-purple-100 text-purple-700 text-[9px] font-bold px-2.5 py-1 rounded cursor-pointer transition-colors"
+                                className="bg-purple-50 hover:bg-purple-100 text-purple-700 text-[11px] font-bold px-3 py-1.5 rounded-lg cursor-pointer transition-colors"
                               >
                                 🤖 AI Evaluate
                               </button>
-                              {/* DELETE button */}
                               <button
+                                type="button"
                                 onClick={() => handleDeleteRequest(r.id)}
-                                className="flex items-center gap-1 bg-red-50 hover:bg-red-100 text-red-600 text-[9px] font-bold px-2.5 py-1 rounded cursor-pointer transition-colors ml-auto"
+                                className="flex items-center gap-1 bg-red-50 hover:bg-red-100 text-red-600 text-[11px] font-bold px-3 py-1.5 rounded-lg cursor-pointer transition-colors ml-auto"
                               >
-                                <Trash2 className="w-3 h-3" /> Delete
+                                <Trash2 className="w-3.5 h-3.5" /> Delete
                               </button>
                             </div>
 
-                            {/* Inline AI analysis panel */}
                             {selectedRequest?.id === r.id && !reqReviewOpen && (
-                              <div className="bg-indigo-50/50 border border-indigo-100 rounded-lg p-3 text-[10px] text-slate-700 leading-relaxed space-y-2 mt-2">
+                              <div className="bg-indigo-50/50 border border-indigo-100 rounded-xl p-3 text-xs text-slate-700 leading-relaxed space-y-2">
                                 <div className="flex justify-between items-center">
-                                  <h5 className="font-bold text-indigo-700 flex items-center gap-1 uppercase tracking-wider text-[9px]">
+                                  <h5 className="font-bold text-indigo-700 flex items-center gap-1 uppercase tracking-wider text-[10px]">
                                     🤖 AI Viability Assessment
                                   </h5>
-                                  <button onClick={() => setSelectedRequest(null)} className="text-mu hover:text-ink font-bold cursor-pointer">✕</button>
+                                  <button type="button" onClick={() => setSelectedRequest(null)} className="text-mu hover:text-ink font-bold cursor-pointer">✕</button>
                                 </div>
                                 {aiReqAnalysisLoading ? (
-                                  <div className="flex items-center gap-1 text-[10px] text-mu">
-                                    <span className="animate-spin inline-block w-3 h-3 border border-indigo-600 border-t-transparent rounded-full"></span>
+                                  <div className="flex items-center gap-1.5 text-xs text-mu">
+                                    <span className="animate-spin inline-block w-3.5 h-3.5 border-2 border-indigo-600 border-t-transparent rounded-full"></span>
                                     Evaluating viability and sector duplication risk...
                                   </div>
                                 ) : aiReqAnalysis ? (
                                   <div className="space-y-1.5">
                                     {aiReqNotice && (
-                                      <div className="bg-amber-50 border border-amber-200 rounded px-2.5 py-1.5 text-[10px] text-amber-900">
+                                      <div className="bg-amber-50 border border-amber-200 rounded px-2.5 py-1.5 text-[11px] text-amber-900">
                                         {aiReqNotice}
                                       </div>
                                     )}
-                                    <div className="bg-white p-2.5 rounded border border-indigo-50 whitespace-pre-line leading-relaxed text-[11px]">{aiReqAnalysis}</div>
+                                    <div className="bg-white p-3 rounded-lg border border-indigo-100 whitespace-pre-line leading-relaxed text-xs">{aiReqAnalysis}</div>
                                   </div>
                                 ) : (
-                                  <p className="text-[10px] text-mu italic">Analysis not available.</p>
+                                  <p className="text-xs text-mu italic">Analysis not available.</p>
                                 )}
                               </div>
                             )}
                           </div>
-                        ))}
+                        </div>
+                      ))}
+                    </div>
+                  ) : (
+                    <div className="bg-white border border-bo rounded-2xl p-10 text-center text-xs text-mu">
+                      {requests.length === 0
+                        ? 'No community project requests have been submitted yet.'
+                        : 'No citizen requests match the current search or status filter.'}
+                    </div>
+                  )}
+                </div>
+              );
+            })()}
+
+            {/* TAB CONTENT: DEDICATED MISUSE REPORTS (ACC) DESK */}
+            {adminSubTab === 'reports' && (() => {
+              const q = adminRepSearch.trim().toLowerCase();
+              const filteredAdminReports = [...reports]
+                .filter((r) => {
+                  const matchesStatus = adminRepStatusFilter === 'ALL' || r.status === adminRepStatusFilter;
+                  const matchesAcc = !adminRepAccOnly || Boolean(r.acc);
+                  const matchesQuery =
+                    !q ||
+                    r.id.toLowerCase().includes(q) ||
+                    r.type.toLowerCase().includes(q) ||
+                    r.constituency.toLowerCase().includes(q) ||
+                    (r.proj || '').toLowerCase().includes(q) ||
+                    (r.desc || '').toLowerCase().includes(q);
+                  return matchesStatus && matchesAcc && matchesQuery;
+                })
+                .sort((a, b) => (b.date || '').localeCompare(a.date || ''));
+
+              return (
+                <div className="space-y-5">
+                  <div className="bg-white border border-bo rounded-2xl p-5 shadow-sm space-y-4">
+                    <div className="flex flex-wrap items-center justify-between gap-3 border-b border-bo pb-3">
+                      <div>
+                        <h3 className="font-serif font-bold text-lg text-red-800 flex items-center gap-2">
+                          <ShieldAlert className="w-5 h-5 text-red-600" />
+                          <span>Whistleblower &amp; ACC Misuse Reports Desk</span>
+                          {constScope && (
+                            <span className="text-[10px] font-semibold text-yellow-700 bg-yellow-50 border border-yellow-200 px-2.5 py-0.5 rounded-full">
+                              📍 {constScope} only
+                            </span>
+                          )}
+                        </h3>
+                        <p className="text-xs text-mu mt-0.5">
+                          Inspect incoming misuse reports, open attached photo evidence, escalate cases to the Anti-Corruption Commission (ACC), or close resolved files.
+                        </p>
                       </div>
-                    ) : (
-                      <p className="text-xs text-mu italic">No custom citizen requests filed yet.</p>
-                    )}
+                      <label className="inline-flex items-center gap-2 text-xs font-semibold text-ink bg-red-50/70 border border-red-200 px-3 py-1.5 rounded-xl cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={adminRepAccOnly}
+                          onChange={(e) => setAdminRepAccOnly(e.target.checked)}
+                          className="w-4 h-4 accent-red-700 rounded cursor-pointer"
+                        />
+                        <span>ACC-Flagged Only ({reports.filter((r) => r.acc).length})</span>
+                      </label>
+                    </div>
+
+                    {/* KPI Summary Strip */}
+                    <div className="grid grid-cols-2 sm:grid-cols-5 gap-2.5 text-center">
+                      {([
+                        { key: 'ALL', label: 'All Reports', count: reports.length, color: 'text-ink border-bo bg-slate-50/70' },
+                        { key: 'Received', label: 'Received', count: reports.filter((r) => r.status === 'Received').length, color: 'text-red-800 border-red-200 bg-red-50/60' },
+                        { key: 'Under review', label: 'Under Review', count: reports.filter((r) => r.status === 'Under review').length, color: 'text-sky-800 border-sky-200 bg-sky-50/60' },
+                        { key: 'Escalated to ACC', label: 'Escalated to ACC', count: reports.filter((r) => r.status === 'Escalated to ACC').length, color: 'text-amber-800 border-amber-200 bg-amber-50/60' },
+                        { key: 'Closed', label: 'Closed', count: reports.filter((r) => r.status === 'Closed').length, color: 'text-slate-700 border-slate-200 bg-slate-100/70' },
+                      ] as const).map((kpi) => (
+                        <button
+                          key={kpi.key}
+                          type="button"
+                          onClick={() => setAdminRepStatusFilter(kpi.key)}
+                          className={`rounded-xl border p-2.5 cursor-pointer transition-all ${kpi.color} ${
+                            adminRepStatusFilter === kpi.key ? 'ring-2 ring-red-500/40 shadow-sm' : 'opacity-85 hover:opacity-100'
+                          }`}
+                        >
+                          <span className="text-[10px] font-bold uppercase block">{kpi.label}</span>
+                          <strong className="font-serif text-lg tabular-nums">{kpi.count}</strong>
+                        </button>
+                      ))}
+                    </div>
+
+                    {/* Search Bar */}
+                    <div className="flex flex-col sm:flex-row gap-2.5 items-stretch sm:items-center">
+                      <input
+                        type="text"
+                        placeholder="Search by report ID, issue type, constituency, project name, or description..."
+                        value={adminRepSearch}
+                        onChange={(e) => setAdminRepSearch(e.target.value)}
+                        className="flex-1 px-3.5 py-2 border border-bo rounded-xl text-xs bg-white focus:outline-none focus:border-red-600"
+                      />
+                      {(adminRepSearch || adminRepStatusFilter !== 'ALL' || adminRepAccOnly) && (
+                        <button
+                          type="button"
+                          onClick={() => { setAdminRepSearch(''); setAdminRepStatusFilter('ALL'); setAdminRepAccOnly(false); }}
+                          className="px-3 py-2 border border-bo rounded-xl text-xs font-semibold text-mu hover:text-ink bg-slate-50 cursor-pointer shrink-0"
+                        >
+                          Reset Filters
+                        </button>
+                      )}
+                    </div>
                   </div>
 
-                  {/* ACC Whistleblower Reports Oversight */}
-                  <div className="bg-white border border-bo rounded-2xl p-5 shadow-sm space-y-4 max-h-[350px] overflow-y-auto">
-                    <h3 className="font-serif font-bold text-sm border-b border-bo pb-2 text-red-700 flex items-center gap-1.5">
-                      <ShieldAlert className="w-4 h-4 text-red-600" /> ACC Reports Oversight
-                      {constScope && <span className="ml-2 text-[10px] font-normal text-yellow-600 bg-yellow-50 px-2 py-0.5 rounded-full">📍 {constScope} only</span>}
-                    </h3>
-                    {reports.length > 0 ? (
-                      <div className="space-y-3 divide-y divide-bo/50 text-xs">
-                        {reports.map((r) => (
-                          <div key={r.id} className="pt-3 first:pt-0 space-y-2">
-                            <div className="flex justify-between items-start gap-2">
-                              <div>
-                                <span className="font-bold text-ink block">{r.id} ({r.type})</span>
-                                <span className="text-[10px] text-mu font-semibold block">Constituency: {r.constituency}</span>
+                  {filteredAdminReports.length > 0 ? (
+                    <div className="grid grid-cols-1 xl:grid-cols-2 gap-4">
+                      {filteredAdminReports.map((r) => (
+                        <div key={r.id} className="bg-white border border-bo rounded-2xl p-5 shadow-sm space-y-3 flex flex-col justify-between">
+                          <div className="space-y-2.5">
+                            <div className="flex justify-between items-start gap-3">
+                              <div className="min-w-0">
+                                <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-mu mb-1">
+                                  <span className="font-mono font-bold text-ink">{r.id}</span>
+                                  <span>·</span>
+                                  <span className="font-semibold text-red-700">{r.constituency}</span>
+                                  <span>·</span>
+                                  <span>{r.date}</span>
+                                </div>
+                                <h4 className="font-serif font-bold text-base text-ink">{r.type}</h4>
                               </div>
-                              <span className="text-[9px] uppercase font-bold text-red-600 bg-red-50 px-2 py-0.5 rounded-full">{r.status}</span>
+                              <div className="flex flex-col items-end gap-1 shrink-0">
+                                <span className={`text-[10px] uppercase font-bold px-2.5 py-0.5 rounded-full ${
+                                  r.status === 'Escalated to ACC' ? 'bg-amber-100 text-amber-800' :
+                                  r.status === 'Under review' ? 'bg-blue-100 text-blue-800' :
+                                  r.status === 'Closed' ? 'bg-slate-200 text-slate-700' :
+                                  'bg-red-100 text-red-800'
+                                }`}>{r.status}</span>
+                                {r.acc && (
+                                  <span className="text-[9px] uppercase font-bold bg-red-700 text-white px-2 py-0.5 rounded-full">
+                                    ACC Priority
+                                  </span>
+                                )}
+                              </div>
                             </div>
-                            <p className="text-[10px] text-mu leading-relaxed"><strong className="text-ink">Project:</strong> {r.proj || 'General'}</p>
-                            <p className="text-[10px] text-mu leading-relaxed"><strong className="text-ink">Estimated Amount:</strong> {r.amount || 'Unknown'}</p>
-                            <p className="text-[10px] text-mu leading-relaxed"><strong className="text-ink">Contact:</strong> {r.contact || 'Anonymous'}</p>
-                            <p className="text-[10px] text-ink leading-relaxed bg-bg/50 p-2 rounded-lg border border-bo/40">{r.desc}</p>
+
+                            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 text-[11px] bg-slate-50 rounded-xl p-2.5 border border-bo/60">
+                              <div>
+                                <span className="text-mu block text-[10px]">Project</span>
+                                <strong className="text-ink font-medium">{r.proj || 'General'}</strong>
+                              </div>
+                              <div>
+                                <span className="text-mu block text-[10px]">Estimated Amount</span>
+                                <strong className="text-ink font-medium">{r.amount || 'Unknown'}</strong>
+                              </div>
+                              <div>
+                                <span className="text-mu block text-[10px]">Contact</span>
+                                <strong className="text-ink font-medium">{r.contact || 'Anonymous'}</strong>
+                              </div>
+                            </div>
+
+                            <p className="text-xs text-ink leading-relaxed bg-bg/50 p-3 rounded-xl border border-bo/50">
+                              {r.desc}
+                            </p>
+
                             {r.photoUrl && (
-                              <img
-                                src={r.photoUrl}
-                                alt="Evidence"
-                                className="h-24 rounded-lg border border-bo/60 object-cover cursor-pointer"
-                                onClick={() => setPreviewAttachment({
-                                  id: r.id,
-                                  name: `Evidence — ${r.id}`,
-                                  type: 'image/jpeg',
-                                  dataUrl: r.photoUrl!,
-                                  uploadedAt: r.date,
-                                })}
-                              />
+                              <div>
+                                <button
+                                  type="button"
+                                  onClick={() => setPreviewAttachment({
+                                    id: r.id,
+                                    name: `Evidence — ${r.id}`,
+                                    type: 'image/jpeg',
+                                    dataUrl: r.photoUrl!,
+                                    uploadedAt: r.date,
+                                  })}
+                                  className="group relative inline-block rounded-xl overflow-hidden border border-bo hover:border-forest cursor-pointer transition-colors"
+                                  title="Click to open full evidence photo"
+                                >
+                                  <img
+                                    src={r.photoUrl}
+                                    alt={`Evidence for ${r.id}`}
+                                    className="h-28 w-auto max-w-[240px] object-cover"
+                                  />
+                                  <span className="absolute bottom-1.5 left-1.5 bg-black/75 text-white text-[10px] font-semibold px-2 py-0.5 rounded inline-flex items-center gap-1">
+                                    <Eye className="w-3 h-3" /> Open Evidence
+                                  </span>
+                                </button>
+                              </div>
                             )}
-                            <div className="flex flex-wrap gap-1.5 pt-1">
-                              <button
-                                onClick={() => handleUpdateReportStatus(r.id, 'Under review')}
-                                className="bg-blue-50 hover:bg-blue-100 text-blue-700 text-[9px] font-bold px-2 py-1 rounded cursor-pointer transition-colors"
-                              >
-                                Under Review
-                              </button>
-                              <button
-                                onClick={() => handleUpdateReportStatus(r.id, 'Escalated to ACC')}
-                                className="bg-amber-50 hover:bg-amber-100 text-amber-700 text-[9px] font-bold px-2 py-1 rounded cursor-pointer transition-colors"
-                              >
-                                Escalate to ACC
-                              </button>
-                              <button
-                                onClick={() => handleUpdateReportStatus(r.id, 'Closed')}
-                                className="bg-slate-100 hover:bg-slate-200 text-slate-700 text-[9px] font-bold px-2 py-1 rounded cursor-pointer transition-colors"
-                              >
-                                Close File
-                              </button>
-                              <button
-                                onClick={() => handleDeleteReport(r.id)}
-                                className="bg-red-50 hover:bg-red-100 text-red-600 text-[9px] font-bold px-2 py-1 rounded cursor-pointer transition-colors ml-auto"
-                              >
-                                Delete
-                              </button>
-                            </div>
                           </div>
-                        ))}
-                      </div>
-                    ) : (
-                      <p className="text-xs text-mu italic">No active whistleblower reports filed yet.</p>
-                    )}
-                  </div>
+
+                          <div className="flex flex-wrap gap-1.5 pt-2 border-t border-bo/60">
+                            <button
+                              type="button"
+                              onClick={() => handleUpdateReportStatus(r.id, 'Under review')}
+                              className="bg-blue-50 hover:bg-blue-100 text-blue-700 text-[11px] font-bold px-3 py-1.5 rounded-lg cursor-pointer transition-colors"
+                            >
+                              🔍 Under Review
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleUpdateReportStatus(r.id, 'Escalated to ACC')}
+                              className="bg-amber-50 hover:bg-amber-100 text-amber-800 text-[11px] font-bold px-3 py-1.5 rounded-lg cursor-pointer transition-colors"
+                            >
+                              🚨 Escalate to ACC
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleUpdateReportStatus(r.id, 'Closed')}
+                              className="bg-slate-100 hover:bg-slate-200 text-slate-700 text-[11px] font-bold px-3 py-1.5 rounded-lg cursor-pointer transition-colors"
+                            >
+                              ✓ Close File
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleDeleteReport(r.id)}
+                              className="flex items-center gap-1 bg-red-50 hover:bg-red-100 text-red-600 text-[11px] font-bold px-3 py-1.5 rounded-lg cursor-pointer transition-colors ml-auto"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" /> Delete
+                            </button>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  ) : (
+                    <div className="bg-white border border-bo rounded-2xl p-10 text-center text-xs text-mu">
+                      {reports.length === 0
+                        ? 'No active whistleblower misuse reports have been filed yet.'
+                        : 'No misuse reports match the current search or status filter.'}
+                    </div>
+                  )}
                 </div>
-              </div>
-            )}
+              );
+            })()}
 
             {/* TAB CONTENT: CONSTITUENCIES */}
             {adminSubTab === 'constituencies' && (
@@ -6057,11 +6920,107 @@ export default function App() {
                     ></textarea>
                   </div>
 
+                  <div className="space-y-2">
+                    <span className="text-xs text-mu font-semibold block">
+                      Attach Files, Videos, PDFs, Excel, or Images (optional)
+                    </span>
+                    <div className="flex flex-wrap items-center gap-2.5">
+                      <label
+                        htmlFor="ann-file-upload"
+                        aria-disabled={uploadingAnnFile}
+                        className={`inline-flex items-center gap-2 bg-sky-50 hover:bg-sky-100 border border-sky-300 text-sky-800 font-semibold text-xs px-3.5 py-2 rounded-xl cursor-pointer transition-colors ${
+                          uploadingAnnFile ? 'opacity-60 pointer-events-none' : ''
+                        }`}
+                      >
+                        <Upload className="w-3.5 h-3.5" />
+                        <span>{uploadingAnnFile ? 'Uploading file...' : 'Upload Files / Video / Media'}</span>
+                      </label>
+                      <span className="text-[11px] text-mu">
+                        Videos, PDF, Excel, Word, images &amp; more (up to 50MB each)
+                      </span>
+                    </div>
+                    <input
+                      id="ann-file-upload"
+                      type="file"
+                      multiple
+                      accept="*/*"
+                      disabled={uploadingAnnFile}
+                      onChange={handleAnnouncementFileUpload}
+                      className="sr-only"
+                      aria-label="Upload announcement attachments"
+                    />
+                    {annUploadError && (
+                      <p className="text-xs text-red-700 font-medium">{annUploadError}</p>
+                    )}
+                    {newAnnAttachments.length > 0 && (
+                      <div className="space-y-1.5 pt-1">
+                        {newAnnAttachments.map((att) => {
+                          const kind = getAttachmentKind(att.name, att.type, att.url);
+                          const sizeLabel = formatFileSize(att.size);
+                          return (
+                            <div
+                              key={att.id}
+                              className="flex items-center justify-between gap-2 bg-slate-50 border border-bo rounded-xl p-2"
+                            >
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setPreviewAttachment({
+                                    id: att.id,
+                                    name: att.name,
+                                    type: att.type,
+                                    size: att.size,
+                                    dataUrl: att.url,
+                                    uploadedAt: att.uploadedAt,
+                                  })
+                                }
+                                className="flex items-center gap-2 min-w-0 flex-1 text-left cursor-pointer group"
+                              >
+                                {kind === 'image' ? (
+                                  <img
+                                    src={att.url}
+                                    alt={att.name}
+                                    className="w-10 h-10 rounded-lg object-cover border border-bo shrink-0"
+                                  />
+                                ) : kind === 'video' ? (
+                                  <Film className="w-4 h-4 text-purple-600 shrink-0" />
+                                ) : kind === 'excel' ? (
+                                  <FileSpreadsheet className="w-4 h-4 text-emerald-700 shrink-0" />
+                                ) : kind === 'audio' ? (
+                                  <Music className="w-4 h-4 text-amber-600 shrink-0" />
+                                ) : (
+                                  <FileText className="w-4 h-4 text-indigo-600 shrink-0" />
+                                )}
+                                <span className="text-xs font-medium text-ink group-hover:text-sky-700 truncate">
+                                  {att.name}
+                                </span>
+                                {sizeLabel && (
+                                  <span className="text-[10px] text-mu font-mono shrink-0">{sizeLabel}</span>
+                                )}
+                                <Eye className="w-3.5 h-3.5 text-mu group-hover:text-sky-700 shrink-0" />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setNewAnnAttachments((prev) => prev.filter((item) => item.id !== att.id))}
+                                aria-label={`Remove ${att.name}`}
+                                className="text-red-500 hover:text-red-700 p-1 cursor-pointer shrink-0"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </button>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+
                   <button
+                    type="button"
+                    disabled={uploadingAnnFile}
                     onClick={handleAddAnnouncement}
-                    className="w-full bg-sky-600 hover:bg-sky-500 text-white font-medium text-sm rounded-xl py-3 shadow transition-colors cursor-pointer"
+                    className="w-full bg-sky-600 hover:bg-sky-500 disabled:opacity-60 text-white font-medium text-sm rounded-xl py-3 shadow transition-colors cursor-pointer"
                   >
-                    Publish Announcement 📢
+                    {uploadingAnnFile ? 'Uploading attachments...' : 'Publish Announcement 📢'}
                   </button>
                 </div>
 
@@ -6076,7 +7035,7 @@ export default function App() {
                   {adminVisibleAnnouncements.length > 0 ? (
                     <div className="space-y-3 divide-y divide-bo/50">
                       {adminVisibleAnnouncements.map((a) => (
-                        <div key={a.id} className="pt-3 first:pt-0 space-y-1.5">
+                        <div key={a.id} className="pt-3 first:pt-0 space-y-2">
                           <div className="flex justify-between items-start gap-2">
                             <div>
                               <h4 className="font-bold text-xs text-ink">{a.title}</h4>
@@ -6102,6 +7061,44 @@ export default function App() {
                             )}
                           </div>
                           <p className="text-[10px] text-mu leading-relaxed">{a.body}</p>
+                          {a.attachments && a.attachments.length > 0 && (
+                            <div className="flex flex-wrap gap-1.5 pt-0.5">
+                              {a.attachments.map((att) => {
+                                const kind = getAttachmentKind(att.name, att.type, att.url);
+                                return (
+                                  <button
+                                    key={att.id}
+                                    type="button"
+                                    onClick={() =>
+                                      setPreviewAttachment({
+                                        id: att.id,
+                                        name: att.name,
+                                        type: att.type,
+                                        size: att.size,
+                                        dataUrl: att.url,
+                                        uploadedAt: att.uploadedAt,
+                                      })
+                                    }
+                                    className="inline-flex items-center gap-1.5 px-2 py-1 rounded-lg border border-bo bg-slate-50 hover:border-sky-400 text-[10px] font-medium text-ink cursor-pointer transition-colors"
+                                  >
+                                    {kind === 'image' ? (
+                                      <img src={att.url} alt={att.name} className="w-5 h-5 rounded object-cover" />
+                                    ) : kind === 'video' ? (
+                                      <Film className="w-3.5 h-3.5 text-purple-600" />
+                                    ) : kind === 'excel' ? (
+                                      <FileSpreadsheet className="w-3.5 h-3.5 text-emerald-700" />
+                                    ) : kind === 'audio' ? (
+                                      <Music className="w-3.5 h-3.5 text-amber-600" />
+                                    ) : (
+                                      <Paperclip className="w-3.5 h-3.5 text-indigo-600" />
+                                    )}
+                                    <span className="max-w-[140px] truncate">{att.name}</span>
+                                    <Eye className="w-3 h-3 text-mu" />
+                                  </button>
+                                );
+                              })}
+                            </div>
+                          )}
                         </div>
                       ))}
                     </div>
@@ -6124,17 +7121,35 @@ export default function App() {
       </main>
 
       {/* FOOTER */}
-      <footer className="bg-[#101c13] text-gray-400 text-xs py-8 px-6 border-t border-[#1a2d1f]">
+      <footer className="bg-slate-900 text-slate-400 text-xs py-8 px-6 border-t border-slate-800">
         <div className="max-w-6xl mx-auto flex flex-col md:flex-row justify-between items-center gap-4">
           <div className="space-y-1 text-center md:text-left">
             <h4 className="font-serif font-bold text-sm text-white">Zambia CDF Tracker</h4>
-            <p className="text-[10px] opacity-75">Community Development Fund Transparency, Analytics, & Whistleblowing Portal • © 2026</p>
-            <p className="text-[10px] text-emerald-500 font-semibold">Designed and developed by Lloyd Kabanda</p>
+            <p className="text-xs text-slate-400">Community Development Fund Transparency, Analytics &amp; Whistleblowing Portal · © 2026</p>
+            <p className="text-xs text-emerald-400 font-medium">Designed and developed by Lloyd Kabanda</p>
           </div>
-          <div className="flex gap-4">
-            <span className="hover:text-white transition-colors cursor-pointer">Constituency Index</span>
-            <span className="hover:text-white transition-colors cursor-pointer">ACC Whistleblowing Protocol</span>
-            <span className="hover:text-white transition-colors cursor-pointer">Cloud Ledger Verification</span>
+          <div className="flex flex-wrap items-center justify-center gap-5">
+            <button
+              type="button"
+              onClick={() => { setActiveTab('constituencies'); window.scrollTo({ top: 0, behavior: 'smooth' }); }}
+              className="hover:text-white transition-colors cursor-pointer whitespace-nowrap"
+            >
+              Constituency Index
+            </button>
+            <button
+              type="button"
+              onClick={() => { setActiveTab('report'); window.scrollTo({ top: 0, behavior: 'smooth' }); }}
+              className="hover:text-white transition-colors cursor-pointer whitespace-nowrap"
+            >
+              ACC Whistleblowing Protocol
+            </button>
+            <button
+              type="button"
+              onClick={() => { setActiveTab('projects'); window.scrollTo({ top: 0, behavior: 'smooth' }); }}
+              className="hover:text-white transition-colors cursor-pointer whitespace-nowrap"
+            >
+              Projects Registry
+            </button>
           </div>
         </div>
       </footer>
@@ -6205,63 +7220,122 @@ export default function App() {
         />
       )}
 
-      {/* IN-APP ATTACHMENT / RECEIPT / EVIDENCE PREVIEW MODAL */}
-      {previewAttachment && (
-        <div
-          className="fixed inset-0 bg-black/85 z-[60] flex items-center justify-center p-4 backdrop-blur-sm"
-          role="dialog"
-          aria-modal="true"
-          aria-label={`Preview ${previewAttachment.name}`}
-          onClick={() => setPreviewAttachment(null)}
-        >
+      {/* IN-APP ATTACHMENT / RECEIPT / EVIDENCE / MEDIA PREVIEW MODAL */}
+      {previewAttachment && (() => {
+        const kind = getAttachmentKind(previewAttachment.name, previewAttachment.type, previewAttachment.dataUrl);
+        const previewUrl = resolvedPreview?.url || previewAttachment.dataUrl;
+        const sizeLabel = formatFileSize(previewAttachment.size);
+        return (
           <div
-            className="bg-white rounded-2xl max-w-3xl w-full overflow-hidden shadow-2xl"
-            onClick={(e) => e.stopPropagation()}
+            className="fixed inset-0 bg-black/85 z-[60] flex items-center justify-center p-4 backdrop-blur-sm animate-modal-backdrop"
+            role="dialog"
+            aria-modal="true"
+            aria-label={`Preview ${previewAttachment.name}`}
+            onClick={() => setPreviewAttachment(null)}
           >
-            <div className="px-4 py-3 border-b border-bo flex items-center justify-between bg-slate-900 text-white">
-              <span className="text-xs font-semibold truncate">{previewAttachment.name}</span>
-              <div className="flex items-center gap-2">
-                <a
-                  href={previewAttachment.dataUrl}
-                  download={previewAttachment.name}
-                  className="text-[11px] bg-white/15 hover:bg-white/25 px-2.5 py-1 rounded-lg font-medium"
-                >
-                  Download
-                </a>
-                <button
-                  type="button"
-                  onClick={() => setPreviewAttachment(null)}
-                  className="text-white/80 hover:text-white cursor-pointer"
-                  aria-label="Close preview"
-                >
-                  <X className="w-5 h-5" />
-                </button>
-              </div>
-            </div>
-            <div className="p-4 bg-slate-100 flex items-center justify-center max-h-[78vh] overflow-auto">
-              {previewAttachment.type.startsWith('image/') ? (
-                <img
-                  src={previewAttachment.dataUrl}
-                  alt={previewAttachment.name}
-                  className="max-w-full max-h-[70vh] rounded-lg object-contain shadow"
-                />
-              ) : (
-                <div className="bg-white border border-bo rounded-xl p-6 text-center space-y-3">
-                  <p className="text-sm font-semibold text-ink">📄 {previewAttachment.name}</p>
-                  <p className="text-xs text-mu">Document type: {previewAttachment.type}</p>
+            <div
+              className="bg-white rounded-2xl max-w-4xl w-full overflow-hidden shadow-2xl animate-modal-panel"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="px-4 py-3 border-b border-bo flex items-center justify-between gap-3 bg-slate-900 text-white">
+                <div className="min-w-0">
+                  <span className="text-xs font-semibold block truncate">{previewAttachment.name}</span>
+                  {sizeLabel && (
+                    <span className="text-[10px] text-slate-300 font-mono">{sizeLabel}</span>
+                  )}
+                </div>
+                <div className="flex items-center gap-2 shrink-0">
+                  <a
+                    href={previewUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="text-[11px] bg-white/15 hover:bg-white/25 px-2.5 py-1 rounded-lg font-medium inline-flex items-center gap-1"
+                  >
+                    <ExternalLink className="w-3 h-3" />
+                    <span>Open Full Size</span>
+                  </a>
                   <a
                     href={previewAttachment.dataUrl}
                     download={previewAttachment.name}
-                    className="inline-block bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold px-4 py-2 rounded-xl"
+                    className="text-[11px] bg-emerald-600 hover:bg-emerald-500 px-2.5 py-1 rounded-lg font-medium inline-flex items-center gap-1"
                   >
-                    Download Document
+                    <Download className="w-3 h-3" />
+                    <span>Download</span>
                   </a>
+                  <button
+                    type="button"
+                    onClick={() => setPreviewAttachment(null)}
+                    className="text-white/80 hover:text-white cursor-pointer p-1"
+                    aria-label="Close preview"
+                  >
+                    <X className="w-5 h-5" />
+                  </button>
                 </div>
-              )}
+              </div>
+              <div className="p-4 bg-slate-100 flex items-center justify-center max-h-[80vh] overflow-auto">
+                {kind === 'image' ? (
+                  <img
+                    src={previewUrl}
+                    alt={previewAttachment.name}
+                    className="max-w-full max-h-[72vh] rounded-lg object-contain shadow"
+                  />
+                ) : kind === 'video' ? (
+                  <video
+                    controls
+                    playsInline
+                    preload="metadata"
+                    src={previewUrl}
+                    className="w-full max-h-[72vh] rounded-lg bg-black shadow"
+                  />
+                ) : kind === 'audio' ? (
+                  <div className="bg-white border border-bo rounded-xl p-6 w-full max-w-md text-center space-y-4">
+                    <Music className="w-10 h-10 text-amber-600 mx-auto" />
+                    <p className="text-sm font-semibold text-ink truncate">{previewAttachment.name}</p>
+                    <audio controls src={previewUrl} className="w-full" />
+                  </div>
+                ) : kind === 'pdf' ? (
+                  <iframe
+                    src={previewUrl}
+                    title={previewAttachment.name}
+                    className="w-full h-[72vh] rounded-lg border border-bo bg-white"
+                  />
+                ) : (
+                  <div className="bg-white border border-bo rounded-xl p-6 text-center space-y-3 max-w-md w-full">
+                    {kind === 'excel' ? (
+                      <FileSpreadsheet className="w-10 h-10 text-emerald-700 mx-auto" />
+                    ) : (
+                      <FileText className="w-10 h-10 text-indigo-600 mx-auto" />
+                    )}
+                    <p className="text-sm font-semibold text-ink break-words">{previewAttachment.name}</p>
+                    <p className="text-xs text-mu">
+                      Type: {previewAttachment.type || 'Document'}{sizeLabel ? ` · ${sizeLabel}` : ''}
+                    </p>
+                    <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
+                      <a
+                        href={previewUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="inline-flex items-center gap-1.5 bg-slate-800 hover:bg-slate-700 text-white text-xs font-semibold px-4 py-2 rounded-xl"
+                      >
+                        <ExternalLink className="w-3.5 h-3.5" />
+                        <span>Open File</span>
+                      </a>
+                      <a
+                        href={previewAttachment.dataUrl}
+                        download={previewAttachment.name}
+                        className="inline-flex items-center gap-1.5 bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold px-4 py-2 rounded-xl"
+                      >
+                        <Download className="w-3.5 h-3.5" />
+                        <span>Download Document</span>
+                      </a>
+                    </div>
+                  </div>
+                )}
+              </div>
             </div>
           </div>
-        </div>
-      )}
+        );
+      })()}
 
       <AiChatbotWidget
         open={chatOpen}
@@ -6305,8 +7379,8 @@ export default function App() {
 
       {/* ── CITIZEN REQUEST FULL REVIEW MODAL ── */}
       {reqReviewOpen && selectedRequest && (
-        <div className="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-center justify-center p-4">
-          <div className="bg-white w-full max-w-lg rounded-2xl shadow-2xl overflow-hidden flex flex-col max-h-[90vh]">
+        <div className="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-center justify-center p-4 animate-modal-backdrop">
+          <div className="bg-white w-full max-w-lg rounded-2xl shadow-2xl overflow-hidden flex flex-col max-h-[90vh] animate-modal-panel">
 
             {/* Header */}
             <div className="bg-gradient-to-r from-yellow-700 to-yellow-500 px-5 py-4 text-white flex justify-between items-start shrink-0">
@@ -6454,5 +7528,6 @@ export default function App() {
         </div>
       )}
     </div>
+    </MotionConfig>
   );
 }

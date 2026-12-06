@@ -46,6 +46,21 @@ const PICKER_PIN_ICON = L.divIcon({
   iconAnchor: [14, 14],
 });
 
+function isMapAlive(map: L.Map | null): map is L.Map {
+  if (!map) return false;
+  const internal = map as unknown as {
+    _loaded?: boolean;
+    _mapPane?: HTMLElement;
+    _container?: HTMLElement;
+  };
+  return Boolean(
+    internal._loaded &&
+    internal._mapPane &&
+    internal._container &&
+    internal._container.isConnected
+  );
+}
+
 export const LocationMap: React.FC<LocationMapProps> = React.memo(({
   markers,
   heightClass = 'h-[360px]',
@@ -75,12 +90,18 @@ export const LocationMap: React.FC<LocationMapProps> = React.memo(({
     const el = containerRef.current;
     if (!el || mapRef.current) return;
 
+    let disposed = false;
+    let rafId: number | null = null;
+
     const map = L.map(el, {
       center,
       zoom,
       zoomControl: true,
       scrollWheelZoom: false,
       zoomSnap: 0.25,
+      zoomAnimation: false,
+      fadeAnimation: false,
+      markerZoomAnimation: false,
     });
 
     L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
@@ -95,23 +116,46 @@ export const LocationMap: React.FC<LocationMapProps> = React.memo(({
     markersLayerRef.current = markersLayer;
     pickerLayerRef.current = pickerLayer;
 
+    const safeInvalidateSize = () => {
+      if (disposed || !isMapAlive(map)) return;
+      if (el.clientWidth > 0 && el.clientHeight > 0) {
+        map.invalidateSize({ animate: false });
+      }
+    };
+
     // Force size recalculation after mount / tab reveal
-    const timer = window.setTimeout(() => {
-      map.invalidateSize();
-    }, 120);
+    const timer = window.setTimeout(safeInvalidateSize, 120);
 
     let observer: ResizeObserver | null = null;
     if (typeof ResizeObserver !== 'undefined') {
       observer = new ResizeObserver(() => {
-        map.invalidateSize();
+        if (disposed) return;
+        if (rafId !== null) {
+          window.cancelAnimationFrame(rafId);
+        }
+        rafId = window.requestAnimationFrame(() => {
+          rafId = null;
+          safeInvalidateSize();
+        });
       });
       observer.observe(el);
     }
 
     return () => {
+      disposed = true;
       window.clearTimeout(timer);
+      if (rafId !== null) {
+        window.cancelAnimationFrame(rafId);
+      }
       observer?.disconnect();
-      map.remove();
+      try {
+        map.stop();
+        // Guard against Leaflet's uncancelled 250ms _onZoomTransitionEnd timer reading undefined _mapPane
+        (map as unknown as { _animatingZoom?: boolean })._animatingZoom = false;
+        map.remove();
+      } catch {
+        // Ignore teardown errors if DOM node was already detached
+      }
       mapRef.current = null;
       markersLayerRef.current = null;
       pickerLayerRef.current = null;
@@ -121,7 +165,7 @@ export const LocationMap: React.FC<LocationMapProps> = React.memo(({
   // Wire picker click handler when pickerMode is enabled
   useEffect(() => {
     const map = mapRef.current;
-    if (!map) return;
+    if (!isMapAlive(map)) return;
 
     const handleClick = (e: L.LeafletMouseEvent) => {
       if (!pickerMode || !onPickLocationRef.current) return;
@@ -130,17 +174,19 @@ export const LocationMap: React.FC<LocationMapProps> = React.memo(({
       onPickLocationRef.current(lat, lng);
     };
 
+    const container = map.getContainer();
     if (pickerMode) {
-      map.getContainer().style.cursor = 'crosshair';
+      if (container) container.style.cursor = 'crosshair';
       map.on('click', handleClick);
-    } else {
-      map.getContainer().style.cursor = '';
+    } else if (container) {
+      container.style.cursor = '';
     }
 
     return () => {
       map.off('click', handleClick);
-      if (map.getContainer()) {
-        map.getContainer().style.cursor = '';
+      const currentContainer = map.getContainer();
+      if (currentContainer) {
+        currentContainer.style.cursor = '';
       }
     };
   }, [pickerMode]);
@@ -149,13 +195,13 @@ export const LocationMap: React.FC<LocationMapProps> = React.memo(({
   useEffect(() => {
     const map = mapRef.current;
     const layer = markersLayerRef.current;
-    if (!map || !layer) return;
+    if (!isMapAlive(map) || !layer) return;
 
     layer.clearLayers();
 
     if (markers.length === 0) {
       if (!pickedCoords) {
-        map.setView(center, zoom);
+        map.setView(center, zoom, { animate: false });
       }
       return;
     }
@@ -231,10 +277,10 @@ export const LocationMap: React.FC<LocationMapProps> = React.memo(({
 
     if (fitBoundsToMarkers && latLngs.length > 0 && !pickerMode) {
       if (latLngs.length === 1) {
-        map.setView(latLngs[0], 11);
+        map.setView(latLngs[0], 11, { animate: false });
       } else {
         const bounds = L.latLngBounds(latLngs);
-        map.fitBounds(bounds, { padding: [14, 14], maxZoom: 12 });
+        map.fitBounds(bounds, { padding: [14, 14], maxZoom: 12, animate: false });
       }
     }
   }, [markers, fitBoundsToMarkers, pickerMode]);
@@ -243,7 +289,7 @@ export const LocationMap: React.FC<LocationMapProps> = React.memo(({
   useEffect(() => {
     const map = mapRef.current;
     const pickerLayer = pickerLayerRef.current;
-    if (!map || !pickerLayer) return;
+    if (!isMapAlive(map) || !pickerLayer) return;
 
     pickerLayer.clearLayers();
     if (!pickedCoords || !Number.isFinite(pickedCoords.lat) || !Number.isFinite(pickedCoords.lng)) {
@@ -266,16 +312,16 @@ export const LocationMap: React.FC<LocationMapProps> = React.memo(({
     pin.addTo(pickerLayer);
 
     if (pickerMode || markers.length === 0) {
-      map.setView(pos, Math.max(map.getZoom(), 11));
+      map.setView(pos, Math.max(map.getZoom(), 11), { animate: false });
     }
   }, [pickedCoords, pickerMode, markers.length]);
 
   // Recenter when center/zoom props change cleanly in picker mode with no pin yet
   useEffect(() => {
     const map = mapRef.current;
-    if (!map) return;
+    if (!isMapAlive(map)) return;
     if (pickerMode && !pickedCoords) {
-      map.setView(center, zoom);
+      map.setView(center, zoom, { animate: false });
     }
   }, [center[0], center[1], zoom, pickerMode, pickedCoords]);
 

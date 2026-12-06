@@ -108,7 +108,7 @@ export const ProjectCompareModal: React.FC<ProjectCompareModalProps> = ({
 
   return (
     <div
-      className="fixed inset-0 bg-black/75 z-[60] flex items-center justify-center p-3 sm:p-4"
+      className="fixed inset-0 bg-black/75 z-[60] flex items-center justify-center p-3 sm:p-4 animate-modal-backdrop"
       role="dialog"
       aria-modal="true"
       aria-label={`Side-by-side comparison of ${projectA.name} and ${projectB.name}`}
@@ -116,7 +116,7 @@ export const ProjectCompareModal: React.FC<ProjectCompareModalProps> = ({
       onClick={onClose}
     >
       <div
-        className="bg-white w-full max-w-4xl rounded-2xl overflow-hidden shadow-2xl border border-slate-200 flex flex-col max-h-[90vh]"
+        className="bg-white w-full max-w-4xl rounded-2xl overflow-hidden shadow-2xl border border-slate-200 flex flex-col max-h-[90vh] animate-modal-panel"
         onClick={(e) => e.stopPropagation()}
       >
         {/* Header */}

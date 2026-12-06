@@ -126,6 +126,23 @@
         "timestamp": { "type": "string" }
       },
       "required": ["id", "adminName", "actionType", "description", "timestamp"]
+    },
+    "Announcement": {
+      "title": "Announcement",
+      "description": "Public announcement with optional file, video, PDF, Excel, or image attachments",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "title": { "type": "string" },
+        "body": { "type": "string" },
+        "type": { "type": "string" },
+        "constituency": { "type": "string" },
+        "postedBy": { "type": "string" },
+        "postedByUsername": { "type": "string" },
+        "date": { "type": "string" },
+        "attachments": { "type": "array" }
+      },
+      "required": ["id", "title", "body", "type", "postedBy", "date"]
     }
   },
   "firestore": {
@@ -156,6 +173,10 @@
     "updates": {
       "schema": "LiveUpdate",
       "description": "Collection of real-time audit logs and live changes"
+    },
+    "announcements": {
+      "schema": "Announcement",
+      "description": "Collection of public announcements and attached media/documents"
     }
   }
 }

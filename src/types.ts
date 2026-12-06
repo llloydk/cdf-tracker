@@ -2,6 +2,7 @@ export interface ExpenditureAttachment {
   id: string;
   name: string;
   type: string;
+  size?: number;
   dataUrl: string;
   uploadedAt: string;
 }
@@ -187,6 +188,15 @@ export interface LiveUpdate {
   spentAfter?: number;
 }
 
+export interface AnnouncementAttachment {
+  id: string;
+  name: string;
+  type: string;
+  size?: number;
+  url: string;
+  uploadedAt: string;
+}
+
 export interface Announcement {
   id: string;
   title: string;
@@ -198,5 +208,6 @@ export interface Announcement {
    *  what a Constituency Admin can see in the admin panel (their own posts only). */
   postedByUsername?: string;
   date: string;
+  attachments?: AnnouncementAttachment[];
 }
 

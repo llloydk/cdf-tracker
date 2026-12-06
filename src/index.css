@@ -1,36 +1,87 @@
-@import url('https://fonts.googleapis.com/css2?family=Playfair+Display:wght@700;800;900&family=IBM+Plex+Sans:wght@300;400;500;600;700&display=swap');
+@import url('https://fonts.googleapis.com/css2?family=Playfair+Display:wght@600;700;800&family=IBM+Plex+Sans:wght@400;500;600;700&family=IBM+Plex+Mono:wght@400;500;600&display=swap');
 @import "tailwindcss";
 
 @theme {
   --font-serif: "Playfair Display", Georgia, serif;
   --font-sans: "IBM Plex Sans", system-ui, -apple-system, sans-serif;
-  
-  --color-ink: #0f172a;       /* slate-900 */
-  --color-forest: #1e293b;    /* slate-800 */
-  --color-leaf: #4f46e5;      /* indigo-600 */
-  --color-sage: #6366f1;      /* indigo-500 */
-  --color-pale: #e0e7ff;      /* indigo-100 */
-  --color-gold: #f59e0b;      /* amber-500 */
-  --color-gl: #fef08a;        /* yellow-200 */
-  --color-gp: #f0f9ff;        /* sky-50 */
-  --color-red: #ef4444;       /* red-500 */
-  --color-rp: #fef2f2;        /* red-50 */
-  --color-bg: #f8fafc;        /* slate-50 */
-  --color-mu: #64748b;        /* slate-500 */
-  --color-bo: #e2e8f0;        /* slate-200 */
+  --font-mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+
+  /* 60-30-10 Civic Finance Palette */
+  --color-ink: #0f172a;       /* Primary ink — deep slate */
+  --color-forest: #065f46;    /* Civic emerald primary surface / action */
+  --color-leaf: #047857;      /* Civic emerald interactive hover */
+  --color-sage: #059669;      /* Civic emerald accent */
+  --color-pale: #ecfdf5;      /* Subtle emerald tint */
+  --color-gold: #d97706;      /* Semantic amber */
+  --color-gl: #fef3c7;        /* Soft amber tint */
+  --color-gp: #f8fafc;        /* Cool neutral tint */
+  --color-red: #dc2626;       /* Semantic crimson alert */
+  --color-rp: #fef2f2;        /* Soft crimson tint */
+  --color-bg: #f8fafc;        /* 60% dominant cool neutral canvas */
+  --color-mu: #64748b;        /* Muted slate metadata */
+  --color-bo: #e2e8f0;        /* Hairline border */
 }
 
-body {
-  font-family: var(--font-sans);
-  background-color: var(--color-bg);
-  color: var(--color-ink);
+@layer base {
+  body {
+    font-family: var(--font-sans);
+    background-color: var(--color-bg);
+    color: var(--color-ink);
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+  }
+
+  h1, h2, h3, .font-serif {
+    font-family: var(--font-serif);
+  }
+
+  .tabular-nums {
+    font-variant-numeric: tabular-nums;
+  }
+
+  :focus-visible {
+    outline: 2px solid var(--color-leaf);
+    outline-offset: 2px;
+  }
 }
 
-.font-serif {
-  font-family: var(--font-serif);
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
 }
 
-/* Scrollbar styles */
+/* Hide scrollbars cleanly where horizontal nav scrolls on small viewports */
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+.no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}
+
+/* Visible horizontal scrollbar for scrollable tab rail across screen sizes */
+.tab-scrollbar {
+  scrollbar-width: thin;
+  scrollbar-color: #94a3b8 #f1f5f9;
+}
+.tab-scrollbar::-webkit-scrollbar {
+  height: 6px;
+}
+.tab-scrollbar::-webkit-scrollbar-track {
+  background: #f1f5f9;
+}
+.tab-scrollbar::-webkit-scrollbar-thumb {
+  background: #94a3b8;
+  border-radius: 9999px;
+}
+.tab-scrollbar::-webkit-scrollbar-thumb:hover {
+  background: #64748b;
+}
+
+/* Subtle workspace scrollbar */
 ::-webkit-scrollbar {
   width: 6px;
   height: 6px;
@@ -39,9 +90,81 @@ body {
   background: var(--color-bg);
 }
 ::-webkit-scrollbar-thumb {
-  background: var(--color-bo);
+  background: #cbd5e1;
   border-radius: 3px;
 }
 ::-webkit-scrollbar-thumb:hover {
-  background: var(--color-mu);
+  background: #94a3b8;
+}
+
+/* Subtle UI motion utilities (automatically disabled by prefers-reduced-motion above) */
+@keyframes cdfTabEnter {
+  from {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes cdfCardRise {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes cdfModalBackdrop {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes cdfModalPanel {
+  from {
+    opacity: 0;
+    transform: translateY(10px) scale(0.98);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.animate-tab-enter {
+  animation: cdfTabEnter 240ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.animate-card-rise {
+  animation: cdfCardRise 260ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.animate-modal-backdrop {
+  animation: cdfModalBackdrop 180ms ease-out both;
+}
+
+.animate-modal-panel {
+  animation: cdfModalPanel 220ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+@keyframes cdfCaretBlink {
+  0%, 49% {
+    opacity: 1;
+  }
+  50%, 100% {
+    opacity: 0;
+  }
+}
+
+.animate-caret-blink {
+  animation: cdfCaretBlink 750ms steps(2, start) infinite;
 }

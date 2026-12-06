@@ -2,6 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   isImageFile,
+  getAttachmentKind,
+  formatFileSize,
   generateNextSequentialId,
   sanitizeForFirestore,
   estimateDocumentBytes,
@@ -11,9 +13,23 @@ import {
 test('isImageFile detects image MIME types and falls back to filename extensions', () => {
   assert.equal(isImageFile('receipt.jpg', 'image/jpeg'), true);
   assert.equal(isImageFile('photo.PNG', ''), true);
+  assert.equal(isImageFile('camera_upload.jpg', 'application/octet-stream'), true);
   assert.equal(isImageFile('site.heic', ''), true);
   assert.equal(isImageFile('notes.pdf', 'application/pdf'), false);
   assert.equal(isImageFile('document.txt', ''), false);
+});
+
+test('getAttachmentKind classifies image, video, pdf, excel, audio, and generic documents', () => {
+  assert.equal(getAttachmentKind('site.jpg', 'application/octet-stream'), 'image');
+  assert.equal(getAttachmentKind('briefing.mp4', 'video/mp4'), 'video');
+  assert.equal(getAttachmentKind('clip.mov', ''), 'video');
+  assert.equal(getAttachmentKind('tender.pdf', 'application/pdf'), 'pdf');
+  assert.equal(getAttachmentKind('budget.xlsx', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'), 'excel');
+  assert.equal(getAttachmentKind('ledger.csv', 'text/csv'), 'excel');
+  assert.equal(getAttachmentKind('speech.mp3', 'audio/mpeg'), 'audio');
+  assert.equal(getAttachmentKind('notice.docx', 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'), 'document');
+  assert.equal(formatFileSize(1536), '2 KB');
+  assert.equal(formatFileSize(2 * 1024 * 1024), '2.0 MB');
 });
 
 test('generateNextSequentialId advances past max numeric suffix even with gaps', () => {

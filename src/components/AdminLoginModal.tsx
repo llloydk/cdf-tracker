@@ -163,12 +163,12 @@ export const AdminLoginModal: React.FC<AdminLoginModalProps> = ({
 
   return (
     <div
-      className="fixed inset-0 bg-black/85 z-50 flex items-center justify-center p-4 backdrop-blur-sm"
+      className="fixed inset-0 bg-black/85 z-50 flex items-center justify-center p-4 backdrop-blur-sm animate-modal-backdrop"
       role="dialog"
       aria-modal="true"
       aria-label="Tracker Secure Access"
     >
-      <div className="bg-white w-full max-w-sm rounded-2xl p-6 shadow-2xl relative space-y-4">
+      <div className="bg-white w-full max-w-sm rounded-2xl p-6 shadow-2xl relative space-y-4 animate-modal-panel">
         <button
           type="button"
           onClick={onClose}

@@ -1,7 +1,7 @@
-import React, { useState, useEffect, useRef } from 'react';
-import { Shield } from 'lucide-react';
+import React, { useState, useEffect } from 'react';
+import { Camera, Eye, Lock, Shield, ShieldCheck, X } from 'lucide-react';
 import { ConstituencyInfo } from '../constituencies';
-import { processEvidencePhoto } from '../lib/imageUtils';
+import { processEvidencePhoto, resolvePreviewBlobUrl } from '../lib/imageUtils';
 
 export interface ReportDraftSubmission {
   constituency: string;
@@ -18,6 +18,7 @@ export interface ReportDraftSubmission {
 interface ReportMisuseSectionProps {
   constituencies: ConstituencyInfo[];
   onSubmitReport: (payload: ReportDraftSubmission) => Promise<{ ok: boolean; message: string }>;
+  onPreviewPhoto?: (dataUrl: string) => void;
 }
 
 const readInitialReportDraft = () => {
@@ -32,6 +33,7 @@ const readInitialReportDraft = () => {
 export const ReportMisuseSection: React.FC<ReportMisuseSectionProps> = ({
   constituencies,
   onSubmitReport,
+  onPreviewPhoto,
 }) => {
   const initialDraft = readInitialReportDraft();
   const [reportConst, setReportConst] = useState<string>(
@@ -49,9 +51,9 @@ export const ReportMisuseSection: React.FC<ReportMisuseSectionProps> = ({
   const [reportPhoto, setReportPhoto] = useState<string | null>(initialDraft?.reportPhoto || null);
   const [reportPhotoError, setReportPhotoError] = useState('');
   const [uploadingReportPhoto, setUploadingReportPhoto] = useState(false);
+  const [localPreviewOpen, setLocalPreviewOpen] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [reportFeedback, setReportFeedback] = useState('');
-  const reportFileInputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
     if (!reportConst && constituencies.length > 0) {
@@ -158,38 +160,42 @@ export const ReportMisuseSection: React.FC<ReportMisuseSectionProps> = ({
     }
   };
 
+  const inputClass =
+    'w-full px-3.5 py-2.5 bg-white border border-bo rounded-lg text-sm text-ink focus:outline-none focus:border-red-600 transition-colors';
+
   return (
-    <div className="grid grid-cols-1 md:grid-cols-12 gap-6 items-start">
-      <div className="md:col-span-8 bg-white border border-bo rounded-2xl p-5 shadow-sm space-y-4">
-        <div className="border-b border-bo pb-3">
-          <h3 className="font-serif font-bold text-lg text-red-700 flex items-center gap-2">
-            <Shield className="w-5 h-5 text-red-600" /> Secure Whistleblowing System
+    <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+      <div className="lg:col-span-8 bg-white border border-bo rounded-xl p-6 space-y-5">
+        <div className="border-b border-bo pb-4">
+          <h3 className="font-serif font-bold text-lg text-ink flex items-center gap-2">
+            <Shield className="w-5 h-5 text-red-700" />
+            <span>Secure Whistleblowing System</span>
           </h3>
           <p className="text-xs text-mu mt-1">
-            Submit suspected CDF misallocations, ghost contractors, and tender irregularities. Reports are sent securely.
+            Submit suspected CDF misallocations, ghost contractors, and tender irregularities directly to oversight officers.
           </p>
         </div>
 
         <form onSubmit={handleSubmit} className="space-y-4">
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-            <div className="space-y-1">
-              <label className="text-xs text-mu font-semibold block">Target Constituency *</label>
+            <div className="space-y-1.5">
+              <label className="text-xs text-ink font-medium block">Target Constituency *</label>
               <select
                 value={reportConst}
                 onChange={(e) => setReportConst(e.target.value)}
-                className="w-full px-3 py-2 border border-bo rounded-xl text-sm focus:outline-none focus:border-red-500"
+                className={inputClass}
               >
                 {constituencies.map((c) => (
                   <option key={`${c.name}-${c.province}`} value={c.name}>{c.name}</option>
                 ))}
               </select>
             </div>
-            <div className="space-y-1">
-              <label className="text-xs text-mu font-semibold block">Issue Classification *</label>
+            <div className="space-y-1.5">
+              <label className="text-xs text-ink font-medium block">Issue Classification *</label>
               <select
                 value={reportType}
                 onChange={(e) => setReportType(e.target.value)}
-                className="w-full px-3 py-2 border border-bo rounded-xl text-sm focus:outline-none focus:border-red-500"
+                className={inputClass}
               >
                 <option>Project not started (funds released)</option>
                 <option>Project abandoned mid-construction</option>
@@ -204,117 +210,130 @@ export const ReportMisuseSection: React.FC<ReportMisuseSectionProps> = ({
           </div>
 
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-            <div className="space-y-1">
-              <label className="text-xs text-mu font-semibold block">Project Name (if known)</label>
+            <div className="space-y-1.5">
+              <label className="text-xs text-ink font-medium block">Project Name (if known)</label>
               <input
                 type="text"
                 placeholder="e.g. Matero Clinic Repair"
                 value={reportProj}
                 onChange={(e) => setReportProj(e.target.value)}
-                className="w-full px-3.5 py-2 border border-bo rounded-xl text-sm focus:outline-none focus:border-red-500"
+                className={inputClass}
               />
             </div>
-            <div className="space-y-1">
-              <label className="text-xs text-mu font-semibold block">Estimated Damaged Funds (ZMW)</label>
+            <div className="space-y-1.5">
+              <label className="text-xs text-ink font-medium block">Estimated Damaged Funds (ZMW)</label>
               <input
                 type="number"
                 min={0}
                 placeholder="e.g. 500000"
                 value={reportAmount}
                 onChange={(e) => setReportAmount(e.target.value)}
-                className="w-full px-3.5 py-2 border border-bo rounded-xl text-sm focus:outline-none focus:border-red-500"
+                className={inputClass}
               />
             </div>
           </div>
 
-          <div className="space-y-1">
-            <label className="text-xs text-mu font-semibold block">Incident Description (Be Specific) *</label>
+          <div className="space-y-1.5">
+            <label className="text-xs text-ink font-medium block">Incident Description (Be Specific) *</label>
             <textarea
               rows={4}
-              placeholder="State what you witnessed. Include dates, company names, specific site remarks..."
+              placeholder="State what you witnessed. Include dates, company names, and specific site remarks..."
               value={reportDesc}
               onChange={(e) => setReportDesc(e.target.value)}
-              className="w-full px-3.5 py-2 border border-bo rounded-xl text-sm focus:outline-none focus:border-red-500 resize-none"
+              className={`${inputClass} resize-none`}
             />
           </div>
 
-          <div className="space-y-1.5">
-            <span className="text-xs text-mu font-semibold block">📸 Attach Evidence Photo (optional)</span>
+          <div className="space-y-2">
+            <span className="text-xs text-ink font-medium block">Attach Evidence Photo (optional)</span>
             <div className="flex flex-wrap items-center gap-3">
-              <button
-                type="button"
-                disabled={uploadingReportPhoto}
-                onClick={(ev) => {
-                  ev.preventDefault();
-                  ev.stopPropagation();
-                  reportFileInputRef.current?.click();
-                }}
-                className="inline-flex items-center gap-1.5 bg-red-50 hover:bg-red-100 disabled:opacity-60 border border-red-200 text-red-700 font-semibold text-xs px-3.5 py-2 rounded-xl cursor-pointer transition-colors"
+              <label
+                htmlFor="report-evidence-upload"
+                aria-disabled={uploadingReportPhoto}
+                className={`inline-flex items-center gap-2 bg-slate-50 hover:bg-slate-100 border border-bo text-ink font-medium text-xs px-4 py-2 rounded-lg cursor-pointer transition-colors ${
+                  uploadingReportPhoto ? 'opacity-60 pointer-events-none' : ''
+                }`}
               >
-                <span>{uploadingReportPhoto ? 'Compressing photo...' : 'Choose Photo / Camera'}</span>
-              </button>
-              <span className="text-[11px] text-mu">
+                <Camera className="w-4 h-4 text-red-700" />
+                <span>{uploadingReportPhoto ? 'Compressing photo...' : 'Choose Photo or Camera'}</span>
+              </label>
+              <span className="text-xs text-mu">
                 Auto-compressed cleanly without reloading the page.
               </span>
             </div>
             {reportPhotoError && (
-              <p className="text-[11px] text-red-600">{reportPhotoError}</p>
+              <p className="text-xs text-red-700">{reportPhotoError}</p>
             )}
             {reportPhoto && (
               <div className="relative inline-block mt-2">
-                <img src={reportPhoto} alt="Evidence preview" className="h-28 rounded-lg border border-bo object-cover" />
                 <button
                   type="button"
-                  onClick={() => { setReportPhoto(null); setReportPhotoError(''); }}
-                  className="absolute -top-2 -right-2 bg-red-600 hover:bg-red-700 text-white rounded-full w-5 h-5 flex items-center justify-center text-[10px] cursor-pointer"
+                  onClick={() => {
+                    if (onPreviewPhoto) {
+                      onPreviewPhoto(reportPhoto);
+                    } else {
+                      setLocalPreviewOpen(true);
+                    }
+                  }}
+                  className="group relative block rounded-lg overflow-hidden border border-bo hover:border-red-600 cursor-pointer transition-colors"
+                  title="Click to open full image"
+                >
+                  <img src={reportPhoto} alt="Evidence preview" className="h-28 w-auto max-w-[220px] object-cover" />
+                  <span className="absolute bottom-1.5 left-1.5 bg-black/70 text-white text-[10px] font-semibold px-2 py-0.5 rounded-md inline-flex items-center gap-1">
+                    <Eye className="w-3 h-3" /> Open
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => { setReportPhoto(null); setReportPhotoError(''); setLocalPreviewOpen(false); }}
+                  className="absolute -top-2 -right-2 bg-red-700 hover:bg-red-800 text-white rounded-full w-6 h-6 flex items-center justify-center cursor-pointer shadow-sm"
                   aria-label="Remove photo"
                 >
-                  ✕
+                  <X className="w-3.5 h-3.5" />
                 </button>
               </div>
             )}
           </div>
 
-          <div className="space-y-1">
-            <label className="text-xs text-mu font-semibold block">Optional Contact Details (Stay Blank for Anonymous)</label>
-            <input
-              type="text"
-              placeholder="e.g. 097xxxxxxx (Fully anonymous if empty)"
-              value={reportContact}
-              onChange={(e) => setReportContact(e.target.value)}
-              className="w-full px-3.5 py-2 border border-bo rounded-xl text-sm focus:outline-none focus:border-red-500"
-            />
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+            <div className="space-y-1.5">
+              <label className="text-xs text-ink font-medium block">Optional Contact Details (Blank for Anonymous)</label>
+              <input
+                type="text"
+                placeholder="e.g. 097xxxxxxx"
+                value={reportContact}
+                onChange={(e) => setReportContact(e.target.value)}
+                className={inputClass}
+              />
+            </div>
+
+            <div className="space-y-1.5">
+              <label className="text-xs text-ink font-medium block">
+                Email Address <span className="text-mu font-normal">(optional outcome alerts)</span>
+              </label>
+              <input
+                type="email"
+                inputMode="email"
+                autoCapitalize="none"
+                autoCorrect="off"
+                spellCheck={false}
+                placeholder="e.g. yourname@gmail.com"
+                value={reportEmail}
+                onChange={(e) => setReportEmail(e.target.value)}
+                className={inputClass}
+              />
+            </div>
           </div>
 
-          <div className="space-y-1">
-            <label className="text-xs text-mu font-semibold block">
-              Email Address <span className="text-red-600 font-bold">(optional — so admin can notify you of the outcome)</span>
-            </label>
-            <input
-              type="email"
-              inputMode="email"
-              autoCapitalize="none"
-              autoCorrect="off"
-              spellCheck={false}
-              placeholder="e.g. yourname@gmail.com — leave blank to stay fully anonymous"
-              value={reportEmail}
-              onChange={(e) => setReportEmail(e.target.value)}
-              className="w-full px-3.5 py-2 border border-bo rounded-xl text-sm focus:outline-none focus:border-red-500"
-            />
-            <p className="text-[10px] text-mu">
-              When the admin updates your report status (Under Review, Escalated to ACC, Closed), you will receive an email notification at this address.
-            </p>
-          </div>
-
-          <div className="flex items-center gap-2 pt-2">
+          <div className="flex items-center gap-2.5 pt-1">
             <input
               type="checkbox"
               id="flagAcc"
               checked={reportAcc}
               onChange={(e) => setReportAcc(e.target.checked)}
-              className="w-4 h-4 rounded text-red-600 focus:ring-red-500 cursor-pointer"
+              className="w-4 h-4 rounded accent-red-700 cursor-pointer"
             />
-            <label htmlFor="flagAcc" className="text-xs font-semibold text-mu select-none cursor-pointer">
+            <label htmlFor="flagAcc" className="text-xs font-medium text-ink select-none cursor-pointer">
               Simultaneously flag report directly to Anti-Corruption Commission (ACC)
             </label>
           </div>
@@ -322,15 +341,18 @@ export const ReportMisuseSection: React.FC<ReportMisuseSectionProps> = ({
           <button
             type="submit"
             disabled={submitting || uploadingReportPhoto}
-            className="w-full bg-red-700 hover:bg-red-600 disabled:opacity-60 text-white font-medium text-sm rounded-xl py-3 shadow transition-colors cursor-pointer"
+            className="w-full bg-red-700 hover:bg-red-800 disabled:opacity-60 text-white font-semibold text-sm rounded-lg py-2.5 px-4 transition-colors cursor-pointer inline-flex items-center justify-center gap-2"
           >
-            {submitting ? 'Encrypting & Dispatching...' : 'Submit Encrypted Misuse Report 🔒'}
+            <Lock className="w-4 h-4" />
+            <span>{submitting ? 'Encrypting & Dispatching...' : 'Submit Encrypted Misuse Report'}</span>
           </button>
 
           {reportFeedback && (
             <div
-              className={`p-4 rounded-xl text-xs font-medium ${
-                reportFeedback.startsWith('✅') ? 'bg-green-50 text-green-800' : 'bg-red-50 text-red-800'
+              className={`p-3.5 rounded-lg border text-xs font-medium ${
+                reportFeedback.startsWith('✅')
+                  ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
+                  : 'bg-red-50 border-red-200 text-red-900'
               }`}
             >
               {reportFeedback}
@@ -340,23 +362,74 @@ export const ReportMisuseSection: React.FC<ReportMisuseSectionProps> = ({
 
         {/* Kept strictly outside <form> to avoid browser form reset / submit quirks */}
         <input
-          ref={reportFileInputRef}
+          id="report-evidence-upload"
           type="file"
           accept="image/*"
+          disabled={uploadingReportPhoto}
           onChange={handleReportPhotoChange}
-          className="hidden"
+          className="sr-only"
           aria-label="Attach evidence photo"
         />
+
+        {localPreviewOpen && reportPhoto && (() => {
+          const resolved = resolvePreviewBlobUrl(reportPhoto, 'image/jpeg');
+          return (
+            <div
+              className="fixed inset-0 bg-black/85 z-[60] flex items-center justify-center p-4"
+              onClick={() => setLocalPreviewOpen(false)}
+              role="dialog"
+              aria-modal="true"
+              aria-label="Evidence image preview"
+            >
+              <div
+                className="bg-white rounded-2xl max-w-3xl w-full overflow-hidden shadow-2xl"
+                onClick={(e) => e.stopPropagation()}
+              >
+                <div className="px-4 py-3 bg-slate-900 text-white flex items-center justify-between">
+                  <span className="text-xs font-semibold">Evidence Photo</span>
+                  <div className="flex items-center gap-2">
+                    <a
+                      href={resolved.url}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="text-[11px] bg-white/15 hover:bg-white/25 px-2.5 py-1 rounded-lg font-medium"
+                    >
+                      Open Full Size
+                    </a>
+                    <button
+                      type="button"
+                      onClick={() => setLocalPreviewOpen(false)}
+                      className="text-white/80 hover:text-white cursor-pointer"
+                      aria-label="Close photo preview"
+                    >
+                      <X className="w-5 h-5" />
+                    </button>
+                  </div>
+                </div>
+                <div className="p-4 bg-slate-100 flex items-center justify-center max-h-[78vh] overflow-auto">
+                  <img src={reportPhoto} alt="Evidence full preview" className="max-w-full max-h-[70vh] rounded-lg object-contain shadow" />
+                </div>
+              </div>
+            </div>
+          );
+        })()}
       </div>
 
-      <div className="md:col-span-4 space-y-4">
-        <div className="bg-white border border-bo rounded-2xl p-4 shadow-sm space-y-3">
-          <h4 className="font-serif font-bold text-sm text-ink">💡 Whistleblowing Guarantee</h4>
+      <aside className="lg:col-span-4 space-y-4">
+        <div className="bg-white border border-bo rounded-xl p-5 space-y-3">
+          <h4 className="font-serif font-bold text-sm text-ink flex items-center gap-2">
+            <ShieldCheck className="w-4 h-4 text-forest" />
+            <span>Whistleblowing Protection</span>
+          </h4>
           <p className="text-xs text-mu leading-relaxed">
-            This tracker ensures that all submissions are stored securely in Firestore. Leaving personal details blank guarantees full anonymity.
+            All submissions are encrypted in transit and stored securely in the oversight ledger. Leaving phone and email fields blank guarantees full reporter anonymity.
           </p>
+          <div className="border-t border-bo pt-3 text-xs text-mu space-y-1">
+            <div className="font-medium text-ink">ACC Toll-Free Hotline</div>
+            <div className="font-mono text-ink">0800 302 302 · SMS 4747</div>
+          </div>
         </div>
-      </div>
+      </aside>
     </div>
   );
 };

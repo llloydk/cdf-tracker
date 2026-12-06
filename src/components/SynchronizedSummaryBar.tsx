@@ -2,6 +2,25 @@ import React from 'react';
 import { DashboardSummary } from '../lib/cdfCalculations';
 import { zmw } from '../utils';
 
+export interface SynchronizedSummaryLabels {
+  showingFiltered?: string;
+  scopeText?: string;
+  cdfAllocation?: string;
+  constituencyUnit?: string;
+  projectBudgets?: string;
+  totalProjectsCount?: string;
+  totalDisbursed?: string;
+  pctOfBudgets?: string;
+  allocationRemaining?: string;
+  pctAllocUsed?: string;
+  transparencyAvg?: string;
+  projConstAvg?: string;
+  completeOngoing?: string;
+  stalledOversight?: string;
+  stalledPlanned?: string;
+  reportsReqs?: string;
+}
+
 interface SynchronizedSummaryBarProps {
   summary: DashboardSummary;
   title: string;
@@ -9,6 +28,7 @@ interface SynchronizedSummaryBarProps {
   constScope?: string | null;
   filteredProjectsCount?: number;
   testId?: string;
+  labels?: SynchronizedSummaryLabels;
 }
 
 export const SynchronizedSummaryBar: React.FC<SynchronizedSummaryBarProps> = ({
@@ -18,95 +38,99 @@ export const SynchronizedSummaryBar: React.FC<SynchronizedSummaryBarProps> = ({
   constScope,
   filteredProjectsCount,
   testId,
+  labels,
 }) => {
   const showFilterNote =
     typeof filteredProjectsCount === 'number' && filteredProjectsCount !== summary.projectsCount;
 
   return (
-    <div
+    <section
       data-testid={testId}
-      className="bg-white border border-bo rounded-2xl p-4 sm:p-5 shadow-sm space-y-3"
+      className="bg-white border border-bo rounded-xl overflow-hidden animate-card-rise"
     >
-      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-bo/60 pb-2.5">
-        <div>
-          <h3 className="font-serif font-bold text-sm text-ink">{title}</h3>
-          {subtitle && <p className="text-[11px] text-mu mt-0.5">{subtitle}</p>}
+      <div className="px-5 py-3.5 border-b border-bo flex flex-wrap items-baseline justify-between gap-3">
+        <div className="min-w-0">
+          <h3 className="font-serif font-bold text-base text-ink leading-snug">{title}</h3>
+          {subtitle && <p className="text-xs text-mu mt-0.5">{subtitle}</p>}
         </div>
-        <div className="flex flex-wrap items-center gap-2 text-[11px]">
+        <div className="flex flex-wrap items-center gap-2 text-xs text-mu tabular-nums">
           {showFilterNote && (
-            <span className="font-semibold text-indigo-700 bg-indigo-50 border border-indigo-200 px-2.5 py-0.5 rounded-md tabular-nums">
-              Showing {filteredProjectsCount} of {summary.projectsCount} projects
-            </span>
+            <>
+              <span className="font-semibold text-forest">
+                {labels?.showingFiltered ?? `Showing ${filteredProjectsCount} of ${summary.projectsCount} projects`}
+              </span>
+              <span aria-hidden="true">·</span>
+            </>
           )}
-          <span className="font-semibold text-slate-700 bg-slate-100 border border-slate-200 px-2.5 py-0.5 rounded-md tabular-nums">
-            {constScope
+          <span className="font-medium text-slate-700">
+            {labels?.scopeText ?? (constScope
               ? `${constScope} Scope (${summary.constituenciesCount} constituency)`
-              : `National Live Registry (${summary.constituenciesCount} constituencies)`}
+              : `National Live Registry (${summary.constituenciesCount} constituencies)`)}
           </span>
         </div>
       </div>
 
-      <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2.5">
-        <div className="bg-slate-50 border border-bo/70 rounded-xl p-3">
-          <span className="text-[10px] font-semibold text-mu uppercase block">CDF Allocation</span>
-          <strong className="font-serif font-extrabold text-sm text-forest block mt-0.5 tabular-nums">
+      <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 divide-y sm:divide-y-0 sm:divide-x divide-bo">
+        <div className="p-4 space-y-1 transition-colors duration-150 hover:bg-slate-50/75">
+          <span className="text-[11px] font-medium text-mu block">{labels?.cdfAllocation ?? 'CDF Allocation'}</span>
+          <strong className="font-mono font-semibold text-base text-ink block tabular-nums">
             {zmw(summary.totalConstituencyAllocation)}
           </strong>
-          <span className="text-[10px] text-mu block mt-0.5 tabular-nums">
-            {summary.constituenciesCount} {summary.constituenciesCount === 1 ? 'constituency' : 'constituencies'}
+          <span className="text-[11px] text-mu block tabular-nums">
+            {labels?.constituencyUnit ?? `${summary.constituenciesCount} ${summary.constituenciesCount === 1 ? 'constituency' : 'constituencies'}`}
           </span>
         </div>
 
-        <div className="bg-blue-50/50 border border-blue-100 rounded-xl p-3">
-          <span className="text-[10px] font-semibold text-mu uppercase block">Project Budgets</span>
-          <strong className="font-serif font-extrabold text-sm text-blue-800 block mt-0.5 tabular-nums">
+        <div className="p-4 space-y-1 transition-colors duration-150 hover:bg-slate-50/75">
+          <span className="text-[11px] font-medium text-mu block">{labels?.projectBudgets ?? 'Project Budgets'}</span>
+          <strong className="font-mono font-semibold text-base text-ink block tabular-nums">
             {zmw(summary.totalProjectBudget)}
           </strong>
-          <span className="text-[10px] text-mu block mt-0.5 tabular-nums">
-            {summary.projectsCount} total projects
+          <span className="text-[11px] text-mu block tabular-nums">
+            {labels?.totalProjectsCount ?? `${summary.projectsCount} total projects`}
           </span>
         </div>
 
-        <div className="bg-emerald-50/50 border border-emerald-100 rounded-xl p-3">
-          <span className="text-[10px] font-semibold text-mu uppercase block">Total Disbursed</span>
-          <strong className="font-serif font-extrabold text-sm text-emerald-700 block mt-0.5 tabular-nums">
+        <div className="p-4 space-y-1 transition-colors duration-150 hover:bg-slate-50/75">
+          <span className="text-[11px] font-medium text-mu block">{labels?.totalDisbursed ?? 'Total Disbursed'}</span>
+          <strong className="font-mono font-semibold text-base text-emerald-700 block tabular-nums">
             {zmw(summary.totalDisbursed)}
           </strong>
-          <span className="text-[10px] text-emerald-800/80 block mt-0.5 tabular-nums">
-            {summary.disbursementRatioPct.toFixed(1)}% of project budgets
+          <span className="text-[11px] text-mu block tabular-nums">
+            {labels?.pctOfBudgets ?? `${summary.disbursementRatioPct.toFixed(1)}% of project budgets`}
           </span>
         </div>
 
-        <div className="bg-amber-50/60 border border-amber-200/80 rounded-xl p-3">
-          <span className="text-[10px] font-semibold text-mu uppercase block">Allocation Remaining</span>
-          <strong className="font-serif font-extrabold text-sm text-amber-800 block mt-0.5 tabular-nums">
+        <div className="p-4 space-y-1 transition-colors duration-150 hover:bg-slate-50/75">
+          <span className="text-[11px] font-medium text-mu block">{labels?.allocationRemaining ?? 'Allocation Remaining'}</span>
+          <strong className="font-mono font-semibold text-base text-amber-700 block tabular-nums">
             {zmw(summary.totalAllocationRemaining)}
           </strong>
-          <span className="text-[10px] text-mu block mt-0.5 tabular-nums">
-            {summary.allocationUtilizationPct.toFixed(1)}% allocation used
+          <span className="text-[11px] text-mu block tabular-nums">
+            {labels?.pctAllocUsed ?? `${summary.allocationUtilizationPct.toFixed(1)}% allocation used`}
           </span>
         </div>
 
-        <div className="bg-indigo-50/50 border border-indigo-100 rounded-xl p-3">
-          <span className="text-[10px] font-semibold text-mu uppercase block">Transparency Avg</span>
-          <strong className="font-serif font-extrabold text-sm text-indigo-800 block mt-0.5 tabular-nums">
-            {summary.avgProjectTransparencyPct}% Proj · {summary.avgConstituencyTransparencyPct}% Const
+        <div className="p-4 space-y-1 transition-colors duration-150 hover:bg-slate-50/75">
+          <span className="text-[11px] font-medium text-mu block">{labels?.transparencyAvg ?? 'Transparency Avg'}</span>
+          <strong className="font-mono font-semibold text-base text-ink block tabular-nums">
+            {labels?.projConstAvg ?? `${summary.avgProjectTransparencyPct}% Proj · ${summary.avgConstituencyTransparencyPct}% Const`}
           </strong>
-          <span className="text-[10px] text-mu block mt-0.5 tabular-nums">
-            {summary.completeCount} complete · {summary.ongoingCount} ongoing
+          <span className="text-[11px] text-mu block tabular-nums">
+            {labels?.completeOngoing ?? `${summary.completeCount} complete · ${summary.ongoingCount} ongoing`}
           </span>
         </div>
 
-        <div className="bg-red-50/50 border border-red-100 rounded-xl p-3">
-          <span className="text-[10px] font-semibold text-mu uppercase block">Stalled &amp; Oversight</span>
-          <strong className="font-serif font-extrabold text-sm text-red-700 block mt-0.5 tabular-nums">
-            {summary.stalledCount} Stalled · {summary.plannedCount} Planned
+        <div className="p-4 space-y-1 transition-colors duration-150 hover:bg-slate-50/75">
+          <span className="text-[11px] font-medium text-mu block">{labels?.stalledOversight ?? 'Stalled & Oversight'}</span>
+          <strong className="font-mono font-semibold text-base text-red-700 block tabular-nums">
+            {labels?.stalledPlanned ?? `${summary.stalledCount} Stalled · ${summary.plannedCount} Planned`}
           </strong>
-          <span className="text-[10px] text-mu block mt-0.5 tabular-nums">
-            {summary.reportsCount} reports ({summary.accReportsCount} ACC) · {summary.requestsCount} reqs
+          <span className="text-[11px] text-mu block tabular-nums">
+            {labels?.reportsReqs ?? `${summary.reportsCount} reports (${summary.accReportsCount} ACC) · ${summary.requestsCount} reqs`}
           </span>
         </div>
       </div>
-    </div>
+    </section>
   );
 };

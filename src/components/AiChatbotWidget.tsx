@@ -1,4 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
+import { AnimatePresence, motion } from 'motion/react';
 import {
   Bot,
   Check,
@@ -170,25 +171,38 @@ export const AiChatbotWidget: React.FC<AiChatbotWidgetProps> = ({
         offsetAboveCompareBar && !open ? 'bottom-24 md:bottom-6' : 'bottom-6'
       }`}
     >
-      {!open ? (
-        <button
-          type="button"
-          data-testid="chatbot-open-btn"
-          onClick={() => onToggleOpen(true)}
-          className="bg-forest hover:bg-leaf text-white rounded-full px-4 py-3.5 shadow-xl flex items-center gap-2 cursor-pointer transition-transform hover:scale-105 border border-emerald-700/40"
-          title="Ask CDF Intelligent Advisor"
-          aria-label="Open CDF Intelligent Advisor"
-        >
-          <Bot className="w-5 h-5" />
-          <span className="text-xs font-semibold hidden sm:inline">CDF AI Advisor</span>
-        </button>
-      ) : (
-        <div
-          data-testid="chatbot-panel"
-          className={`${
-            expanded ? 'w-[92vw] sm:w-[480px] h-[600px]' : 'w-80 sm:w-96 h-[500px]'
-          } max-h-[85vh] bg-white border border-bo rounded-2xl shadow-2xl overflow-hidden flex flex-col transition-all`}
-        >
+      <AnimatePresence mode="wait" initial={false}>
+        {!open ? (
+          <motion.button
+            key="chatbot-launcher"
+            type="button"
+            data-testid="chatbot-open-btn"
+            onClick={() => onToggleOpen(true)}
+            initial={{ opacity: 0, scale: 0.9, y: 8 }}
+            animate={{ opacity: 1, scale: 1, y: 0 }}
+            exit={{ opacity: 0, scale: 0.9, y: 8 }}
+            transition={{ duration: 0.18, ease: [0.22, 1, 0.36, 1] }}
+            whileHover={{ scale: 1.04 }}
+            whileTap={{ scale: 0.97 }}
+            className="bg-forest hover:bg-leaf text-white rounded-full px-4 py-3.5 shadow-xl flex items-center gap-2 cursor-pointer transition-colors border border-emerald-700/40"
+            title="Ask CDF Intelligent Advisor"
+            aria-label="Open CDF Intelligent Advisor"
+          >
+            <Bot className="w-5 h-5" />
+            <span className="text-xs font-semibold hidden sm:inline">CDF AI Advisor</span>
+          </motion.button>
+        ) : (
+          <motion.div
+            key="chatbot-window"
+            data-testid="chatbot-panel"
+            initial={{ opacity: 0, scale: 0.95, y: 12 }}
+            animate={{ opacity: 1, scale: 1, y: 0 }}
+            exit={{ opacity: 0, scale: 0.95, y: 12 }}
+            transition={{ duration: 0.2, ease: [0.22, 1, 0.36, 1] }}
+            className={`${
+              expanded ? 'w-[92vw] sm:w-[480px] h-[600px]' : 'w-80 sm:w-96 h-[500px]'
+            } max-h-[85vh] bg-white border border-bo rounded-2xl shadow-2xl overflow-hidden flex flex-col origin-bottom-right transition-[width,height] duration-200`}
+          >
           {/* Header */}
           <div className="bg-slate-900 text-white px-4 py-3 flex items-center justify-between border-b border-slate-800 shrink-0">
             <div className="flex items-center gap-2.5 min-w-0">
@@ -340,8 +354,9 @@ export const AiChatbotWidget: React.FC<AiChatbotWidgetProps> = ({
               <span>Send</span>
             </button>
           </form>
-        </div>
-      )}
+          </motion.div>
+        )}
+      </AnimatePresence>
     </div>
   );
 };
