@@ -321,6 +321,8 @@ export function getApplicationCategoryColor(category: Application['category']): 
   switch (category) {
     case 'Grant':
       return '#4f46e5'; // indigo-600
+    case 'Empowerment Loan':
+      return '#7c3aed'; // violet-600
     case 'Bursary':
       return '#0ea5e9'; // sky-500
     case 'Agricultural Support':

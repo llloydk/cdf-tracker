@@ -54,13 +54,16 @@ import {
   Paperclip,
   Upload,
   Languages,
+  Building2,
+  Bell,
+  Scale,
 } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 
 import { db, handleFirestoreError, OperationType } from './lib/firebase';
-import { seedDatabase, DEF_PROJECTS } from './lib/dbSeeder';
+import { seedDatabase, DEF_PROJECTS, enrichSeededProjectsWithContractors } from './lib/dbSeeder';
 import { ALL_CONSTITUENCIES, ALL_CONSTITUENCIES_ENRICHED, ConstituencyInfo } from './constituencies';
-import { Project, Report, ProjectRequest, PaymentMethod, CitizenAccount, SystemUser, Application, LiveUpdate, Announcement, AnnouncementAttachment, RequestComment, ExpenditureAttachment } from './types';
+import { Project, Report, ProjectRequest, PaymentMethod, CitizenAccount, SystemUser, Application, LiveUpdate, Announcement, AnnouncementAttachment, RequestComment, ExpenditureAttachment, WdcCommittee, AppraisalRecord, ContractIpcRecord, CashbookVoucherRecord, SupportFundTrackerRecord, LoanRepaymentInstallment, IcdfmisSupplierAccount, IcdfmisRequisitionRecord, IcdfmisBursaryScheduleRecord, IcdfmisProcessWorkflowRecord } from './types';
 import { zmw, sClass, sLabel, hashPassword, expCSV } from './utils';
 import { sendOtpEmail, sendDecisionEmail } from './lib/emailService';
 import { sendDecisionSms } from './lib/smsService';
@@ -114,6 +117,65 @@ import { resolvePreviewBlobUrl, uploadFileAttachment } from './lib/imageUtils';
 import { AnalyticsAiStudio } from './components/AnalyticsAiStudio';
 import { AiChatbotWidget, ChatMessage } from './components/AiChatbotWidget';
 import { TypedHeroHeadline } from './components/TypedHeroHeadline';
+import { ContractorScorecardPanel } from './components/ContractorScorecardPanel';
+import { OfflineBandwidthToolbar, useOnlineStatus } from './components/PwaControls';
+import { CaseStatusTrackerCard } from './components/CaseStatusTrackerCard';
+import { ConstituencyReportCardModal } from './components/ConstituencyReportCardModal';
+import { WatchlistModal } from './components/WatchlistModal';
+import {
+  IcdfmisCashbookVouchersPanel,
+  IcdfmisContractsIpcPanel,
+  IcdfmisSepDataQueriesPanel,
+  IcdfmisWdcAppraisalsPanel,
+} from './components/IcdfmisAdminModules';
+import { SupportFundTrackerPanel } from './components/SupportFundTrackerPanel';
+import {
+  IcdfmisBursarySchedulesPanel,
+  IcdfmisProcessWorkflowPanel,
+  IcdfmisRequisitionsSuppliersPanel,
+} from './components/IcdfmisExtendedAdminModules';
+import {
+  buildDefaultAppraisals,
+  buildDefaultContractsFromProjects,
+  buildDefaultWdcCommittees,
+  filterIcdfmisByScope,
+} from './lib/icdfmisEngine';
+import {
+  buildDefaultBursarySchedules,
+  buildDefaultProcessWorkflows,
+  buildDefaultRequisitions,
+  buildDefaultSuppliers,
+  buildMergedSupportTrackers,
+} from './lib/icdfmisTrackingEngine';
+import { inferDistrictForConstituency } from './lib/icdfmisData';
+import { compileContractorScorecards } from './lib/contractorScorecard';
+import { computeStatutoryCompliance } from './lib/statutoryCompliance';
+import { ConstituencyReportCardInput } from './lib/reportCardGenerator';
+import {
+  loadRecentSubmissionRefs,
+  RecentSubmissionRef,
+  saveRecentSubmissionRef,
+} from './lib/statusTracker';
+import {
+  CommunityWatchlist,
+  loadProjectVerifications,
+  loadWatchlist,
+  ProjectVerificationsMap,
+  recordProjectSiteVerification,
+  toggleWatchedConstituency,
+  toggleWatchedProject,
+} from './lib/communityWatchlist';
+import {
+  enqueueOfflineSubmission,
+  getSavedLowBandwidthMode,
+  isNetworkOfflineError,
+  loadOfflineQueue,
+  loadOfflineSnapshotCache,
+  OfflineQueuedSubmission,
+  removeOfflineQueueItem,
+  saveLowBandwidthMode,
+  saveOfflineSnapshotCache,
+} from './lib/offlineQueue';
 import {
   ZAMBIAN_LANGUAGES,
   ZambianLanguageCode,
@@ -142,10 +204,10 @@ function cleanAuditText(text: string): string {
 
 export default function App() {
   // Navigation & Tabs (persisted in sessionStorage so mobile camera/picker tab reloads resume seamlessly)
-  const [activeTab, setActiveTab] = useState<'projects' | 'constituencies' | 'analytics' | 'report' | 'requests' | 'announcements' | 'support' | 'pricing' | 'admin'>(() => {
+  const [activeTab, setActiveTab] = useState<'projects' | 'constituencies' | 'contractors' | 'analytics' | 'report' | 'requests' | 'announcements' | 'support' | 'support_tracker' | 'pricing' | 'admin'>(() => {
     try {
       const saved = sessionStorage.getItem('cdf_active_tab');
-      if (saved && ['projects', 'constituencies', 'analytics', 'report', 'requests', 'announcements', 'support', 'pricing', 'admin'].includes(saved)) {
+      if (saved && ['projects', 'constituencies', 'contractors', 'analytics', 'report', 'requests', 'announcements', 'support', 'support_tracker', 'pricing', 'admin'].includes(saved)) {
         return saved as any;
       }
     } catch {}
@@ -187,10 +249,28 @@ export default function App() {
   const [reports, setReports] = useState<Report[]>([]);
   const [requests, setRequests] = useState<ProjectRequest[]>([]);
 
-  // Raw unfiltered stores — Firestore writes here
-  const [allProjects, setAllProjects] = useState<Project[]>(DEF_PROJECTS);
-  const [allReports, setAllReports] = useState<Report[]>([]);
-  const [allRequests, setAllRequests] = useState<ProjectRequest[]>([]);
+  // Offline PWA, Low-Bandwidth Mode, and Contractor Scorecard state
+  const isOnline = useOnlineStatus();
+  const [lowBandwidthMode, setLowBandwidthMode] = useState<boolean>(() => getSavedLowBandwidthMode());
+  const [offlineCachedAt, setOfflineCachedAt] = useState<string | undefined>(() => loadOfflineSnapshotCache()?.savedAt);
+  const [offlineQueue, setOfflineQueue] = useState<OfflineQueuedSubmission[]>(() => loadOfflineQueue());
+  const [syncingOfflineQueue, setSyncingOfflineQueue] = useState(false);
+  const [contractorFilterSearch, setContractorFilterSearch] = useState('');
+  const [watchlist, setWatchlist] = useState<CommunityWatchlist>(() => loadWatchlist());
+  const [recentSubmissionRefs, setRecentSubmissionRefs] = useState<RecentSubmissionRef[]>(() => loadRecentSubmissionRefs());
+  const [siteVerifications, setSiteVerifications] = useState<ProjectVerificationsMap>(() => loadProjectVerifications());
+  const [showWatchlistModal, setShowWatchlistModal] = useState(false);
+  const [reportCardTarget, setReportCardTarget] = useState<string | null>(null);
+
+  // Raw unfiltered stores — hydrate from offline snapshot cache when available before Firestore streams
+  const initialOfflineSnapshot = useMemo(() => loadOfflineSnapshotCache(), []);
+  const [allProjects, setAllProjects] = useState<Project[]>(() =>
+    initialOfflineSnapshot?.projects?.length
+      ? enrichSeededProjectsWithContractors(initialOfflineSnapshot.projects)
+      : DEF_PROJECTS
+  );
+  const [allReports, setAllReports] = useState<Report[]>(() => initialOfflineSnapshot?.reports || []);
+  const [allRequests, setAllRequests] = useState<ProjectRequest[]>(() => initialOfflineSnapshot?.requests || []);
   const [paymentMethods, setPaymentMethods] = useState<PaymentMethod[]>([]);
   const [dbConstituencies, setDbConstituencies] = useState<ConstituencyInfo[]>(ALL_CONSTITUENCIES_ENRICHED);
   const [flaggedProjectIds, setFlaggedProjectIds] = useState<Set<string>>(() => {
@@ -207,18 +287,18 @@ export default function App() {
   allProjectsRef.current = allProjects;
   const flaggedProjectIdsRef = useRef<Set<string>>(flaggedProjectIds);
   flaggedProjectIdsRef.current = flaggedProjectIds;
-  const [announcements, setAnnouncements] = useState<Announcement[]>([]);
+  const [announcements, setAnnouncements] = useState<Announcement[]>(() => initialOfflineSnapshot?.announcements || []);
 
   // Search & Filter State
   const [searchQuery, setSearchQuery] = useState('');
   const [filterProvince, setFilterProvince] = useState('');
   const [filterStatus, setFilterStatus] = useState('');
   const [filterSector, setFilterSector] = useState('');
-  const [showProjectsMap, setShowProjectsMap] = useState(true);
+  const [showProjectsMap, setShowProjectsMap] = useState<boolean>(() => !getSavedLowBandwidthMode());
   const [compareProjectIds, setCompareProjectIds] = useState<string[]>([]);
   const [showCompareModal, setShowCompareModal] = useState(false);
-  const [showSupportMap, setShowSupportMap] = useState(true);
-  const [supportMapCategoryFilter, setSupportMapCategoryFilter] = useState<'All' | 'Grant' | 'Bursary' | 'Agricultural Support'>('All');
+  const [showSupportMap, setShowSupportMap] = useState<boolean>(() => !getSavedLowBandwidthMode());
+  const [supportMapCategoryFilter, setSupportMapCategoryFilter] = useState<'All' | 'Grant' | 'Empowerment Loan' | 'Bursary' | 'Agricultural Support'>('All');
 
   // Home-tab Zambian language translation state (scoped strictly to Home tab)
   const { t, i18n } = useTranslation();
@@ -626,7 +706,7 @@ export default function App() {
   // Support Applications state variables
   const [applications, setApplications] = useState<Application[]>([]);
   const [allApplications, setAllApplications] = useState<Application[]>([]);
-  const [appCategory, setAppCategory] = useState<'Grant' | 'Bursary' | 'Agricultural Support'>('Grant');
+  const [appCategory, setAppCategory] = useState<'Grant' | 'Bursary' | 'Agricultural Support' | 'Empowerment Loan'>('Grant');
   const [appApplicantName, setAppApplicantName] = useState('');
   const [appNrc, setAppNrc] = useState('');
   const [appContact, setAppContact] = useState('');
@@ -636,6 +716,8 @@ export default function App() {
   const [appPurpose, setAppPurpose] = useState('');
   const [appBusinessName, setAppBusinessName] = useState('');
   const [appBusinessSector, setAppBusinessSector] = useState('Trading / Retail');
+  const [appLoanRepaymentMonths, setAppLoanRepaymentMonths] = useState('24 Months');
+  const [appLoanCollateral, setAppLoanCollateral] = useState('');
   const [appInstitution, setAppInstitution] = useState('');
   const [appLevelOfStudy, setAppLevelOfStudy] = useState('Secondary School');
   const [appGuardianName, setAppGuardianName] = useState('');
@@ -690,15 +772,26 @@ export default function App() {
   const [newProjStatus, setNewProjStatus] = useState<'planned' | 'ongoing' | 'stalled' | 'complete'>('planned');
 
   // Admin Sub-Tab
-  const [adminSubTab, setAdminSubTab] = useState<'projects' | 'requests' | 'reports' | 'flagged' | 'constituencies' | 'payments' | 'support' | 'logs' | 'announcements'>(() => {
+  const [adminSubTab, setAdminSubTab] = useState<'projects' | 'requests' | 'reports' | 'flagged' | 'constituencies' | 'payments' | 'support' | 'logs' | 'announcements' | 'wdc_appraisals' | 'contracts_ipc' | 'cashbook_vouchers' | 'sep_queries' | 'fund_loan_tracker' | 'requisitions_suppliers' | 'bursary_schedules' | 'process_workflow'>(() => {
     try {
       const saved = sessionStorage.getItem('cdf_admin_subtab');
-      if (saved && ['projects', 'requests', 'reports', 'flagged', 'constituencies', 'payments', 'support', 'logs', 'announcements'].includes(saved)) {
+      if (saved && ['projects', 'requests', 'reports', 'flagged', 'constituencies', 'payments', 'support', 'logs', 'announcements', 'wdc_appraisals', 'contracts_ipc', 'cashbook_vouchers', 'sep_queries', 'fund_loan_tracker', 'requisitions_suppliers', 'bursary_schedules', 'process_workflow'].includes(saved)) {
         return saved as any;
       }
     } catch {}
     return 'projects';
   });
+
+  // GRZ iCDFMIS Admin collections state
+  const [dbIcdfmisCommittees, setDbIcdfmisCommittees] = useState<WdcCommittee[]>([]);
+  const [dbIcdfmisAppraisals, setDbIcdfmisAppraisals] = useState<AppraisalRecord[]>([]);
+  const [dbIcdfmisContracts, setDbIcdfmisContracts] = useState<ContractIpcRecord[]>([]);
+  const [dbIcdfmisVouchers, setDbIcdfmisVouchers] = useState<CashbookVoucherRecord[]>([]);
+  const [dbIcdfmisSupportTrackers, setDbIcdfmisSupportTrackers] = useState<SupportFundTrackerRecord[]>([]);
+  const [dbIcdfmisSuppliers, setDbIcdfmisSuppliers] = useState<IcdfmisSupplierAccount[]>([]);
+  const [dbIcdfmisRequisitions, setDbIcdfmisRequisitions] = useState<IcdfmisRequisitionRecord[]>([]);
+  const [dbIcdfmisBursaries, setDbIcdfmisBursaries] = useState<IcdfmisBursaryScheduleRecord[]>([]);
+  const [dbIcdfmisWorkflows, setDbIcdfmisWorkflows] = useState<IcdfmisProcessWorkflowRecord[]>([]);
   const [adminProjSearch, setAdminProjSearch] = useState('');
   const [adminReqSearch, setAdminReqSearch] = useState('');
   const [adminReqStatusFilter, setAdminReqStatusFilter] = useState<'ALL' | 'Pending' | 'Under Review' | 'Approved' | 'Rejected'>('ALL');
@@ -769,23 +862,35 @@ export default function App() {
     const unsubscribeProjects = onSnapshot(collection(db, 'projects'), (snapshot) => {
       const items: Project[] = [];
       snapshot.forEach((doc) => { items.push(doc.data() as Project); });
+      const hydrated = enrichSeededProjectsWithContractors(items);
       // Always update — including when a project is deleted (length may become 0)
-      setAllProjects(items);
-    }, (error) => handleFirestoreError(error, OperationType.GET, 'projects'));
+      setAllProjects(hydrated);
+      if (saveOfflineSnapshotCache({ projects: hydrated })) {
+        setOfflineCachedAt(new Date().toISOString());
+      }
+    }, (error) => {
+      if (!isNetworkOfflineError(error)) handleFirestoreError(error, OperationType.GET, 'projects');
+    });
 
     // Listen to real-time updates for reports
     const unsubscribeReports = onSnapshot(collection(db, 'reports'), (snapshot) => {
       const items: Report[] = [];
       snapshot.forEach((doc) => { items.push(doc.data() as Report); });
       setAllReports(items);
-    }, (error) => handleFirestoreError(error, OperationType.GET, 'reports'));
+      saveOfflineSnapshotCache({ reports: items });
+    }, (error) => {
+      if (!isNetworkOfflineError(error)) handleFirestoreError(error, OperationType.GET, 'reports');
+    });
 
     // Listen to real-time updates for requests
     const unsubscribeRequests = onSnapshot(collection(db, 'requests'), (snapshot) => {
       const items: ProjectRequest[] = [];
       snapshot.forEach((doc) => { items.push(doc.data() as ProjectRequest); });
       setAllRequests(items);
-    }, (error) => handleFirestoreError(error, OperationType.GET, 'requests'));
+      saveOfflineSnapshotCache({ requests: items });
+    }, (error) => {
+      if (!isNetworkOfflineError(error)) handleFirestoreError(error, OperationType.GET, 'requests');
+    });
 
     // Listen to real-time updates for payment methods
     const unsubscribePayment = onSnapshot(collection(db, 'paymentMethods'), (snapshot) => {
@@ -794,7 +899,9 @@ export default function App() {
         items.push(doc.data() as PaymentMethod);
       });
       setPaymentMethods(items);
-    }, (error) => handleFirestoreError(error, OperationType.GET, 'paymentMethods'));
+    }, (error) => {
+      if (!isNetworkOfflineError(error)) handleFirestoreError(error, OperationType.GET, 'paymentMethods');
+    });
 
     // Listen to real-time updates for constituencies
     const unsubscribeConstituencies = onSnapshot(collection(db, 'constituencies'), (snapshot) => {
@@ -816,7 +923,9 @@ export default function App() {
       });
       // Always update — including edge cases where count may temporarily drop
       setDbConstituencies(items);
-    }, (error) => handleFirestoreError(error, OperationType.GET, 'constituencies'));
+    }, (error) => {
+      if (!isNetworkOfflineError(error)) handleFirestoreError(error, OperationType.GET, 'constituencies');
+    });
 
     // Listen to real-time updates for the public announcements board
     const unsubscribeAnnouncements = onSnapshot(collection(db, 'announcements'), (snapshot) => {
@@ -824,7 +933,10 @@ export default function App() {
       snapshot.forEach((doc) => { items.push(doc.data() as Announcement); });
       items.sort((a, b) => (b.date || '').localeCompare(a.date || ''));
       setAnnouncements(items);
-    }, (error) => handleFirestoreError(error, OperationType.GET, 'announcements'));
+      saveOfflineSnapshotCache({ announcements: items });
+    }, (error) => {
+      if (!isNetworkOfflineError(error)) handleFirestoreError(error, OperationType.GET, 'announcements');
+    });
 
     // Listen to real-time updates for support applications
     const unsubscribeApplications = onSnapshot(collection(db, 'applications'), (snapshot) => {
@@ -842,6 +954,81 @@ export default function App() {
       items.sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime());
       setLiveUpdates(items);
     }, (error) => handleFirestoreError(error, OperationType.GET, 'updates'));
+
+    // Listen to GRZ iCDFMIS collections (WDC Committees, Appraisals, Contracts/IPCs, Cashbook Vouchers)
+    const unsubscribeCommittees = onSnapshot(collection(db, 'icdfmis_committees'), (snapshot) => {
+      const items: WdcCommittee[] = [];
+      snapshot.forEach((d) => { items.push(d.data() as WdcCommittee); });
+      setDbIcdfmisCommittees(items);
+    }, (error) => {
+      if (!isNetworkOfflineError(error)) handleFirestoreError(error, OperationType.GET, 'icdfmis_committees');
+    });
+
+    const unsubscribeAppraisals = onSnapshot(collection(db, 'icdfmis_appraisals'), (snapshot) => {
+      const items: AppraisalRecord[] = [];
+      snapshot.forEach((d) => { items.push(d.data() as AppraisalRecord); });
+      setDbIcdfmisAppraisals(items);
+    }, (error) => {
+      if (!isNetworkOfflineError(error)) handleFirestoreError(error, OperationType.GET, 'icdfmis_appraisals');
+    });
+
+    const unsubscribeContracts = onSnapshot(collection(db, 'icdfmis_contracts'), (snapshot) => {
+      const items: ContractIpcRecord[] = [];
+      snapshot.forEach((d) => { items.push(d.data() as ContractIpcRecord); });
+      setDbIcdfmisContracts(items);
+    }, (error) => {
+      if (!isNetworkOfflineError(error)) handleFirestoreError(error, OperationType.GET, 'icdfmis_contracts');
+    });
+
+    const unsubscribeVouchers = onSnapshot(collection(db, 'icdfmis_vouchers'), (snapshot) => {
+      const items: CashbookVoucherRecord[] = [];
+      snapshot.forEach((d) => { items.push(d.data() as CashbookVoucherRecord); });
+      items.sort((a, b) => (b.date || '').localeCompare(a.date || ''));
+      setDbIcdfmisVouchers(items);
+    }, (error) => {
+      if (!isNetworkOfflineError(error)) handleFirestoreError(error, OperationType.GET, 'icdfmis_vouchers');
+    });
+
+    const unsubscribeSupportTrackers = onSnapshot(collection(db, 'icdfmis_support_trackers'), (snapshot) => {
+      const items: SupportFundTrackerRecord[] = [];
+      snapshot.forEach((d) => { items.push(d.data() as SupportFundTrackerRecord); });
+      setDbIcdfmisSupportTrackers(items);
+    }, (error) => {
+      if (!isNetworkOfflineError(error)) handleFirestoreError(error, OperationType.GET, 'icdfmis_support_trackers');
+    });
+
+    const unsubscribeSuppliers = onSnapshot(collection(db, 'icdfmis_suppliers'), (snapshot) => {
+      const items: IcdfmisSupplierAccount[] = [];
+      snapshot.forEach((d) => { items.push(d.data() as IcdfmisSupplierAccount); });
+      setDbIcdfmisSuppliers(items);
+    }, (error) => {
+      if (!isNetworkOfflineError(error)) handleFirestoreError(error, OperationType.GET, 'icdfmis_suppliers');
+    });
+
+    const unsubscribeRequisitions = onSnapshot(collection(db, 'icdfmis_requisitions'), (snapshot) => {
+      const items: IcdfmisRequisitionRecord[] = [];
+      snapshot.forEach((d) => { items.push(d.data() as IcdfmisRequisitionRecord); });
+      items.sort((a, b) => (b.date || '').localeCompare(a.date || ''));
+      setDbIcdfmisRequisitions(items);
+    }, (error) => {
+      if (!isNetworkOfflineError(error)) handleFirestoreError(error, OperationType.GET, 'icdfmis_requisitions');
+    });
+
+    const unsubscribeBursaries = onSnapshot(collection(db, 'icdfmis_bursary_schedules'), (snapshot) => {
+      const items: IcdfmisBursaryScheduleRecord[] = [];
+      snapshot.forEach((d) => { items.push(d.data() as IcdfmisBursaryScheduleRecord); });
+      setDbIcdfmisBursaries(items);
+    }, (error) => {
+      if (!isNetworkOfflineError(error)) handleFirestoreError(error, OperationType.GET, 'icdfmis_bursary_schedules');
+    });
+
+    const unsubscribeWorkflows = onSnapshot(collection(db, 'icdfmis_process_workflows'), (snapshot) => {
+      const items: IcdfmisProcessWorkflowRecord[] = [];
+      snapshot.forEach((d) => { items.push(d.data() as IcdfmisProcessWorkflowRecord); });
+      setDbIcdfmisWorkflows(items);
+    }, (error) => {
+      if (!isNetworkOfflineError(error)) handleFirestoreError(error, OperationType.GET, 'icdfmis_process_workflows');
+    });
 
     // Check localStorage for logged-in sessions
     const storedCitizen = localStorage.getItem('citizen_account');
@@ -871,6 +1058,15 @@ export default function App() {
       unsubscribeApplications();
       unsubscribeAnnouncements();
       unsubscribeUpdates();
+      unsubscribeCommittees();
+      unsubscribeAppraisals();
+      unsubscribeContracts();
+      unsubscribeVouchers();
+      unsubscribeSupportTrackers();
+      unsubscribeSuppliers();
+      unsubscribeRequisitions();
+      unsubscribeBursaries();
+      unsubscribeWorkflows();
     };
   }, []);
 
@@ -1346,7 +1542,79 @@ export default function App() {
     }
   };
 
-  // Submit report flow
+  // Toggle Low-Bandwidth Mode (saves mobile data on 2G/3G connections)
+  const handleToggleLowBandwidthMode = useCallback(() => {
+    setLowBandwidthMode((prev) => {
+      const next = !prev;
+      saveLowBandwidthMode(next);
+      if (next) {
+        setShowProjectsMap(false);
+        setShowSupportMap(false);
+        showToast('Low-Bandwidth Mode enabled — map tiles and heavy thumbnails deferred.', 'info');
+      } else {
+        setShowProjectsMap(true);
+        showToast('Standard Mode restored.', 'info');
+      }
+      return next;
+    });
+  }, []);
+
+  // Sync queued offline reports & requests when connectivity returns
+  const handleSyncOfflineQueue = useCallback(async () => {
+    const current = loadOfflineQueue();
+    if (current.length === 0 || syncingOfflineQueue) return;
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+
+    setSyncingOfflineQueue(true);
+    let syncedCount = 0;
+    try {
+      for (const item of current) {
+        try {
+          if (item.kind === 'report') {
+            await setDoc(doc(db, 'reports', item.payload.id), sanitizeForFirestore(item.payload));
+            logAdminAction(
+              'create_report',
+              item.payload.id,
+              item.payload.proj || 'General report',
+              `Synced offline whistleblower report${item.payload.proj ? ` on "${item.payload.proj}"` : ''}`,
+              `${item.payload.contact || 'Anonymous'} (Reporter)`,
+              { constituency: item.payload.constituency }
+            );
+          } else {
+            await setDoc(doc(db, 'requests', item.payload.id), sanitizeForFirestore(item.payload));
+            logAdminAction(
+              'create_request',
+              item.payload.id,
+              item.payload.name,
+              `Synced offline community project request "${item.payload.name}" in ${item.payload.constituency}`,
+              `${item.payload.submitterName || 'Citizen'} (Citizen)`,
+              { constituency: item.payload.constituency }
+            );
+          }
+          const updated = removeOfflineQueueItem(item.id);
+          setOfflineQueue(updated);
+          syncedCount++;
+        } catch (err) {
+          if (isNetworkOfflineError(err)) {
+            break;
+          }
+        }
+      }
+      if (syncedCount > 0) {
+        showToast(`Synced ${syncedCount} offline ${syncedCount === 1 ? 'submission' : 'submissions'} to live CDF registry.`, 'success');
+      }
+    } finally {
+      setSyncingOfflineQueue(false);
+    }
+  }, [syncingOfflineQueue]);
+
+  useEffect(() => {
+    if (isOnline && offlineQueue.length > 0 && !syncingOfflineQueue) {
+      void handleSyncOfflineQueue();
+    }
+  }, [isOnline, offlineQueue.length, syncingOfflineQueue, handleSyncOfflineQueue]);
+
+  // Submit report flow (with automatic offline queue fallback)
   const handleSubmitReportPayload = async (
     payload: ReportDraftSubmission
   ): Promise<{ ok: boolean; message: string }> => {
@@ -1367,8 +1635,41 @@ export default function App() {
       ...(payload.photoUrl ? { photoUrl: payload.photoUrl } : {}),
     });
 
+    if (!isOnline) {
+      const nextQueue = enqueueOfflineSubmission({
+        id: newReport.id,
+        kind: 'report',
+        createdAt: new Date().toISOString(),
+        payload: newReport,
+      });
+      setOfflineQueue(nextQueue);
+      setAllReports((prev) => [newReport, ...prev]);
+      setRecentSubmissionRefs(
+        saveRecentSubmissionRef({
+          id: newReport.id,
+          kind: 'report',
+          label: payload.proj || payload.type,
+          constituency: targetConst,
+          savedAt: new Date().toISOString(),
+        })
+      );
+      return {
+        ok: true,
+        message: '✅ Saved offline — your report is queued locally and will sync automatically when connection returns.',
+      };
+    }
+
     try {
       await setDoc(doc(db, 'reports', id), newReport);
+      setRecentSubmissionRefs(
+        saveRecentSubmissionRef({
+          id: newReport.id,
+          kind: 'report',
+          label: payload.proj || payload.type,
+          constituency: targetConst,
+          savedAt: new Date().toISOString(),
+        })
+      );
       logAdminAction(
         'create_report',
         id,
@@ -1382,6 +1683,29 @@ export default function App() {
         message: '✅ Report submitted securely and synced to administrative database.',
       };
     } catch (err: any) {
+      if (isNetworkOfflineError(err)) {
+        const nextQueue = enqueueOfflineSubmission({
+          id: newReport.id,
+          kind: 'report',
+          createdAt: new Date().toISOString(),
+          payload: newReport,
+        });
+        setOfflineQueue(nextQueue);
+        setAllReports((prev) => [newReport, ...prev]);
+        setRecentSubmissionRefs(
+          saveRecentSubmissionRef({
+            id: newReport.id,
+            kind: 'report',
+            label: payload.proj || payload.type,
+            constituency: targetConst,
+            savedAt: new Date().toISOString(),
+          })
+        );
+        return {
+          ok: true,
+          message: '✅ Saved offline — your report is queued locally and will sync automatically when connection returns.',
+        };
+      }
       console.error(err);
       return {
         ok: false,
@@ -1390,7 +1714,7 @@ export default function App() {
     }
   };
 
-  // Submit project request
+  // Submit project request (with automatic offline queue fallback)
   const handleSubmitRequest = async (e: React.FormEvent) => {
     e.preventDefault();
     setReqFeedback('');
@@ -1416,10 +1740,7 @@ export default function App() {
       status: 'Pending',
     });
 
-    try {
-      await setDoc(doc(db, 'requests', id), newReq);
-      logAdminAction('create_request', id, reqName, `Filed a new community project request "${reqName}" in ${targetConst}`, `${reqSubName || 'Citizen'} (Citizen)`, { constituency: targetConst });
-      setReqFeedback('✅ Community request filed and dispatched directly to local administration.');
+    const resetRequestForm = () => {
       setReqName('');
       setReqDesc('');
       setReqCost('');
@@ -1427,7 +1748,68 @@ export default function App() {
       setReqSubName('');
       setReqSubContact('');
       setReqSubEmail('');
+    };
+
+    if (!isOnline) {
+      const nextQueue = enqueueOfflineSubmission({
+        id: newReq.id,
+        kind: 'request',
+        createdAt: new Date().toISOString(),
+        payload: newReq,
+      });
+      setOfflineQueue(nextQueue);
+      setAllRequests((prev) => [newReq, ...prev]);
+      setRecentSubmissionRefs(
+        saveRecentSubmissionRef({
+          id: newReq.id,
+          kind: 'request',
+          label: newReq.name,
+          constituency: targetConst,
+          savedAt: new Date().toISOString(),
+        })
+      );
+      resetRequestForm();
+      setReqFeedback('✅ Saved offline — your project request is queued and will sync automatically when signal returns.');
+      return;
+    }
+
+    try {
+      await setDoc(doc(db, 'requests', id), newReq);
+      setRecentSubmissionRefs(
+        saveRecentSubmissionRef({
+          id: newReq.id,
+          kind: 'request',
+          label: newReq.name,
+          constituency: targetConst,
+          savedAt: new Date().toISOString(),
+        })
+      );
+      logAdminAction('create_request', id, reqName, `Filed a new community project request "${reqName}" in ${targetConst}`, `${reqSubName || 'Citizen'} (Citizen)`, { constituency: targetConst });
+      setReqFeedback('✅ Community request filed and dispatched directly to local administration.');
+      resetRequestForm();
     } catch (err: any) {
+      if (isNetworkOfflineError(err)) {
+        const nextQueue = enqueueOfflineSubmission({
+          id: newReq.id,
+          kind: 'request',
+          createdAt: new Date().toISOString(),
+          payload: newReq,
+        });
+        setOfflineQueue(nextQueue);
+        setAllRequests((prev) => [newReq, ...prev]);
+        setRecentSubmissionRefs(
+          saveRecentSubmissionRef({
+            id: newReq.id,
+            kind: 'request',
+            label: newReq.name,
+            constituency: targetConst,
+            savedAt: new Date().toISOString(),
+          })
+        );
+        resetRequestForm();
+        setReqFeedback('✅ Saved offline — your project request is queued and will sync automatically when signal returns.');
+        return;
+      }
       console.error(err);
       setReqFeedback(`Failed to submit request: ${err?.message || 'Please try again.'}`);
     }
@@ -1482,8 +1864,8 @@ export default function App() {
       return;
     }
 
-    if (appCategory === 'Grant' && !appBusinessName.trim()) {
-      setAppFeedback('Please provide the name of your business or enterprise idea.');
+    if ((appCategory === 'Grant' || appCategory === 'Empowerment Loan') && !appBusinessName.trim()) {
+      setAppFeedback('Please provide the name of your cooperative, group, or enterprise.');
       return;
     }
     if (appCategory === 'Bursary' && !appInstitution.trim()) {
@@ -1510,6 +1892,7 @@ export default function App() {
       status: 'Pending',
       date: new Date().toISOString().split('T')[0],
       ...(appCategory === 'Grant' ? { businessName: appBusinessName.trim(), businessSector: appBusinessSector } : {}),
+      ...(appCategory === 'Empowerment Loan' ? { businessName: appBusinessName.trim(), businessSector: appBusinessSector, loanRepaymentMonths: appLoanRepaymentMonths, loanCollateral: appLoanCollateral.trim() } : {}),
       ...(appCategory === 'Bursary' ? { institution: appInstitution.trim(), levelOfStudy: appLevelOfStudy, guardianName: appGuardianName.trim() } : {}),
       ...(appCategory === 'Agricultural Support' ? { farmSize: appFarmSize.trim(), farmingType: appFarmingType } : {}),
       ...(appLat != null && appLng != null ? { lat: appLat, lng: appLng } : {}),
@@ -1517,6 +1900,15 @@ export default function App() {
 
     try {
       await setDoc(doc(db, 'applications', id), newApp);
+      setRecentSubmissionRefs(
+        saveRecentSubmissionRef({
+          id: newApp.id,
+          kind: 'application',
+          label: `${appCategory} (${newApp.applicantName})`,
+          constituency: targetConst,
+          savedAt: new Date().toISOString(),
+        })
+      );
       logAdminAction('create_application', id, appApplicantName.trim(), `Submitted a ${appCategory} application in ${targetConst}`, `${appApplicantName.trim() || 'Applicant'} (Applicant)`, { constituency: targetConst });
       setAppFeedback('✅ Your empowerment/support application has been registered and synced live.');
       
@@ -1528,6 +1920,7 @@ export default function App() {
       setAppAmount('');
       setAppPurpose('');
       setAppBusinessName('');
+      setAppLoanCollateral('');
       setAppInstitution('');
       setAppGuardianName('');
       setAppFarmSize('');
@@ -1538,6 +1931,264 @@ export default function App() {
       console.error(err);
       setAppFeedback(`Failed to submit application: ${err?.message || 'Please check Firestore connection.'}`);
     }
+  };
+
+  // GRZ iCDFMIS Admin CRUD Handlers (WDC Committees, Appraisals, Contracts/IPCs, Cashbook Vouchers)
+  const handleSaveIcdfmisAppraisal = async (record: AppraisalRecord) => {
+    await setDoc(doc(db, 'icdfmis_appraisals', record.id), sanitizeForFirestore(record));
+    await logAdminAction(
+      'icdfmis_appraisal',
+      record.id,
+      record.targetTitle,
+      `Recorded ${record.appraisalType} (${record.stage}) for ${record.targetTitle}`,
+      undefined,
+      { constituency: record.constituency }
+    );
+  };
+
+  const handleDeleteIcdfmisAppraisal = async (id: string) => {
+    const existing = dbIcdfmisAppraisals.find((a) => a.id === id);
+    await deleteDoc(doc(db, 'icdfmis_appraisals', id));
+    await logAdminAction(
+      'icdfmis_appraisal',
+      id,
+      existing?.targetTitle || id,
+      `Removed appraisal record "${existing?.targetTitle || id}"`,
+      undefined,
+      { constituency: existing?.constituency || '' }
+    );
+  };
+
+  const handleSaveIcdfmisCommittee = async (committee: WdcCommittee) => {
+    await setDoc(doc(db, 'icdfmis_committees', committee.id), sanitizeForFirestore(committee));
+    await logAdminAction(
+      'icdfmis_committee',
+      committee.id,
+      committee.wardName,
+      `Updated WDC Committee "${committee.wardName}" (${committee.constituency})`,
+      undefined,
+      { constituency: committee.constituency }
+    );
+  };
+
+  const handleDeleteIcdfmisCommittee = async (id: string) => {
+    const existing = dbIcdfmisCommittees.find((c) => c.id === id);
+    await deleteDoc(doc(db, 'icdfmis_committees', id));
+    await logAdminAction(
+      'icdfmis_committee',
+      id,
+      existing?.wardName || id,
+      `Removed WDC Committee "${existing?.wardName || id}"`,
+      undefined,
+      { constituency: existing?.constituency || '' }
+    );
+  };
+
+  const handleSaveIcdfmisContract = async (record: ContractIpcRecord) => {
+    await setDoc(doc(db, 'icdfmis_contracts', record.id), sanitizeForFirestore(record));
+    await logAdminAction(
+      'icdfmis_ipc',
+      record.id,
+      record.projectName,
+      `Updated contract ${record.ipcNumber} (${record.ipcStatus}) for ${record.projectName}`,
+      undefined,
+      { constituency: record.constituency }
+    );
+  };
+
+  const handleDeleteIcdfmisContract = async (id: string) => {
+    const existing = dbIcdfmisContracts.find((c) => c.id === id);
+    await deleteDoc(doc(db, 'icdfmis_contracts', id));
+    await logAdminAction(
+      'icdfmis_ipc',
+      id,
+      existing?.projectName || id,
+      `Removed contract/IPC record "${existing?.projectName || id}"`,
+      undefined,
+      { constituency: existing?.constituency || '' }
+    );
+  };
+
+  const handleSaveIcdfmisVoucher = async (record: CashbookVoucherRecord) => {
+    await setDoc(doc(db, 'icdfmis_vouchers', record.id), sanitizeForFirestore(record));
+    await logAdminAction(
+      record.entryKind === 'Payment Voucher' ? 'icdfmis_voucher' : 'icdfmis_cashbook',
+      record.id,
+      record.voucherNo,
+      `${record.entryKind} ${record.voucherNo} (${record.status}) — ${zmw(record.amount)} on ${record.accountType}`,
+      undefined,
+      { constituency: record.constituency }
+    );
+  };
+
+  const handleDeleteIcdfmisVoucher = async (id: string) => {
+    const existing = dbIcdfmisVouchers.find((v) => v.id === id);
+    await deleteDoc(doc(db, 'icdfmis_vouchers', id));
+    await logAdminAction(
+      'icdfmis_cashbook',
+      id,
+      existing?.voucherNo || id,
+      `Deleted cashbook/voucher entry "${existing?.voucherNo || id}"`,
+      undefined,
+      { constituency: existing?.constituency || '' }
+    );
+  };
+
+  // Support Fund Utilization & Loan Repayment Handlers
+  const handleSaveSupportTracker = async (record: SupportFundTrackerRecord) => {
+    await setDoc(doc(db, 'icdfmis_support_trackers', record.id), sanitizeForFirestore(record));
+    await logAdminAction(
+      'icdfmis_support_tracker',
+      record.id,
+      record.title,
+      `Updated fund utilization & schedule tracker for ${record.title} (${record.category})`,
+      undefined,
+      { constituency: record.constituency }
+    );
+  };
+
+  const handleRecordLoanRepayment = async (
+    tracker: SupportFundTrackerRecord,
+    installment: LoanRepaymentInstallment
+  ) => {
+    const updatedTracker: SupportFundTrackerRecord = {
+      ...tracker,
+      repaymentStartDate: tracker.repaymentStartDate || installment.date,
+      loanRepayments: [...(tracker.loanRepayments || []), installment],
+      updatedAt: installment.date,
+    };
+    await setDoc(doc(db, 'icdfmis_support_trackers', updatedTracker.id), sanitizeForFirestore(updatedTracker));
+
+    // Mirror repayment into Constituency CDF Revolving Fund Cashbook
+    const foundConst = dbConstituencies.find((c) => c.name === tracker.constituency);
+    const district = inferDistrictForConstituency(tracker.constituency, foundConst?.province || 'Lusaka');
+    const voucherId = `RV-${installment.id}`;
+    const voucherRec: CashbookVoucherRecord = {
+      id: voucherId,
+      entryKind: 'Cashbook Receipt',
+      voucherNo: installment.receiptNo,
+      accountType: 'Empowerment Loan & Revolving Fund',
+      constituency: tracker.constituency,
+      district,
+      payeeOrSource: `${tracker.title} (${tracker.beneficiaryName})`,
+      particulars: `Loan repayment via ${installment.channel}${installment.notes ? ` — ${installment.notes}` : ''}`,
+      amount: installment.amount,
+      repaymentReturned: installment.amount,
+      status: 'Paid',
+      date: installment.date,
+      recordedBy: installment.recordedBy,
+    };
+    await setDoc(doc(db, 'icdfmis_vouchers', voucherId), sanitizeForFirestore(voucherRec));
+
+    await logAdminAction(
+      'icdfmis_loan_repayment',
+      updatedTracker.id,
+      updatedTracker.title,
+      `Recorded loan repayment of ${zmw(installment.amount)} via ${installment.channel} (${installment.receiptNo})`,
+      undefined,
+      { constituency: tracker.constituency }
+    );
+  };
+
+  // Extended GRZ iCDFMIS Handlers: Requisitions, Suppliers, Bursary Schedules, Governance Workflow
+  const handleSaveIcdfmisRequisition = async (record: IcdfmisRequisitionRecord) => {
+    await setDoc(doc(db, 'icdfmis_requisitions', record.id), sanitizeForFirestore(record));
+    await logAdminAction(
+      'icdfmis_requisition',
+      record.id,
+      record.reqNo,
+      `${record.stream} ${record.reqNo} (${record.status}) — ${zmw(record.amount)}`,
+      undefined,
+      { constituency: record.constituency }
+    );
+  };
+
+  const handleDeleteIcdfmisRequisition = async (id: string) => {
+    const existing = dbIcdfmisRequisitions.find((r) => r.id === id);
+    await deleteDoc(doc(db, 'icdfmis_requisitions', id));
+    await logAdminAction(
+      'icdfmis_requisition',
+      id,
+      existing?.reqNo || id,
+      `Deleted requisition "${existing?.reqNo || id}"`,
+      undefined,
+      { constituency: existing?.constituency || '' }
+    );
+  };
+
+  const handleSaveIcdfmisSupplier = async (supplier: IcdfmisSupplierAccount) => {
+    await setDoc(doc(db, 'icdfmis_suppliers', supplier.id), sanitizeForFirestore(supplier));
+    await logAdminAction(
+      'icdfmis_requisition',
+      supplier.id,
+      supplier.name,
+      `Registered supplier "${supplier.name}" (TPIN ${supplier.tpin})`,
+      undefined,
+      { constituency: supplier.constituency }
+    );
+  };
+
+  const handleDeleteIcdfmisSupplier = async (id: string) => {
+    const existing = dbIcdfmisSuppliers.find((s) => s.id === id);
+    await deleteDoc(doc(db, 'icdfmis_suppliers', id));
+    await logAdminAction(
+      'icdfmis_requisition',
+      id,
+      existing?.name || id,
+      `Removed supplier "${existing?.name || id}"`,
+      undefined,
+      { constituency: existing?.constituency || '' }
+    );
+  };
+
+  const handleSaveIcdfmisBursary = async (record: IcdfmisBursaryScheduleRecord) => {
+    await setDoc(doc(db, 'icdfmis_bursary_schedules', record.id), sanitizeForFirestore(record));
+    await logAdminAction(
+      'icdfmis_bursary',
+      record.id,
+      record.learnerName,
+      `Updated ${record.stream} schedule for ${record.learnerName} (${record.status})`,
+      undefined,
+      { constituency: record.constituency }
+    );
+  };
+
+  const handleDeleteIcdfmisBursary = async (id: string) => {
+    const existing = dbIcdfmisBursaries.find((b) => b.id === id);
+    await deleteDoc(doc(db, 'icdfmis_bursary_schedules', id));
+    await logAdminAction(
+      'icdfmis_bursary',
+      id,
+      existing?.learnerName || id,
+      `Removed bursary schedule "${existing?.learnerName || id}"`,
+      undefined,
+      { constituency: existing?.constituency || '' }
+    );
+  };
+
+  const handleSaveIcdfmisWorkflow = async (record: IcdfmisProcessWorkflowRecord) => {
+    await setDoc(doc(db, 'icdfmis_process_workflows', record.id), sanitizeForFirestore(record));
+    await logAdminAction(
+      'icdfmis_workflow',
+      record.id,
+      record.title,
+      `Updated governance tier to ${record.currentTier} (${record.progressPct}%) for ${record.title}`,
+      undefined,
+      { constituency: record.constituency }
+    );
+  };
+
+  const handleDeleteIcdfmisWorkflow = async (id: string) => {
+    const existing = dbIcdfmisWorkflows.find((w) => w.id === id);
+    await deleteDoc(doc(db, 'icdfmis_process_workflows', id));
+    await logAdminAction(
+      'icdfmis_workflow',
+      id,
+      existing?.title || id,
+      `Deleted workflow track "${existing?.title || id}"`,
+      undefined,
+      { constituency: existing?.constituency || '' }
+    );
   };
 
   // Admin Actions for Applications
@@ -2676,6 +3327,88 @@ export default function App() {
     ? projects.filter(p => normalizeConstituencyKey(p.constituency) === normalizeConstituencyKey(selectedConstName))
     : [];
 
+  const watchlistCount = watchlist.constituencies.length + watchlist.projectIds.length;
+
+  const selectedConstStatutory = useMemo(() => {
+    if (!selectedConstDetails) return null;
+    return computeStatutoryCompliance(
+      selectedConstDetails.name,
+      selectedConstDetails.allocated,
+      projects,
+      applications
+    );
+  }, [selectedConstDetails, projects, applications]);
+
+  const activeReportCardData = useMemo<ConstituencyReportCardInput | null>(() => {
+    if (!reportCardTarget) return null;
+    const today = new Date().toISOString().split('T')[0];
+
+    if (reportCardTarget === 'NATIONAL') {
+      const statutory = computeStatutoryCompliance(
+        constScope,
+        dashboardSummary.totalConstituencyAllocation,
+        projects,
+        applications
+      );
+      const topContractors = compileContractorScorecards(projects, announcements);
+      return {
+        scopeTitle: constScope ? `${constScope} Constituency` : 'Zambia National CDF Registry',
+        subtitle: constScope
+          ? `Constituency Accountability Snapshot (${dashboardSummary.constituenciesCount} constituency)`
+          : `National Accountability Snapshot across ${dashboardSummary.constituenciesCount} Constituencies`,
+        generatedDate: today,
+        totalAllocation: dashboardSummary.totalConstituencyAllocation,
+        totalProjectBudget: dashboardSummary.totalProjectBudget,
+        totalDisbursed: dashboardSummary.totalDisbursed,
+        remainingAllocation: dashboardSummary.totalAllocationRemaining,
+        transparencyScorePct: dashboardSummary.avgConstituencyTransparencyPct,
+        projects,
+        reportsCount: dashboardSummary.reportsCount,
+        requestsCount: dashboardSummary.requestsCount,
+        statutory,
+        topContractors,
+      };
+    }
+
+    const constInfo = constituencyRanking.find(
+      (c) => normalizeConstituencyKey(c.name) === normalizeConstituencyKey(reportCardTarget)
+    );
+    if (!constInfo) return null;
+
+    const targetKey = normalizeConstituencyKey(constInfo.name);
+    const scopedProjects = projects.filter((p) => normalizeConstituencyKey(p.constituency) === targetKey);
+    const scopedReportsCount = reports.filter((r) => normalizeConstituencyKey(r.constituency) === targetKey).length;
+    const scopedRequestsCount = requests.filter((r) => normalizeConstituencyKey(r.constituency) === targetKey).length;
+    const statutory = computeStatutoryCompliance(constInfo.name, constInfo.allocated, projects, applications);
+    const topContractors = compileContractorScorecards(scopedProjects, announcements);
+
+    return {
+      scopeTitle: `${constInfo.name} Constituency`,
+      subtitle: `${constInfo.province} Province · MP: ${constInfo.mp}`,
+      generatedDate: today,
+      totalAllocation: constInfo.allocated,
+      totalProjectBudget: constInfo.totalProjectBudget,
+      totalDisbursed: constInfo.spent,
+      remainingAllocation: constInfo.remaining,
+      transparencyScorePct: constInfo.score,
+      projects: scopedProjects,
+      reportsCount: scopedReportsCount,
+      requestsCount: scopedRequestsCount,
+      statutory,
+      topContractors,
+    };
+  }, [
+    reportCardTarget,
+    constScope,
+    dashboardSummary,
+    projects,
+    applications,
+    announcements,
+    constituencyRanking,
+    reports,
+    requests,
+  ]);
+
   return (
     <MotionConfig reducedMotion="user">
     <div className="min-h-screen flex flex-col font-sans bg-bg text-ink selection:bg-pale">
@@ -2821,6 +3554,18 @@ export default function App() {
                 <span>Constituencies</span>
               </button>
               <button
+                data-tab-id="contractors"
+                onClick={() => setActiveTab('contractors')}
+                className={`flex items-center gap-1.5 px-3 py-3 text-xs sm:text-sm border-b-2 whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
+                  activeTab === 'contractors'
+                    ? 'border-forest text-forest font-semibold'
+                    : 'border-transparent text-mu hover:text-ink font-medium'
+                }`}
+              >
+                <Building2 className="w-4 h-4 shrink-0" />
+                <span>Contractors</span>
+              </button>
+              <button
                 data-tab-id="analytics"
                 onClick={() => setActiveTab('analytics')}
                 className={`flex items-center gap-1.5 px-3 py-3 text-xs sm:text-sm border-b-2 whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
@@ -2884,6 +3629,18 @@ export default function App() {
                 <span>Apply for Support</span>
               </button>
               <button
+                data-tab-id="support_tracker"
+                onClick={() => setActiveTab('support_tracker')}
+                className={`flex items-center gap-1.5 px-3 py-3 text-xs sm:text-sm border-b-2 whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
+                  activeTab === 'support_tracker'
+                    ? 'border-forest text-forest font-semibold'
+                    : 'border-transparent text-mu hover:text-ink font-medium'
+                }`}
+              >
+                <TrendingUp className="w-4 h-4 shrink-0" />
+                <span>Fund &amp; Loan Tracker</span>
+              </button>
+              <button
                 data-tab-id="pricing"
                 onClick={() => setActiveTab('pricing')}
                 className={`flex items-center gap-1.5 px-3 py-3 text-xs sm:text-sm border-b-2 whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
@@ -2928,6 +3685,19 @@ export default function App() {
           )}
         </div>
       </nav>
+
+      {/* OFFLINE PWA, QUEUE SYNC, WATCHLIST & LOW-BANDWIDTH BAR */}
+      <OfflineBandwidthToolbar
+        isOnline={isOnline}
+        lowBandwidth={lowBandwidthMode}
+        onToggleLowBandwidth={handleToggleLowBandwidthMode}
+        queuedCount={offlineQueue.length}
+        syncingQueue={syncingOfflineQueue}
+        onSyncQueue={() => void handleSyncOfflineQueue()}
+        cachedAt={offlineCachedAt}
+        watchlistCount={watchlistCount}
+        onOpenWatchlist={() => setShowWatchlistModal(true)}
+      />
 
       {/* HERO SECTION */}
       <section
@@ -3109,6 +3879,16 @@ export default function App() {
               filteredProjectsCount={filteredProjects.length}
               title={th('summary.title')}
               subtitle={th('summary.subtitle')}
+              actionSlot={
+                <button
+                  type="button"
+                  onClick={() => setReportCardTarget(constScope || 'NATIONAL')}
+                  className="px-2.5 py-1 rounded-md border border-bo bg-slate-50 hover:bg-slate-100 text-ink font-semibold text-[11px] inline-flex items-center gap-1.5 cursor-pointer transition-colors whitespace-nowrap shrink-0"
+                >
+                  <FileText className="w-3.5 h-3.5 text-forest shrink-0" />
+                  <span>{constScope ? 'Report Card' : 'National Report Card'}</span>
+                </button>
+              }
               labels={{
                 showingFiltered: th('summary.showingFiltered', {
                   shown: filteredProjects.length,
@@ -3560,10 +4340,46 @@ export default function App() {
               <div className="lg:col-span-6 bg-white border border-bo rounded-xl p-6 space-y-6 min-h-[300px]">
                 {selectedConstDetails ? (
                   <>
-                    <div className="border-b border-bo pb-4">
-                      <span className="text-xs font-medium text-forest block">Constituency Profile</span>
-                      <h3 className="font-serif font-bold text-xl text-ink mt-0.5">{selectedConstDetails.name}</h3>
-                      <p className="text-xs text-mu mt-0.5">{selectedConstDetails.province} Province · MP: {selectedConstDetails.mp}</p>
+                    <div className="border-b border-bo pb-4 flex flex-wrap items-start justify-between gap-3">
+                      <div className="min-w-0">
+                        <span className="text-xs font-medium text-forest block">Constituency Profile</span>
+                        <h3 className="font-serif font-bold text-xl text-ink mt-0.5">{selectedConstDetails.name}</h3>
+                        <p className="text-xs text-mu mt-0.5">{selectedConstDetails.province} Province · MP: {selectedConstDetails.mp}</p>
+                      </div>
+                      <div className="flex items-center gap-2 shrink-0">
+                        {(() => {
+                          const isFollowing = watchlist.constituencies.some(
+                            (c) => normalizeConstituencyKey(c) === normalizeConstituencyKey(selectedConstDetails.name)
+                          );
+                          return (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setWatchlist((prev) =>
+                                  toggleWatchedConstituency(prev, selectedConstDetails.name)
+                                )
+                              }
+                              aria-pressed={isFollowing}
+                              className={`px-3 py-1.5 rounded-lg border text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer transition-colors whitespace-nowrap shrink-0 ${
+                                isFollowing
+                                  ? 'bg-emerald-700 border-emerald-700 text-white'
+                                  : 'bg-slate-50 border-bo text-ink hover:bg-slate-100'
+                              }`}
+                            >
+                              <Bell className="w-3.5 h-3.5 shrink-0" />
+                              <span>{isFollowing ? 'Following' : 'Follow'}</span>
+                            </button>
+                          );
+                        })()}
+                        <button
+                          type="button"
+                          onClick={() => setReportCardTarget(selectedConstDetails.name)}
+                          className="px-3 py-1.5 rounded-lg border border-bo bg-white hover:bg-slate-50 text-ink text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer transition-colors whitespace-nowrap shrink-0"
+                        >
+                          <FileText className="w-3.5 h-3.5 text-forest shrink-0" />
+                          <span>Report Card</span>
+                        </button>
+                      </div>
                     </div>
 
                     <div className="border border-bo rounded-xl divide-y divide-bo overflow-hidden bg-slate-50/40">
@@ -3632,6 +4448,84 @@ export default function App() {
                       </div>
                     )}
 
+                    {/* CDF Act 60 / 20 / 20 Statutory Split & Sector Equity Monitor */}
+                    {selectedConstStatutory && (
+                      <div
+                        data-testid="constituency-statutory-panel"
+                        className="border-t border-bo pt-5 space-y-4"
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div>
+                            <h4 className="font-serif font-bold text-sm text-ink flex items-center gap-1.5">
+                              <Scale className="w-4 h-4 text-forest shrink-0" />
+                              <span>CDF Act 60 / 20 / 20 Statutory Split &amp; Sector Equity</span>
+                            </h4>
+                            <p className="text-[11px] text-mu mt-0.5">{selectedConstStatutory.complianceNote}</p>
+                          </div>
+                          <span
+                            className={`text-xs font-mono font-semibold whitespace-nowrap ${
+                              selectedConstStatutory.complianceStatus === 'Balanced'
+                                ? 'text-emerald-700'
+                                : 'text-amber-700'
+                            }`}
+                          >
+                            {selectedConstStatutory.complianceStatus}
+                          </span>
+                        </div>
+
+                        <div className="space-y-3">
+                          {selectedConstStatutory.pillars.map((pillar) => (
+                            <div key={pillar.key} className="space-y-1">
+                              <div className="flex flex-wrap justify-between items-baseline gap-2 text-xs">
+                                <span className="font-medium text-ink">{pillar.label}</span>
+                                <span className="font-mono text-[11px] text-mu tabular-nums">
+                                  {pillar.actualSharePct}% ({zmw(pillar.committedAmount)}) · Target {pillar.targetPct}% ({zmw(pillar.targetAmount)})
+                                </span>
+                              </div>
+                              <div className="w-full h-1.5 bg-slate-100 rounded-full overflow-hidden">
+                                <div
+                                  className={`h-full rounded-full transition-[width] duration-300 ${
+                                    pillar.key === 'communityProjects'
+                                      ? 'bg-emerald-600'
+                                      : pillar.key === 'empowerment'
+                                        ? 'bg-sky-600'
+                                        : 'bg-amber-500'
+                                  }`}
+                                  style={{ width: `${Math.min(100, pillar.actualSharePct)}%` }}
+                                />
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+
+                        <div className="pt-2 space-y-1.5">
+                          <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                            <span className="font-medium text-ink">6-Sector Coverage Check</span>
+                            <span className="text-mu tabular-nums">
+                              {selectedConstStatutory.missingSectors.length === 0
+                                ? 'All 6 core sectors covered'
+                                : `Gaps: ${selectedConstStatutory.missingSectors.join(', ')}`}
+                            </span>
+                          </div>
+                          <div className="grid grid-cols-3 sm:grid-cols-6 gap-2 text-[11px]">
+                            {selectedConstStatutory.sectorDistribution.map((sec) => (
+                              <div
+                                key={sec.sector}
+                                className={`px-2 py-1.5 rounded-md border text-center tabular-nums ${
+                                  sec.projectsCount === 0
+                                    ? 'bg-amber-50/70 border-amber-200 text-amber-900'
+                                    : 'bg-slate-50 border-bo text-ink'
+                                }`}
+                              >
+                                <span className="block font-medium truncate">{sec.sector}</span>
+                                <span className="font-mono font-semibold">{sec.projectsCount}</span>
+                              </div>
+                            ))}
+                          </div>
+                        </div>
+                      </div>
+                    )}
+
                     <div>
                       <h4 className="font-serif font-bold text-sm mb-3 text-ink">Linked CDF Projects</h4>
                       {selectedConstProjects.length > 0 ? (
@@ -3675,6 +4569,19 @@ export default function App() {
                 )}
               </div>
             </div>
+          </div>
+        )}
+
+        {/* TAB: CONTRACTORS SCORECARD */}
+        {activeTab === 'contractors' && (
+          <div className="space-y-6 animate-tab-enter">
+            <ContractorScorecardPanel
+              projects={projects}
+              announcements={announcements}
+              initialSearch={contractorFilterSearch}
+              onSelectProject={(proj) => setSelectedProject(proj)}
+              onPreviewAttachment={(att) => setPreviewAttachment(att)}
+            />
           </div>
         )}
 
@@ -4510,6 +5417,7 @@ export default function App() {
                       >
                         <option value="All">All Categories</option>
                         <option value="Grant">Grants</option>
+                        <option value="Empowerment Loan">Empowerment Loans</option>
                         <option value="Bursary">Bursaries</option>
                         <option value="Agricultural Support">Agricultural Support</option>
                       </select>
@@ -4526,6 +5434,7 @@ export default function App() {
                     <div className="p-4 space-y-3">
                       <div className="flex flex-wrap items-center gap-4 text-[11px] font-medium text-slate-600">
                         <span className="inline-flex items-center gap-1.5"><span className="w-2.5 h-2.5 rounded-full bg-indigo-600 inline-block" /> Youth &amp; Women Grant</span>
+                        <span className="inline-flex items-center gap-1.5"><span className="w-2.5 h-2.5 rounded-full bg-violet-600 inline-block" /> Empowerment Loan</span>
                         <span className="inline-flex items-center gap-1.5"><span className="w-2.5 h-2.5 rounded-full bg-sky-500 inline-block" /> Education Bursary</span>
                         <span className="inline-flex items-center gap-1.5"><span className="w-2.5 h-2.5 rounded-full bg-emerald-600 inline-block" /> Agricultural Support</span>
                       </div>
@@ -4541,6 +5450,13 @@ export default function App() {
               );
             })()}
 
+            <CaseStatusTrackerCard
+              applications={applications}
+              requests={requests}
+              reports={reports}
+              recentRefs={recentSubmissionRefs}
+            />
+
             <div className="bg-white border border-bo rounded-2xl p-6 shadow-sm">
               <div className="border-b border-bo pb-4 mb-6">
                 <h3 className="font-serif font-extrabold text-xl text-ink">🤝 Apply for CDF Support & Empowerment</h3>
@@ -4550,8 +5466,8 @@ export default function App() {
               </div>
 
               {/* Category Selector Tabs */}
-              <div className="grid grid-cols-3 gap-2 p-1 bg-slate-50 border border-bo rounded-xl mb-6">
-                {(['Grant', 'Bursary', 'Agricultural Support'] as const).map((cat) => (
+              <div className="grid grid-cols-2 md:grid-cols-4 gap-2 p-1 bg-slate-50 border border-bo rounded-xl mb-6">
+                {(['Grant', 'Empowerment Loan', 'Bursary', 'Agricultural Support'] as const).map((cat) => (
                   <button
                     key={cat}
                     type="button"
@@ -4562,7 +5478,8 @@ export default function App() {
                         : 'text-mu hover:text-ink'
                     }`}
                   >
-                    {cat === 'Grant' && '💼 Youth & Women Grant'}
+                    {cat === 'Grant' && '💼 Empowerment Grant'}
+                    {cat === 'Empowerment Loan' && '🏦 Empowerment Loan'}
                     {cat === 'Bursary' && '🎓 Education Bursary'}
                     {cat === 'Agricultural Support' && '🚜 Farm Inputs Support'}
                   </button>
@@ -4650,14 +5567,14 @@ export default function App() {
                     2. Specific Category Requirements ({appCategory})
                   </h4>
 
-                  {appCategory === 'Grant' && (
+                  {(appCategory === 'Grant' || appCategory === 'Empowerment Loan') && (
                     <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                       <div>
-                        <label className="block text-xs font-semibold text-ink mb-1.5">Business / Enterprise Name *</label>
+                        <label className="block text-xs font-semibold text-ink mb-1.5">Cooperative / Business Name *</label>
                         <input
                           type="text"
                           required
-                          placeholder="e.g. Chola Poultry Limited"
+                          placeholder="e.g. Chola Poultry Cooperative"
                           value={appBusinessName}
                           onChange={(e) => setAppBusinessName(e.target.value)}
                           className="w-full bg-slate-50 border border-bo rounded-xl px-3 py-2 text-xs focus:bg-white focus:outline-none focus:ring-1 focus:ring-emerald-500"
@@ -4677,6 +5594,32 @@ export default function App() {
                           <option value="Information Tech & Creative">Information Tech & Creative</option>
                         </select>
                       </div>
+                      {appCategory === 'Empowerment Loan' && (
+                        <>
+                          <div>
+                            <label className="block text-xs font-semibold text-ink mb-1.5">Revolving Loan Repayment Period *</label>
+                            <select
+                              value={appLoanRepaymentMonths}
+                              onChange={(e) => setAppLoanRepaymentMonths(e.target.value)}
+                              className="w-full bg-slate-50 border border-bo rounded-xl px-3 py-2 text-xs focus:bg-white focus:outline-none focus:ring-1 focus:ring-emerald-500"
+                            >
+                              <option value="12 Months">12 Months</option>
+                              <option value="24 Months">24 Months</option>
+                              <option value="36 Months">36 Months</option>
+                            </select>
+                          </div>
+                          <div>
+                            <label className="block text-xs font-semibold text-ink mb-1.5">Security / Group Guarantee (Optional)</label>
+                            <input
+                              type="text"
+                              placeholder="e.g. Registered Cooperative Guarantee"
+                              value={appLoanCollateral}
+                              onChange={(e) => setAppLoanCollateral(e.target.value)}
+                              className="w-full bg-slate-50 border border-bo rounded-xl px-3 py-2 text-xs focus:bg-white focus:outline-none focus:ring-1 focus:ring-emerald-500"
+                            />
+                          </div>
+                        </>
+                      )}
                     </div>
                   )}
 
@@ -4700,6 +5643,7 @@ export default function App() {
                           onChange={(e) => setAppLevelOfStudy(e.target.value)}
                           className="w-full bg-slate-50 border border-bo rounded-xl px-3 py-2 text-xs focus:bg-white focus:outline-none focus:ring-1 focus:ring-emerald-500"
                         >
+                          <option value="Primary Boarding / Vulnerable Learner">Primary Boarding / Vulnerable Learner</option>
                           <option value="Secondary School">Secondary School</option>
                           <option value="Skills Training / Trade">Skills Training / Trade</option>
                           <option value="College Diploma">College Diploma</option>
@@ -5025,6 +5969,22 @@ export default function App() {
           </div>
         )}
 
+        {/* TAB: PUBLIC SUPPORT, REQUESTS & REVOLVING LOAN TRACKER */}
+        {activeTab === 'support_tracker' && (
+          <div className="max-w-7xl mx-auto animate-tab-enter">
+            <SupportFundTrackerPanel
+              mode="public"
+              constScope={constScope}
+              records={filterIcdfmisByScope(
+                buildMergedSupportTrackers(applications, requests, dbIcdfmisSupportTrackers, true),
+                constScope
+              )}
+              zmw={zmw}
+              onNavigateToApply={() => setActiveTab('support')}
+            />
+          </div>
+        )}
+
         {/* TAB: ADMIN SECTION */}
         {activeTab === 'admin' && currentUser && (
           <div className="space-y-6 animate-tab-enter">
@@ -5064,7 +6024,7 @@ export default function App() {
             />
 
             {/* Nested Sub-Tab Row */}
-            <div className="flex overflow-x-auto custom-scrollbar border-b border-bo gap-1 pb-0.5">
+            <div className="flex overflow-x-auto md:flex-wrap custom-scrollbar border-b border-bo gap-1 pb-0.5">
               <button
                 onClick={() => setAdminSubTab('projects')}
                 className={`px-3.5 py-2.5 text-xs font-semibold border-b-2 -mb-px whitespace-nowrap transition-all cursor-pointer shrink-0 ${
@@ -5141,6 +6101,86 @@ export default function App() {
                 🤝 Support Apps ({applications.length})
               </button>
               <button
+                onClick={() => setAdminSubTab('wdc_appraisals')}
+                className={`px-3.5 py-2.5 text-xs font-semibold border-b-2 -mb-px whitespace-nowrap transition-all cursor-pointer shrink-0 ${
+                  adminSubTab === 'wdc_appraisals'
+                    ? 'border-forest text-forest bg-forest/5'
+                    : 'border-transparent text-mu hover:text-ink hover:bg-bg/40'
+                }`}
+              >
+                🏛️ WDC &amp; Appraisals
+              </button>
+              <button
+                onClick={() => setAdminSubTab('contracts_ipc')}
+                className={`px-3.5 py-2.5 text-xs font-semibold border-b-2 -mb-px whitespace-nowrap transition-all cursor-pointer shrink-0 ${
+                  adminSubTab === 'contracts_ipc'
+                    ? 'border-forest text-forest bg-forest/5'
+                    : 'border-transparent text-mu hover:text-ink hover:bg-bg/40'
+                }`}
+              >
+                📑 Contracts &amp; IPCs
+              </button>
+              <button
+                onClick={() => setAdminSubTab('cashbook_vouchers')}
+                className={`px-3.5 py-2.5 text-xs font-semibold border-b-2 -mb-px whitespace-nowrap transition-all cursor-pointer shrink-0 ${
+                  adminSubTab === 'cashbook_vouchers'
+                    ? 'border-forest text-forest bg-forest/5'
+                    : 'border-transparent text-mu hover:text-ink hover:bg-bg/40'
+                }`}
+              >
+                📒 CDF Cashbook &amp; Vouchers
+              </button>
+              <button
+                onClick={() => setAdminSubTab('sep_queries')}
+                className={`px-3.5 py-2.5 text-xs font-semibold border-b-2 -mb-px whitespace-nowrap transition-all cursor-pointer shrink-0 ${
+                  adminSubTab === 'sep_queries'
+                    ? 'border-forest text-forest bg-forest/5'
+                    : 'border-transparent text-mu hover:text-ink hover:bg-bg/40'
+                }`}
+              >
+                📊 SEP &amp; Data Queries
+              </button>
+              <button
+                onClick={() => setAdminSubTab('fund_loan_tracker')}
+                className={`px-3.5 py-2.5 text-xs font-semibold border-b-2 -mb-px whitespace-nowrap transition-all cursor-pointer shrink-0 ${
+                  adminSubTab === 'fund_loan_tracker'
+                    ? 'border-forest text-forest bg-forest/5'
+                    : 'border-transparent text-mu hover:text-ink hover:bg-bg/40'
+                }`}
+              >
+                💰 Fund Use &amp; Loan Recovery
+              </button>
+              <button
+                onClick={() => setAdminSubTab('requisitions_suppliers')}
+                className={`px-3.5 py-2.5 text-xs font-semibold border-b-2 -mb-px whitespace-nowrap transition-all cursor-pointer shrink-0 ${
+                  adminSubTab === 'requisitions_suppliers'
+                    ? 'border-forest text-forest bg-forest/5'
+                    : 'border-transparent text-mu hover:text-ink hover:bg-bg/40'
+                }`}
+              >
+                🧾 Requisitions &amp; Suppliers
+              </button>
+              <button
+                onClick={() => setAdminSubTab('bursary_schedules')}
+                className={`px-3.5 py-2.5 text-xs font-semibold border-b-2 -mb-px whitespace-nowrap transition-all cursor-pointer shrink-0 ${
+                  adminSubTab === 'bursary_schedules'
+                    ? 'border-forest text-forest bg-forest/5'
+                    : 'border-transparent text-mu hover:text-ink hover:bg-bg/40'
+                }`}
+              >
+                🎓 Bursary Schedules
+              </button>
+              <button
+                onClick={() => setAdminSubTab('process_workflow')}
+                className={`px-3.5 py-2.5 text-xs font-semibold border-b-2 -mb-px whitespace-nowrap transition-all cursor-pointer shrink-0 ${
+                  adminSubTab === 'process_workflow'
+                    ? 'border-forest text-forest bg-forest/5'
+                    : 'border-transparent text-mu hover:text-ink hover:bg-bg/40'
+                }`}
+              >
+                🔄 CDF Process &amp; Workflow
+              </button>
+              <button
                 onClick={() => setAdminSubTab('announcements')}
                 className={`px-3.5 py-2.5 text-xs font-semibold border-b-2 -mb-px whitespace-nowrap transition-all cursor-pointer shrink-0 ${
                   adminSubTab === 'announcements'
@@ -5181,6 +6221,145 @@ export default function App() {
                 📢 Live Feed
               </button>
             </div>
+
+            {/* TAB CONTENT: GRZ iCDFMIS SUPPORT FUND UTILIZATION & LOAN RECOVERY */}
+            {adminSubTab === 'fund_loan_tracker' && (
+              <SupportFundTrackerPanel
+                mode="admin"
+                constScope={constScope}
+                records={filterIcdfmisByScope(
+                  buildMergedSupportTrackers(applications, requests, dbIcdfmisSupportTrackers, true),
+                  constScope
+                )}
+                currentUserName={currentUser.name}
+                zmw={zmw}
+                onSaveTracker={handleSaveSupportTracker}
+                onRecordLoanRepayment={handleRecordLoanRepayment}
+              />
+            )}
+
+            {/* TAB CONTENT: GRZ iCDFMIS REQUISITIONS & SUPPLIERS */}
+            {adminSubTab === 'requisitions_suppliers' && (
+              <IcdfmisRequisitionsSuppliersPanel
+                constScope={constScope}
+                constituencies={constScope ? dbConstituencies.filter((c) => normalizeConstituencyKey(c.name) === normalizeConstituencyKey(constScope)) : dbConstituencies}
+                requisitions={filterIcdfmisByScope(
+                  dbIcdfmisRequisitions.length > 0 ? dbIcdfmisRequisitions : buildDefaultRequisitions(projects, applications),
+                  constScope
+                )}
+                suppliers={filterIcdfmisByScope(
+                  dbIcdfmisSuppliers.length > 0 ? dbIcdfmisSuppliers : buildDefaultSuppliers(projects),
+                  constScope
+                )}
+                currentUserName={currentUser.name}
+                zmw={zmw}
+                onSaveRequisition={handleSaveIcdfmisRequisition}
+                onDeleteRequisition={handleDeleteIcdfmisRequisition}
+                onSaveSupplier={handleSaveIcdfmisSupplier}
+                onDeleteSupplier={handleDeleteIcdfmisSupplier}
+              />
+            )}
+
+            {/* TAB CONTENT: GRZ iCDFMIS PRIMARY, SECONDARY & SKILLS BURSARY SCHEDULES */}
+            {adminSubTab === 'bursary_schedules' && (
+              <IcdfmisBursarySchedulesPanel
+                constScope={constScope}
+                constituencies={constScope ? dbConstituencies.filter((c) => normalizeConstituencyKey(c.name) === normalizeConstituencyKey(constScope)) : dbConstituencies}
+                schedules={filterIcdfmisByScope(
+                  dbIcdfmisBursaries.length > 0 ? dbIcdfmisBursaries : buildDefaultBursarySchedules(applications),
+                  constScope
+                )}
+                zmw={zmw}
+                onSaveSchedule={handleSaveIcdfmisBursary}
+                onDeleteSchedule={handleDeleteIcdfmisBursary}
+              />
+            )}
+
+            {/* TAB CONTENT: GRZ iCDFMIS GOVERNANCE WORKFLOW (WDC -> CDFC -> LA -> PLGO -> FINANCE) */}
+            {adminSubTab === 'process_workflow' && (
+              <IcdfmisProcessWorkflowPanel
+                constScope={constScope}
+                constituencies={constScope ? dbConstituencies.filter((c) => normalizeConstituencyKey(c.name) === normalizeConstituencyKey(constScope)) : dbConstituencies}
+                workflows={filterIcdfmisByScope(
+                  dbIcdfmisWorkflows.length > 0 ? dbIcdfmisWorkflows : buildDefaultProcessWorkflows(projects, applications),
+                  constScope
+                )}
+                currentUserName={currentUser.name}
+                onSaveWorkflow={handleSaveIcdfmisWorkflow}
+                onDeleteWorkflow={handleDeleteIcdfmisWorkflow}
+              />
+            )}
+
+            {/* TAB CONTENT: GRZ iCDFMIS WDC & APPRAISALS */}
+            {adminSubTab === 'wdc_appraisals' && (
+              <IcdfmisWdcAppraisalsPanel
+                constScope={constScope}
+                constituencies={constScope ? dbConstituencies.filter((c) => normalizeConstituencyKey(c.name) === normalizeConstituencyKey(constScope)) : dbConstituencies}
+                projects={projects}
+                applications={applications}
+                requests={requests}
+                appraisals={filterIcdfmisByScope(
+                  dbIcdfmisAppraisals.length > 0 ? dbIcdfmisAppraisals : buildDefaultAppraisals(projects, applications, requests),
+                  constScope
+                )}
+                committees={filterIcdfmisByScope(
+                  dbIcdfmisCommittees.length > 0 ? dbIcdfmisCommittees : buildDefaultWdcCommittees(dbConstituencies),
+                  constScope
+                )}
+                currentUserName={currentUser.name}
+                zmw={zmw}
+                onSaveAppraisal={handleSaveIcdfmisAppraisal}
+                onDeleteAppraisal={handleDeleteIcdfmisAppraisal}
+                onSaveCommittee={handleSaveIcdfmisCommittee}
+                onDeleteCommittee={handleDeleteIcdfmisCommittee}
+              />
+            )}
+
+            {/* TAB CONTENT: GRZ iCDFMIS CONTRACTS & IPC TRACKING */}
+            {adminSubTab === 'contracts_ipc' && (
+              <IcdfmisContractsIpcPanel
+                constScope={constScope}
+                projects={projects}
+                contracts={filterIcdfmisByScope(
+                  dbIcdfmisContracts.length > 0 ? dbIcdfmisContracts : buildDefaultContractsFromProjects(projects),
+                  constScope
+                )}
+                zmw={zmw}
+                onSaveContract={handleSaveIcdfmisContract}
+                onDeleteContract={handleDeleteIcdfmisContract}
+              />
+            )}
+
+            {/* TAB CONTENT: GRZ iCDFMIS CDF CASHBOOK & PAYMENT VOUCHERS */}
+            {adminSubTab === 'cashbook_vouchers' && (
+              <IcdfmisCashbookVouchersPanel
+                constScope={constScope}
+                constituencies={constScope ? dbConstituencies.filter((c) => normalizeConstituencyKey(c.name) === normalizeConstituencyKey(constScope)) : dbConstituencies}
+                projects={projects}
+                applications={applications}
+                vouchers={filterIcdfmisByScope(dbIcdfmisVouchers, constScope)}
+                currentUserName={currentUser.name}
+                zmw={zmw}
+                onSaveVoucher={handleSaveIcdfmisVoucher}
+                onDeleteVoucher={handleDeleteIcdfmisVoucher}
+              />
+            )}
+
+            {/* TAB CONTENT: GRZ iCDFMIS MONITORING SEP & DATA QUERIES */}
+            {adminSubTab === 'sep_queries' && (
+              <IcdfmisSepDataQueriesPanel
+                constScope={constScope}
+                constituencies={constScope ? dbConstituencies.filter((c) => normalizeConstituencyKey(c.name) === normalizeConstituencyKey(constScope)) : dbConstituencies}
+                projects={projects}
+                applications={applications}
+                committees={filterIcdfmisByScope(
+                  dbIcdfmisCommittees.length > 0 ? dbIcdfmisCommittees : buildDefaultWdcCommittees(dbConstituencies),
+                  constScope
+                )}
+                vouchers={filterIcdfmisByScope(dbIcdfmisVouchers, constScope)}
+                zmw={zmw}
+              />
+            )}
 
             {/* TAB CONTENT: FLAGGED AUDIT DASHBOARD */}
             {adminSubTab === 'flagged' && (
@@ -6771,10 +7950,16 @@ export default function App() {
                           <div><span className="text-mu block text-[10px]">Constituency:</span> <strong className="text-slate-800 text-[11px]">{selectedApplication.constituency}</strong></div>
                           <div><span className="text-mu block text-[10px]">Requested Amount:</span> <strong className="text-slate-800 text-[11px]">{selectedApplication.amount ? zmw(Number(selectedApplication.amount)) : 'N/A'}</strong></div>
                           
-                          {selectedApplication.category === 'Grant' && (
+                          {(selectedApplication.category === 'Grant' || selectedApplication.category === 'Empowerment Loan') && (
                             <>
-                              <div><span className="text-mu block text-[10px]">Business Name:</span> <strong className="text-slate-800 text-[11px]">{selectedApplication.businessName}</strong></div>
+                              <div><span className="text-mu block text-[10px]">Business / Coop Name:</span> <strong className="text-slate-800 text-[11px]">{selectedApplication.businessName}</strong></div>
                               <div><span className="text-mu block text-[10px]">Sector:</span> <strong className="text-slate-800 text-[11px]">{selectedApplication.businessSector}</strong></div>
+                              {selectedApplication.loanRepaymentMonths && (
+                                <div><span className="text-mu block text-[10px]">Repayment Term:</span> <strong className="text-slate-800 text-[11px]">{selectedApplication.loanRepaymentMonths}</strong></div>
+                              )}
+                              {selectedApplication.loanCollateral && (
+                                <div><span className="text-mu block text-[10px]">Security / Guarantee:</span> <strong className="text-slate-800 text-[11px]">{selectedApplication.loanCollateral}</strong></div>
+                              )}
                             </>
                           )}
                           {selectedApplication.category === 'Bursary' && (
@@ -7172,18 +8357,66 @@ export default function App() {
       )}
 
       {/* DYNAMIC PROJECT LEDGER MODAL (CITIZEN + ADMIN VIEW) */}
-      {selectedProject && (
-        <ProjectLedgerModal
-          project={selectedProject}
-          mpName={getProjectMp(selectedProject)}
-          canAdminEdit={Boolean(currentUser && (!currentUser.constituency || currentUser.constituency === selectedProject.constituency))}
-          onClose={() => setSelectedProject(null)}
-          onOpenAdminEdit={() => {
-            const p = selectedProject;
-            setSelectedProject(null);
-            setEditingAdminProject(p);
+      {selectedProject && (() => {
+        const liveProject = allProjects.find((item) => item.id === selectedProject.id) || selectedProject;
+        return (
+          <ProjectLedgerModal
+            project={liveProject}
+            mpName={getProjectMp(liveProject)}
+            canAdminEdit={Boolean(currentUser && (!currentUser.constituency || currentUser.constituency === liveProject.constituency))}
+            lowBandwidthMode={lowBandwidthMode}
+            isWatched={watchlist.projectIds.includes(liveProject.id)}
+            onToggleWatch={() =>
+              setWatchlist((prev) => toggleWatchedProject(prev, liveProject.id))
+            }
+            siteVerification={siteVerifications[liveProject.id]}
+            onSiteVerify={(vote) =>
+              setSiteVerifications((prev) =>
+                recordProjectSiteVerification(prev, liveProject.id, vote)
+              )
+            }
+            onClose={() => setSelectedProject(null)}
+            onOpenAdminEdit={() => {
+              setSelectedProject(null);
+              setEditingAdminProject(liveProject);
+            }}
+            onInspectContractor={(contractorName) => {
+              setSelectedProject(null);
+              setContractorFilterSearch(contractorName);
+              setActiveTab('contractors');
+            }}
+            onPreviewAttachment={(att) => setPreviewAttachment(att)}
+          />
+        );
+      })()}
+
+      {/* COMMUNITY WATCHLIST & FOLLOWED ALERTS MODAL */}
+      {showWatchlistModal && (
+        <WatchlistModal
+          watchlist={watchlist}
+          projects={projects}
+          updates={liveUpdates}
+          announcements={announcements}
+          onRemoveConstituency={(name) =>
+            setWatchlist((prev) => toggleWatchedConstituency(prev, name))
+          }
+          onRemoveProject={(projectId) =>
+            setWatchlist((prev) => toggleWatchedProject(prev, projectId))
+          }
+          onInspectProject={(proj) => setSelectedProject(proj)}
+          onInspectConstituency={(name) => {
+            setSelectedConstName(name);
+            setActiveTab('constituencies');
           }}
-          onPreviewAttachment={(att) => setPreviewAttachment(att)}
+          onClose={() => setShowWatchlistModal(false)}
+        />
+      )}
+
+      {/* PRINTABLE / DOWNLOADABLE ACCOUNTABILITY REPORT CARD MODAL */}
+      {activeReportCardData && (
+        <ConstituencyReportCardModal
+          report={activeReportCardData}
+          onClose={() => setReportCardTarget(null)}
         />
       )}
 

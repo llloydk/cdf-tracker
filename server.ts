@@ -808,8 +808,38 @@ ${JSON.stringify(safeItems)}`;
   // Vite / static file serving
   if (process.env.NODE_ENV !== "production") {
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: {
+        middlewareMode: true,
+        hmr: false,
+        ws: false,
+        watch: null,
+      },
       appType: "spa",
+    });
+    // Runtime environments disable HMR and block standalone WS ports; keep Vite's
+    // CSS/module runtime (updateStyle, createHotContext, ErrorOverlay) intact while
+    // making the WebSocket transport a clean no-op so /@vite/client never opens
+    // a doomed WebSocket connection.
+    app.get("/@vite/client", async (_req, res, next) => {
+      try {
+        const result = await vite.transformRequest("/@vite/client");
+        if (!result?.code) {
+          next();
+          return;
+        }
+        const marker = "const createWebSocketModuleRunnerTransport = (options) => {";
+        const code = result.code.includes(marker)
+          ? result.code.replace(
+              marker,
+              "const createWebSocketModuleRunnerTransport = () => ({ async connect() {}, disconnect() {}, send() {} }); const _disabledWebSocketTransport = (options) => {"
+            )
+          : result.code;
+        res.setHeader("Content-Type", "application/javascript; charset=utf-8");
+        res.setHeader("Cache-Control", "no-cache");
+        res.status(200).send(code);
+      } catch {
+        next();
+      }
     });
     app.use(vite.middlewares);
   } else {

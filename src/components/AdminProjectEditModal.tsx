@@ -16,14 +16,18 @@ import {
   FileSpreadsheet,
   Film,
   Music,
+  Camera,
+  Navigation,
+  ShieldCheck,
 } from 'lucide-react';
-import { DailyExpenditure, ExpenditureAttachment, Project } from '../types';
+import { DailyExpenditure, ExpenditureAttachment, MilestonePhoto, Project, ProjectMilestoneStage } from '../types';
 import { ConstituencyInfo } from '../constituencies';
 import { calculateProjectMetrics, computeDailyLogCompleteness, buildSyncedProjectPayload } from '../lib/cdfCalculations';
-import { processAttachmentFile } from '../lib/imageUtils';
+import { compressImageToBudget, processAttachmentFile } from '../lib/imageUtils';
 import { estimateDocumentBytes, formatFileSize, getAttachmentKind, sanitizeForFirestore } from '../lib/appHelpers';
 import { API_BASE_URL } from '../lib/apiBase';
 import { resolveConstituencyCenter } from '../lib/zambiaGeo';
+import { extractJpegExifGps, verifyPhotoAgainstProjectGps } from '../lib/geoVerification';
 import { zmw } from '../utils';
 
 interface AdminProjectEditModalProps {
@@ -87,6 +91,16 @@ export const AdminProjectEditModal: React.FC<AdminProjectEditModalProps> = ({
     )
   );
   const [dailyLogs, setDailyLogs] = useState<DailyExpenditure[]>(project.dailyLogs || []);
+  const [milestonePhotos, setMilestonePhotos] = useState<MilestonePhoto[]>(project.milestonePhotos || []);
+  const [msStage, setMsStage] = useState<ProjectMilestoneStage>('baseline');
+  const [msCaption, setMsCaption] = useState('');
+  const [msDate, setMsDate] = useState(todayStr);
+  const [msLat, setMsLat] = useState<number | undefined>(undefined);
+  const [msLng, setMsLng] = useState<number | undefined>(undefined);
+  const [msPhotoUrl, setMsPhotoUrl] = useState('');
+  const [msGpsNote, setMsGpsNote] = useState('');
+  const [msError, setMsError] = useState('');
+  const [msUploading, setMsUploading] = useState(false);
 
   // Daily fund entry form state (restored automatically if mobile browser reloads after camera picker)
   const [editingLogId, setEditingLogId] = useState<string | null>(initialDraft?.editingLogId ?? null);
@@ -120,6 +134,7 @@ export const AdminProjectEditModal: React.FC<AdminProjectEditModalProps> = ({
       setLatInput(project.lat != null ? String(project.lat) : '');
       setLngInput(project.lng != null ? String(project.lng) : '');
       setDailyLogs(project.dailyLogs || []);
+      setMilestonePhotos(project.milestonePhotos || []);
       setBaseSpent(
         String(
           project.dailyLogs && project.dailyLogs.length > 0
@@ -140,8 +155,9 @@ export const AdminProjectEditModal: React.FC<AdminProjectEditModalProps> = ({
       }
     } else if (!saving) {
       setDailyLogs(project.dailyLogs || []);
+      setMilestonePhotos(project.milestonePhotos || []);
     }
-  }, [project.id, project.dailyLogs, saving]);
+  }, [project.id, project.dailyLogs, project.milestonePhotos, saving]);
 
   // Persist daily log draft + attachments in sessionStorage so mobile browser resume keeps everything intact.
   // Debounced for text edits so typing never stalls on JSON.stringify of embedded receipt images.
@@ -215,6 +231,7 @@ export const AdminProjectEditModal: React.FC<AdminProjectEditModalProps> = ({
     status,
     contractor: contractor.trim(),
     dailyLogs,
+    ...(milestonePhotos.length > 0 ? { milestonePhotos } : {}),
     ...(parsedLat != null && parsedLng != null ? { lat: parsedLat, lng: parsedLng } : {}),
   };
 
@@ -423,6 +440,146 @@ export const AdminProjectEditModal: React.FC<AdminProjectEditModalProps> = ({
     }
   };
 
+  const handleMilestonePhotoFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    setMsError('');
+    setMsGpsNote('');
+    const inputEl = e.currentTarget;
+    const file = inputEl.files?.[0];
+    if (!file) return;
+    setMsUploading(true);
+    try {
+      const exifCoords = await extractJpegExifGps(file);
+      const { dataUrl } = await compressImageToBudget(file, {
+        maxDimension: 1000,
+        targetMaxBytes: 120 * 1024,
+        initialQuality: 0.72,
+      });
+      setMsPhotoUrl(dataUrl);
+      if (exifCoords) {
+        setMsLat(exifCoords.lat);
+        setMsLng(exifCoords.lng);
+        const check = verifyPhotoAgainstProjectGps(exifCoords.lat, exifCoords.lng, previewProject);
+        setMsGpsNote(
+          check.verified
+            ? `EXIF GPS verified: ${check.distanceKm} km from site`
+            : `EXIF GPS mismatch: ${check.distanceKm} km from site`
+        );
+      } else {
+        setMsGpsNote('No EXIF GPS in photo — you can tag current device GPS below.');
+      }
+    } catch (err: any) {
+      setMsError(err?.message || 'Could not process milestone photo.');
+    } finally {
+      setMsUploading(false);
+      if (inputEl) inputEl.value = '';
+    }
+  };
+
+  const handleCaptureDeviceGpsForPhoto = () => {
+    setMsError('');
+    if (!navigator.geolocation) {
+      setMsError('Device GPS geolocation is unavailable in this browser.');
+      return;
+    }
+    navigator.geolocation.getCurrentPosition(
+      (pos) => {
+        const lat = Number(pos.coords.latitude.toFixed(6));
+        const lng = Number(pos.coords.longitude.toFixed(6));
+        setMsLat(lat);
+        setMsLng(lng);
+        const check = verifyPhotoAgainstProjectGps(lat, lng, previewProject);
+        setMsGpsNote(
+          check.verified
+            ? `Device GPS verified: ${check.distanceKm} km from site`
+            : `Device GPS mismatch: ${check.distanceKm} km from site`
+        );
+      },
+      () => {
+        setMsError('Could not read device GPS location. Ensure location permission is granted.');
+      },
+      { enableHighAccuracy: true, timeout: 6000 }
+    );
+  };
+
+  const handleAddMilestonePhoto = async () => {
+    setMsError('');
+    setSaveError('');
+    if (!msPhotoUrl) {
+      setMsError('Choose a site photo first.');
+      return;
+    }
+    const gpsCheck = verifyPhotoAgainstProjectGps(msLat, msLng, previewProject);
+    const newPhoto: MilestonePhoto = {
+      id: 'MS-' + Date.now().toString(36).toUpperCase(),
+      stage: msStage,
+      caption: msCaption.trim() || `${msStage.replace('_', ' ')} site progress`,
+      imageUrl: msPhotoUrl,
+      takenAt: msDate || todayStr,
+      uploadedBy: adminActorLabel,
+      ...(msLat != null && msLng != null ? { lat: msLat, lng: msLng } : {}),
+      ...(gpsCheck.distanceKm != null ? { gpsDistanceKm: gpsCheck.distanceKm } : {}),
+      gpsVerified: gpsCheck.verified,
+      gpsStatus: gpsCheck.status,
+    };
+
+    const nextPhotos = [newPhoto, ...milestonePhotos];
+    const draft: Project = {
+      ...previewProject,
+      milestonePhotos: nextPhotos,
+    };
+    const synced = sanitizeForFirestore(buildSyncedProjectPayload(draft));
+    if (estimateDocumentBytes(synced) > 920_000) {
+      setMsError('Combined photos exceed the 920KB Firestore safety limit. Remove an older photo first.');
+      return;
+    }
+
+    setSaving(true);
+    try {
+      await onSaveProject(
+        synced,
+        `Uploaded ${msStage} milestone photo (${gpsCheck.status === 'verified' ? `GPS verified ${gpsCheck.distanceKm} km` : gpsCheck.status})`,
+        project.spent,
+        synced.spent
+      );
+      setMilestonePhotos(nextPhotos);
+      setMsPhotoUrl('');
+      setMsCaption('');
+      setMsLat(undefined);
+      setMsLng(undefined);
+      setMsGpsNote('');
+      setSaveNotice('Milestone photo & GPS verification saved to live timeline.');
+    } catch (err: any) {
+      setMsError(err?.message || 'Could not save milestone photo.');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleDeleteMilestonePhoto = async (photoId: string) => {
+    const nextPhotos = milestonePhotos.filter((m) => m.id !== photoId);
+    const draft: Project = {
+      ...previewProject,
+      milestonePhotos: nextPhotos,
+    };
+    const synced = sanitizeForFirestore(buildSyncedProjectPayload(draft));
+    setSaving(true);
+    setSaveError('');
+    try {
+      await onSaveProject(
+        synced,
+        'Removed a milestone timeline photo',
+        project.spent,
+        synced.spent
+      );
+      setMilestonePhotos(nextPhotos);
+      setSaveNotice('Milestone photo removed.');
+    } catch (err: any) {
+      setSaveError(err?.message || 'Could not remove milestone photo.');
+    } finally {
+      setSaving(false);
+    }
+  };
+
   const sortedLogs = [...dailyLogs].sort((a, b) =>
     `${b.date || ''}_${b.recordedAt || ''}`.localeCompare(`${a.date || ''}_${a.recordedAt || ''}`)
   );
@@ -458,7 +615,7 @@ export const AdminProjectEditModal: React.FC<AdminProjectEditModalProps> = ({
           </button>
         </div>
 
-        {/* Hidden file input kept strictly OUTSIDE any form to prevent accidental submits or resets */}
+        {/* Hidden file inputs kept strictly OUTSIDE any form to prevent accidental submits or resets */}
         <input
           id="admin-project-evidence-upload"
           type="file"
@@ -468,6 +625,15 @@ export const AdminProjectEditModal: React.FC<AdminProjectEditModalProps> = ({
           onChange={handleFileUpload}
           className="sr-only"
           aria-label="Upload evidence files or photos"
+        />
+        <input
+          id="admin-milestone-photo-upload"
+          type="file"
+          accept="image/*"
+          disabled={msUploading || saving}
+          onChange={handleMilestonePhotoFileChange}
+          className="sr-only"
+          aria-label="Upload milestone site photo"
         />
 
         {/* Live Auto-Calculated Sync Bar */}
@@ -988,6 +1154,165 @@ export const AdminProjectEditModal: React.FC<AdminProjectEditModalProps> = ({
                     </div>
                   );
                 })}
+              </div>
+            )}
+          </div>
+
+          {/* Section 4: Before / Mid / Handover Photo Timeline & GPS Verification */}
+          <div className="bg-emerald-50/40 border border-emerald-200 rounded-2xl p-4 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-emerald-200/70 pb-2.5">
+              <div>
+                <h4 className="font-serif font-bold text-sm text-emerald-950 flex items-center gap-1.5">
+                  <Camera className="w-4 h-4 text-forest" />
+                  <span>4. Before &amp; After Milestone Photos &amp; GPS Verification ({milestonePhotos.length})</span>
+                </h4>
+                <p className="text-[11px] text-slate-600">
+                  Upload Baseline, Mid-Construction, or Handover photos. EXIF GPS metadata is read automatically or tagged via device GPS.
+                </p>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
+              <div className="space-y-1">
+                <label className="text-slate-700 font-semibold block">Milestone Stage</label>
+                <select
+                  value={msStage}
+                  onChange={(e) => setMsStage(e.target.value as ProjectMilestoneStage)}
+                  className="w-full px-3 py-2 border border-bo rounded-xl text-xs bg-white focus:outline-none focus:border-forest"
+                >
+                  <option value="baseline">01. Baseline (Before)</option>
+                  <option value="mid_construction">02. Mid-Construction</option>
+                  <option value="handover">03. Handover (After)</option>
+                </select>
+              </div>
+              <div className="space-y-1">
+                <label className="text-slate-700 font-semibold block">Photo Date</label>
+                <input
+                  type="date"
+                  value={msDate}
+                  onChange={(e) => setMsDate(e.target.value)}
+                  className="w-full px-3 py-2 border border-bo rounded-xl text-xs bg-white focus:outline-none focus:border-forest"
+                />
+              </div>
+              <div className="space-y-1">
+                <label className="text-slate-700 font-semibold block">Caption</label>
+                <input
+                  type="text"
+                  placeholder="e.g. Completed classroom roof trusses"
+                  value={msCaption}
+                  onChange={(e) => setMsCaption(e.target.value)}
+                  className="w-full px-3 py-2 border border-bo rounded-xl text-xs bg-white focus:outline-none focus:border-forest"
+                />
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-3 text-xs">
+              <label
+                htmlFor="admin-milestone-photo-upload"
+                aria-disabled={msUploading || saving}
+                className={`inline-flex items-center gap-1.5 bg-white hover:bg-emerald-50 border border-forest/40 text-forest font-semibold px-3 py-2 rounded-xl cursor-pointer transition-colors ${
+                  msUploading || saving ? 'opacity-60 pointer-events-none' : ''
+                }`}
+              >
+                <Camera className="w-3.5 h-3.5" />
+                <span>{msUploading ? 'Reading EXIF GPS & compressing...' : 'Choose Milestone Photo'}</span>
+              </label>
+
+              <button
+                type="button"
+                onClick={handleCaptureDeviceGpsForPhoto}
+                className="inline-flex items-center gap-1.5 bg-white hover:bg-slate-50 border border-bo text-ink font-medium px-3 py-2 rounded-xl cursor-pointer transition-colors"
+              >
+                <Navigation className="w-3.5 h-3.5 text-forest" />
+                <span>Tag Device GPS</span>
+              </button>
+
+              {msPhotoUrl && (
+                <button
+                  type="button"
+                  onClick={handleAddMilestonePhoto}
+                  disabled={saving}
+                  className="bg-forest hover:bg-leaf disabled:opacity-50 text-white font-semibold px-4 py-2 rounded-xl cursor-pointer transition-colors ml-auto"
+                >
+                  {saving ? 'Saving...' : 'Save Milestone Photo'}
+                </button>
+              )}
+            </div>
+
+            {msGpsNote && (
+              <p className="text-[11px] font-medium text-slate-700 flex items-center gap-1.5">
+                <ShieldCheck className="w-3.5 h-3.5 text-forest shrink-0" />
+                <span>{msGpsNote}</span>
+              </p>
+            )}
+
+            {msPhotoUrl && (
+              <div className="inline-flex items-center gap-3 bg-white border border-bo rounded-xl p-2">
+                <img src={msPhotoUrl} alt="Pending milestone" className="w-16 h-16 rounded-lg object-cover border border-bo/60" />
+                <div className="text-[11px] text-mu">
+                  Ready to save to timeline
+                  {msLat != null && msLng != null && (
+                    <div className="font-mono text-ink mt-0.5">{msLat}, {msLng}</div>
+                  )}
+                </div>
+              </div>
+            )}
+
+            {msError && (
+              <div className="bg-red-50 border border-red-200 text-red-700 rounded-xl px-3 py-2 text-xs font-medium">
+                {msError}
+              </div>
+            )}
+
+            {milestonePhotos.length > 0 && (
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 pt-1">
+                {milestonePhotos.map((mpItem) => (
+                  <div key={mpItem.id} className="bg-white border border-bo rounded-xl p-2 flex items-start gap-2.5">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        onPreviewAttachment({
+                          id: mpItem.id,
+                          name: `${mpItem.stage} — ${mpItem.caption}`,
+                          type: 'image/jpeg',
+                          dataUrl: mpItem.imageUrl,
+                          uploadedAt: mpItem.takenAt,
+                        })
+                      }
+                      className="shrink-0 cursor-pointer"
+                    >
+                      <img src={mpItem.imageUrl} alt={mpItem.caption} className="w-14 h-14 rounded-lg object-cover border border-bo/60" />
+                    </button>
+                    <div className="min-w-0 flex-1 space-y-0.5 text-[11px]">
+                      <div className="font-semibold text-ink capitalize">
+                        {mpItem.stage.replace('_', ' ')}
+                      </div>
+                      <div className="text-mu truncate">{mpItem.caption}</div>
+                      <div className="text-[10px] font-mono text-mu">{mpItem.takenAt}</div>
+                      <div className={`text-[10px] font-semibold ${
+                        mpItem.gpsStatus === 'verified'
+                          ? 'text-emerald-700'
+                          : mpItem.gpsStatus === 'mismatch'
+                            ? 'text-red-700'
+                            : 'text-mu'
+                      }`}>
+                        {mpItem.gpsStatus === 'verified'
+                          ? `GPS Verified (${mpItem.gpsDistanceKm} km)`
+                          : mpItem.gpsStatus === 'mismatch'
+                            ? `Outside Site (${mpItem.gpsDistanceKm} km)`
+                            : 'No GPS tag'}
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      aria-label="Remove milestone photo"
+                      onClick={() => handleDeleteMilestonePhoto(mpItem.id)}
+                      className="text-red-500 hover:text-red-700 p-1 cursor-pointer"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                ))}
               </div>
             )}
           </div>

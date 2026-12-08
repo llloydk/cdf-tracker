@@ -143,6 +143,200 @@
         "attachments": { "type": "array" }
       },
       "required": ["id", "title", "body", "type", "postedBy", "date"]
+    },
+    "WdcCommittee": {
+      "title": "WdcCommittee",
+      "description": "GRZ iCDFMIS Ward Development Committee and community group membership record",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "province": { "type": "string" },
+        "district": { "type": "string" },
+        "constituency": { "type": "string" },
+        "wardName": { "type": "string" },
+        "zoneName": { "type": "string" },
+        "chairpersonName": { "type": "string" },
+        "chairpersonPhone": { "type": "string" },
+        "secretaryName": { "type": "string" },
+        "memberCount": { "type": "number" },
+        "activeGroupMembers": { "type": "number" },
+        "status": { "type": "string" },
+        "lastSittingDate": { "type": "string" }
+      },
+      "required": ["id", "province", "district", "constituency", "wardName", "chairpersonName", "status"]
+    },
+    "AppraisalRecord": {
+      "title": "AppraisalRecord",
+      "description": "GRZ iCDFMIS Desk Appraisal, Engineers Field Appraisal, and Grant Field Appraisal record",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "targetType": { "type": "string" },
+        "targetId": { "type": "string" },
+        "targetTitle": { "type": "string" },
+        "component": { "type": "string" },
+        "constituency": { "type": "string" },
+        "wardName": { "type": "string" },
+        "stage": { "type": "string" },
+        "appraisalType": { "type": "string" },
+        "appraisedBy": { "type": "string" },
+        "roleLevel": { "type": "string" },
+        "docsVerified": { "type": "boolean" },
+        "siteVerified": { "type": "boolean" },
+        "estimatedCost": { "type": "number" },
+        "remarks": { "type": "string" },
+        "date": { "type": "string" }
+      },
+      "required": ["id", "targetId", "targetTitle", "constituency", "stage", "appraisalType"]
+    },
+    "ContractIpcRecord": {
+      "title": "ContractIpcRecord",
+      "description": "GRZ iCDFMIS Contract and Interim Payment Certificate (IPC) tracking record",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "projectId": { "type": "string" },
+        "projectName": { "type": "string" },
+        "constituency": { "type": "string" },
+        "contractorName": { "type": "string" },
+        "contractorGrade": { "type": "string" },
+        "contractType": { "type": "string" },
+        "contractSum": { "type": "number" },
+        "variationAmount": { "type": "number" },
+        "ipcNumber": { "type": "string" },
+        "ipcCertifiedGross": { "type": "number" },
+        "retentionPct": { "type": "number" },
+        "ipcStatus": { "type": "string" },
+        "completionDate": { "type": "string" },
+        "updatedAt": { "type": "string" }
+      },
+      "required": ["id", "projectId", "projectName", "constituency", "contractorName", "contractSum", "ipcNumber", "ipcStatus"]
+    },
+    "CashbookVoucherRecord": {
+      "title": "CashbookVoucherRecord",
+      "description": "GRZ iCDFMIS Constituency Cashbook and Payment Voucher record",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "entryKind": { "type": "string" },
+        "voucherNo": { "type": "string" },
+        "accountType": { "type": "string" },
+        "constituency": { "type": "string" },
+        "district": { "type": "string" },
+        "payeeOrSource": { "type": "string" },
+        "particulars": { "type": "string" },
+        "amount": { "type": "number" },
+        "repaymentReturned": { "type": "number" },
+        "status": { "type": "string" },
+        "date": { "type": "string" },
+        "recordedBy": { "type": "string" }
+      },
+      "required": ["id", "entryKind", "voucherNo", "accountType", "constituency", "payeeOrSource", "amount", "status", "date"]
+    },
+    "SupportFundTracker": {
+      "title": "SupportFundTracker",
+      "description": "Support, Requested Project, Fund Utilization, and Revolving Empowerment Loan Repayment tracker",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "sourceKind": { "type": "string" },
+        "sourceId": { "type": "string" },
+        "category": { "type": "string" },
+        "title": { "type": "string" },
+        "beneficiaryName": { "type": "string" },
+        "nrc": { "type": "string" },
+        "constituency": { "type": "string" },
+        "sourceStatus": { "type": "string" },
+        "approvedAmount": { "type": "number" },
+        "disbursedAmount": { "type": "number" },
+        "disbursementDate": { "type": "string" },
+        "repaymentTermMonths": { "type": "number" },
+        "gracePeriodMonths": { "type": "number" },
+        "repaymentStartDate": { "type": "string" },
+        "utilizationItems": { "type": "array" },
+        "loanRepayments": { "type": "array" },
+        "notes": { "type": "string" },
+        "updatedAt": { "type": "string" }
+      },
+      "required": ["id", "sourceKind", "sourceId", "category", "title", "constituency", "approvedAmount", "disbursedAmount", "updatedAt"]
+    },
+    "IcdfmisSupplierAccount": {
+      "title": "IcdfmisSupplierAccount",
+      "description": "GRZ iCDFMIS Supplier Account directory entry",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "name": { "type": "string" },
+        "tpin": { "type": "string" },
+        "category": { "type": "string" },
+        "bankOrMobile": { "type": "string" },
+        "accountNumber": { "type": "string" },
+        "constituency": { "type": "string" },
+        "status": { "type": "string" },
+        "createdAt": { "type": "string" }
+      },
+      "required": ["id", "name", "tpin", "category", "constituency", "status"]
+    },
+    "IcdfmisRequisitionRecord": {
+      "title": "IcdfmisRequisitionRecord",
+      "description": "GRZ iCDFMIS Requisitions (SEP, Projects, Operating Cost)",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "reqNo": { "type": "string" },
+        "stream": { "type": "string" },
+        "accountType": { "type": "string" },
+        "title": { "type": "string" },
+        "supplierId": { "type": "string" },
+        "supplierName": { "type": "string" },
+        "constituency": { "type": "string" },
+        "amount": { "type": "number" },
+        "purpose": { "type": "string" },
+        "status": { "type": "string" },
+        "date": { "type": "string" },
+        "createdBy": { "type": "string" }
+      },
+      "required": ["id", "reqNo", "stream", "accountType", "title", "supplierName", "constituency", "amount", "status"]
+    },
+    "IcdfmisBursaryScheduleRecord": {
+      "title": "IcdfmisBursaryScheduleRecord",
+      "description": "GRZ iCDFMIS Primary, Secondary, and Skills Development Bursary Schedule",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "stream": { "type": "string" },
+        "learnerName": { "type": "string" },
+        "nrcOrStudentId": { "type": "string" },
+        "institution": { "type": "string" },
+        "constituency": { "type": "string" },
+        "wardName": { "type": "string" },
+        "academicTerm": { "type": "string" },
+        "tuitionFee": { "type": "number" },
+        "boardingOrToolsFee": { "type": "number" },
+        "status": { "type": "string" },
+        "date": { "type": "string" }
+      },
+      "required": ["id", "stream", "learnerName", "institution", "constituency", "tuitionFee", "status"]
+    },
+    "IcdfmisProcessWorkflowRecord": {
+      "title": "IcdfmisProcessWorkflowRecord",
+      "description": "GRZ iCDFMIS CDF Process Status & Multi-Tier Governance Progression",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "referenceId": { "type": "string" },
+        "title": { "type": "string" },
+        "stream": { "type": "string" },
+        "constituency": { "type": "string" },
+        "district": { "type": "string" },
+        "wardName": { "type": "string" },
+        "currentTier": { "type": "string" },
+        "progressPct": { "type": "number" },
+        "dataEntryOfficer": { "type": "string" },
+        "remarks": { "type": "string" },
+        "lastActionDate": { "type": "string" }
+      },
+      "required": ["id", "referenceId", "title", "stream", "constituency", "currentTier", "progressPct"]
     }
   },
   "firestore": {
@@ -177,6 +371,42 @@
     "announcements": {
       "schema": "Announcement",
       "description": "Collection of public announcements and attached media/documents"
+    },
+    "icdfmis_committees": {
+      "schema": "WdcCommittee",
+      "description": "Collection of WDC & Community Committee records"
+    },
+    "icdfmis_appraisals": {
+      "schema": "AppraisalRecord",
+      "description": "Collection of Desk & Engineers/Grant Field Appraisal records"
+    },
+    "icdfmis_contracts": {
+      "schema": "ContractIpcRecord",
+      "description": "Collection of Contract & Interim Payment Certificate (IPC) records"
+    },
+    "icdfmis_vouchers": {
+      "schema": "CashbookVoucherRecord",
+      "description": "Collection of Constituency Cashbook entries and Payment Vouchers"
+    },
+    "icdfmis_support_trackers": {
+      "schema": "SupportFundTracker",
+      "description": "Collection of Support Fund Utilization & Loan Repayment Tracker records"
+    },
+    "icdfmis_suppliers": {
+      "schema": "IcdfmisSupplierAccount",
+      "description": "Collection of GRZ iCDFMIS registered Supplier Accounts"
+    },
+    "icdfmis_requisitions": {
+      "schema": "IcdfmisRequisitionRecord",
+      "description": "Collection of SEP, Project, and Operating Cost Requisitions"
+    },
+    "icdfmis_bursary_schedules": {
+      "schema": "IcdfmisBursaryScheduleRecord",
+      "description": "Collection of Primary, Secondary, and Skills Development Bursary Schedules"
+    },
+    "icdfmis_process_workflows": {
+      "schema": "IcdfmisProcessWorkflowRecord",
+      "description": "Collection of CDF Process Status and Data Entry Track records"
     }
   }
 }

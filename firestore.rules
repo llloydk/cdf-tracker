@@ -50,5 +50,55 @@ service cloud.firestore {
     match /citizens/{citizenId} {
       allow read, write: if true;
     }
+
+    // iCDFMIS Ward Development & Community Committees
+    match /icdfmis_committees/{committeeId} {
+      allow read, write: if true;
+    }
+
+    // iCDFMIS Desk & Field Appraisals
+    match /icdfmis_appraisals/{appraisalId} {
+      allow read, write: if true;
+    }
+
+    // iCDFMIS Contracts & Interim Payment Certificates (IPCs)
+    match /icdfmis_contracts/{contractId} {
+      allow read, write: if true;
+    }
+
+    // iCDFMIS Constituency Cashbook & Payment Vouchers
+    match /icdfmis_vouchers/{voucherId} {
+      allow read, write: if true;
+    }
+
+    // iCDFMIS Support Fund Utilization & Loan Repayment Trackers
+    match /icdfmis_support_trackers/{trackerId} {
+      allow read: if true;
+      allow write: if trackerId.size() <= 128;
+    }
+
+    // iCDFMIS Registered Supplier Accounts
+    match /icdfmis_suppliers/{supplierId} {
+      allow read: if true;
+      allow write: if supplierId.size() <= 128;
+    }
+
+    // iCDFMIS SEP, Project & Operating Cost Requisitions
+    match /icdfmis_requisitions/{reqId} {
+      allow read: if true;
+      allow write: if reqId.size() <= 128;
+    }
+
+    // iCDFMIS Primary, Secondary & Skills Bursary Schedules
+    match /icdfmis_bursary_schedules/{scheduleId} {
+      allow read: if true;
+      allow write: if scheduleId.size() <= 128;
+    }
+
+    // iCDFMIS CDF Process Status & Multi-Tier Workflows
+    match /icdfmis_process_workflows/{workflowId} {
+      allow read: if true;
+      allow write: if workflowId.size() <= 128;
+    }
   }
 }

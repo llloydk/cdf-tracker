@@ -29,6 +29,7 @@ interface SynchronizedSummaryBarProps {
   filteredProjectsCount?: number;
   testId?: string;
   labels?: SynchronizedSummaryLabels;
+  actionSlot?: React.ReactNode;
 }
 
 export const SynchronizedSummaryBar: React.FC<SynchronizedSummaryBarProps> = ({
@@ -39,6 +40,7 @@ export const SynchronizedSummaryBar: React.FC<SynchronizedSummaryBarProps> = ({
   filteredProjectsCount,
   testId,
   labels,
+  actionSlot,
 }) => {
   const showFilterNote =
     typeof filteredProjectsCount === 'number' && filteredProjectsCount !== summary.projectsCount;
@@ -53,7 +55,7 @@ export const SynchronizedSummaryBar: React.FC<SynchronizedSummaryBarProps> = ({
           <h3 className="font-serif font-bold text-base text-ink leading-snug">{title}</h3>
           {subtitle && <p className="text-xs text-mu mt-0.5">{subtitle}</p>}
         </div>
-        <div className="flex flex-wrap items-center gap-2 text-xs text-mu tabular-nums">
+        <div className="flex flex-wrap items-center gap-2.5 text-xs text-mu tabular-nums">
           {showFilterNote && (
             <>
               <span className="font-semibold text-forest">
@@ -67,6 +69,7 @@ export const SynchronizedSummaryBar: React.FC<SynchronizedSummaryBarProps> = ({
               ? `${constScope} Scope (${summary.constituenciesCount} constituency)`
               : `National Live Registry (${summary.constituenciesCount} constituencies)`)}
           </span>
+          {actionSlot}
         </div>
       </div>
 

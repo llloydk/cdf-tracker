@@ -21,6 +21,22 @@ export interface DailyExpenditure {
   recordedAt: string;
 }
 
+export type ProjectMilestoneStage = 'baseline' | 'mid_construction' | 'handover';
+
+export interface MilestonePhoto {
+  id: string;
+  stage: ProjectMilestoneStage;
+  caption: string;
+  imageUrl: string;
+  takenAt: string;
+  uploadedBy: string;
+  lat?: number;
+  lng?: number;
+  gpsDistanceKm?: number;
+  gpsVerified?: boolean;
+  gpsStatus?: 'verified' | 'mismatch' | 'unverified';
+}
+
 export interface Project {
   id: string;
   name: string;
@@ -37,6 +53,7 @@ export interface Project {
   mp: string;
   contractor?: string;
   dailyLogs?: DailyExpenditure[];
+  milestonePhotos?: MilestonePhoto[];
   lastUpdated?: string;
   lat?: number;
   lng?: number;
@@ -136,7 +153,7 @@ export interface SystemUser {
 
 export interface Application {
   id: string;
-  category: 'Grant' | 'Bursary' | 'Agricultural Support';
+  category: 'Grant' | 'Bursary' | 'Agricultural Support' | 'Empowerment Loan';
   applicantName: string;
   nrc: string;
   contact: string;
@@ -144,9 +161,11 @@ export interface Application {
   constituency: string;
   amount: string;
   purpose: string;
-  // Specific to Grant:
+  // Specific to Grant / Empowerment Loan:
   businessName?: string;
   businessSector?: string;
+  loanRepaymentMonths?: string;
+  loanCollateral?: string;
   // Specific to Bursary:
   institution?: string;
   levelOfStudy?: string;
@@ -173,6 +192,8 @@ export interface LiveUpdate {
     | 'create_constituency' | 'update_constituency' | 'delete_constituency'
     | 'create_payment' | 'update_payment' | 'delete_payment'
     | 'create_citizen' | 'update_citizen'
+    | 'icdfmis_appraisal' | 'icdfmis_committee' | 'icdfmis_ipc' | 'icdfmis_voucher' | 'icdfmis_cashbook'
+    | 'icdfmis_support_tracker' | 'icdfmis_loan_repayment' | 'icdfmis_requisition' | 'icdfmis_bursary' | 'icdfmis_workflow'
     | 'login' | 'logout' | 'failed_login'
     | 'general';
   targetId: string;
@@ -210,4 +231,205 @@ export interface Announcement {
   date: string;
   attachments?: AnnouncementAttachment[];
 }
+
+export type IcdfmisCdfAccountType =
+  | 'Community Projects Account'
+  | 'Bursary Account'
+  | 'Empowerment Grant Account'
+  | 'Empowerment Loan & Revolving Fund'
+  | 'Administration Account'
+  | 'Disaster Account';
+
+export type IcdfmisAppraisalStage =
+  | 'WDC Intake'
+  | 'Desk Appraisal'
+  | 'Field Appraisal'
+  | 'CDFC Approved'
+  | 'PLGO Ratified'
+  | 'Disbursed'
+  | 'Deferred / Rejected';
+
+export interface WdcCommittee {
+  id: string;
+  province: string;
+  district: string;
+  constituency: string;
+  wardName: string;
+  zoneName?: string;
+  chairpersonName: string;
+  chairpersonPhone: string;
+  secretaryName: string;
+  memberCount: number;
+  activeGroupMembers: number;
+  status: 'Active' | 'Pending Reconstitution' | 'Suspended';
+  lastSittingDate: string;
+}
+
+export interface AppraisalRecord {
+  id: string;
+  targetType: 'Project' | 'Application' | 'Request';
+  targetId: string;
+  targetTitle: string;
+  component:
+    | 'Community Projects'
+    | 'Secondary School Bursaries'
+    | 'Skills Development Bursaries'
+    | 'Empowerment Grants'
+    | 'Empowerment Loans'
+    | 'Agricultural Support';
+  constituency: string;
+  wardName: string;
+  stage: IcdfmisAppraisalStage;
+  appraisalType: 'Desk Appraisal' | 'Engineers Field Appraisal' | 'Grant Field Appraisal';
+  appraisedBy: string;
+  roleLevel: 'WDC' | 'CDFC' | 'PLGO' | 'LA Technical';
+  docsVerified: boolean;
+  siteVerified: boolean;
+  estimatedCost: number;
+  remarks: string;
+  date: string;
+}
+
+export interface ContractIpcRecord {
+  id: string;
+  projectId: string;
+  projectName: string;
+  constituency: string;
+  contractorName: string;
+  contractorGrade: 'NCC Grade 1' | 'NCC Grade 2' | 'NCC Grade 3' | 'NCC Grade 4' | 'NCC Grade 5' | 'NCC Grade 6';
+  contractType: 'Works' | 'Goods' | 'Consultancy';
+  contractSum: number;
+  variationAmount: number;
+  ipcNumber: string;
+  ipcCertifiedGross: number;
+  retentionPct: number;
+  ipcStatus: 'Draft' | 'Engineer Certified' | 'LA Verified' | 'Paid';
+  completionDate: string;
+  updatedAt: string;
+}
+
+export interface CashbookVoucherRecord {
+  id: string;
+  entryKind: 'Payment Voucher' | 'Cashbook Receipt' | 'Cashbook Payment';
+  voucherNo: string;
+  accountType: IcdfmisCdfAccountType;
+  constituency: string;
+  district: string;
+  payeeOrSource: string;
+  particulars: string;
+  amount: number;
+  repaymentReturned?: number;
+  status: 'Pending CDFC' | 'Audit Verified' | 'LA Approved' | 'Paid';
+  date: string;
+  recordedBy: string;
+}
+
+export interface FundUtilizationItem {
+  id: string;
+  date: string;
+  category: 'Equipment & Tools' | 'Stock & Inventory' | 'Farm Inputs' | 'Tuition & Boarding' | 'Civil Materials & Labour' | 'Operating Expense';
+  description: string;
+  supplierName: string;
+  receiptNo: string;
+  amount: number;
+  verified: boolean;
+}
+
+export type LoanPaymentChannel =
+  | 'MTN MoMo'
+  | 'Airtel Money'
+  | 'Zamtel Kwacha'
+  | 'Council Bank Deposit'
+  | 'LA Cashbook Receipt';
+
+export interface LoanRepaymentInstallment {
+  id: string;
+  date: string;
+  amount: number;
+  channel: LoanPaymentChannel;
+  receiptNo: string;
+  notes?: string;
+  recordedBy: string;
+}
+
+export interface SupportFundTrackerRecord {
+  id: string;
+  sourceKind: 'Application' | 'Request';
+  sourceId: string;
+  category: 'Empowerment Loan' | 'Grant' | 'Bursary' | 'Agricultural Support' | 'Community Request';
+  title: string;
+  beneficiaryName: string;
+  nrc?: string;
+  constituency: string;
+  sourceStatus: string;
+  approvedAmount: number;
+  disbursedAmount: number;
+  disbursementDate?: string;
+  repaymentTermMonths: number;
+  gracePeriodMonths: number;
+  repaymentStartDate?: string;
+  utilizationItems: FundUtilizationItem[];
+  loanRepayments: LoanRepaymentInstallment[];
+  notes?: string;
+  updatedAt: string;
+}
+
+export interface IcdfmisSupplierAccount {
+  id: string;
+  name: string;
+  tpin: string;
+  category: 'Civil Contractor' | 'Hardware & Materials' | 'Training & School' | 'Agri-Inputs' | 'General Services';
+  bankOrMobile: string;
+  accountNumber: string;
+  constituency: string;
+  status: 'Active' | 'Pending Audit' | 'Suspended';
+  createdAt: string;
+}
+
+export interface IcdfmisRequisitionRecord {
+  id: string;
+  reqNo: string;
+  stream: 'REQUISITIONS-SEP' | 'REQUISITIONS-PROJECTS' | 'OPERATING-COST';
+  accountType: IcdfmisCdfAccountType;
+  title: string;
+  supplierId?: string;
+  supplierName: string;
+  constituency: string;
+  amount: number;
+  purpose: string;
+  status: 'Draft' | 'WDC Verified' | 'CDFC Approved' | 'LA Payment' | 'Paid';
+  date: string;
+  createdBy: string;
+}
+
+export interface IcdfmisBursaryScheduleRecord {
+  id: string;
+  stream: 'Primary Bursary' | 'Secondary Boarding Bursary' | 'Skills Development Bursary';
+  learnerName: string;
+  nrcOrStudentId: string;
+  institution: string;
+  constituency: string;
+  wardName: string;
+  academicTerm: string;
+  tuitionFee: number;
+  boardingOrToolsFee: number;
+  status: 'WDC Shortlisted' | 'CDFC Approved' | 'School Paid' | 'Completed';
+  date: string;
+}
+
+export interface IcdfmisProcessWorkflowRecord {
+  id: string;
+  referenceId: string;
+  title: string;
+  stream: 'Projects' | 'Grants' | 'Empowerment Loans' | 'Primary Bursary' | 'Secondary Bursary' | 'Skills Bursary';
+  constituency: string;
+  district: string;
+  wardName: string;
+  currentTier: 'WDC Menu' | 'CDFC Menu' | 'LA Admin Menu' | 'PLGO Menu' | 'Finance Menu';
+  progressPct: number;
+  dataEntryOfficer: string;
+  remarks: string;
+  lastActionDate: string;
+}
+
 

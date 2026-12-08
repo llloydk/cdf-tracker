@@ -2,6 +2,8 @@ import { doc, getDoc, setDoc, collection, getDocs, writeBatch } from 'firebase/f
 import { db, handleFirestoreError, OperationType } from './firebase';
 import { Project, PaymentMethod } from '../types';
 import { ALL_CONSTITUENCIES_ENRICHED } from '../constituencies';
+import { resolveSeededContractor, enrichSeededProjectsWithContractors } from './contractorScorecard';
+export { resolveSeededContractor, enrichSeededProjectsWithContractors };
 
 const CURATED_PROJECTS: Project[] = [
   {id:'P001',name:'Matero Primary School Block',constituency:'Matero',province:'Lusaka',sector:'Education',budget:850000,spent:820000,pct:96,status:'complete',mp:'Hon. Miles Sampa'},
@@ -74,7 +76,7 @@ const FILLER_PROJECTS: Project[] = ALL_CONSTITUENCIES_ENRICHED
     const budget = 400_000 + (h % 45) * 100_000; // 400K – 4.9M ZMW
     const pct = status === 'complete' ? 100 : status === 'planned' ? 0 : 15 + (h % 75); // 15–89%
     const spent = Math.round(budget * (pct / 100));
-    return {
+    const baseProj: Project = {
       id: 'PF' + (idx + 1).toString().padStart(3, '0'),
       name: `${c.name} ${PROJECT_NOUN[sector]}`,
       constituency: c.name,
@@ -85,10 +87,17 @@ const FILLER_PROJECTS: Project[] = ALL_CONSTITUENCIES_ENRICHED
       pct,
       status,
       mp: c.mp,
-    } as Project;
+    };
+    return {
+      ...baseProj,
+      contractor: resolveSeededContractor(baseProj),
+    };
   });
 
-export const DEF_PROJECTS: Project[] = [...CURATED_PROJECTS, ...FILLER_PROJECTS];
+export const DEF_PROJECTS: Project[] = [
+  ...CURATED_PROJECTS.map((p) => ({ ...p, contractor: resolveSeededContractor(p) })),
+  ...FILLER_PROJECTS,
+];
 
 const DEF_PAYMENT_METHODS: PaymentMethod[] = [
   {id:'mtn',    name:'MTN Mobile Money', icon:'📱', color:'#FFCB05', detailLabel:'MTN MoMo Number', detail:'096 000 0000', note:'Dial *303# or use the MTN MoMo app to send.'},
