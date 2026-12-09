@@ -63,7 +63,7 @@ import { useTranslation } from 'react-i18next';
 import { db, handleFirestoreError, OperationType } from './lib/firebase';
 import { seedDatabase, DEF_PROJECTS, enrichSeededProjectsWithContractors } from './lib/dbSeeder';
 import { ALL_CONSTITUENCIES, ALL_CONSTITUENCIES_ENRICHED, ConstituencyInfo } from './constituencies';
-import { Project, Report, ProjectRequest, PaymentMethod, CitizenAccount, SystemUser, Application, LiveUpdate, Announcement, AnnouncementAttachment, RequestComment, ExpenditureAttachment, WdcCommittee, AppraisalRecord, ContractIpcRecord, CashbookVoucherRecord, SupportFundTrackerRecord, LoanRepaymentInstallment, IcdfmisSupplierAccount, IcdfmisRequisitionRecord, IcdfmisBursaryScheduleRecord, IcdfmisProcessWorkflowRecord } from './types';
+import { Project, ProjectPipelineStage, Report, ProjectRequest, PaymentMethod, CitizenAccount, SystemUser, Application, LiveUpdate, Announcement, AnnouncementAttachment, RequestComment, ExpenditureAttachment, WdcCommittee, AppraisalRecord, ContractIpcRecord, CashbookVoucherRecord, SupportFundTrackerRecord, SupportPipelineStage, LoanRepaymentInstallment, IcdfmisSupplierAccount, IcdfmisRequisitionRecord, IcdfmisBursaryScheduleRecord, IcdfmisProcessWorkflowRecord, ContractorTenderApplication, TenderPipelineStage } from './types';
 import { zmw, sClass, sLabel, hashPassword, expCSV } from './utils';
 import { sendOtpEmail, sendDecisionEmail } from './lib/emailService';
 import { sendDecisionSms } from './lib/smsService';
@@ -147,6 +147,48 @@ import {
   buildDefaultSuppliers,
   buildMergedSupportTrackers,
 } from './lib/icdfmisTrackingEngine';
+import { PipelineStageStepper } from './components/PipelineStageStepper';
+import {
+  appendStageHistory,
+  buildApplicationStageCascade,
+  buildPromotedProjectId,
+  buildRequestStageCascade,
+  getNextApplicationStage,
+  mapApplicationStageToStatus,
+  mapRequestStageToStatus,
+  mergePromotedRequestProjects,
+  mergeSystematicAppraisals,
+  mergeSystematicBursaries,
+  mergeSystematicContracts,
+  mergeSystematicRequisitions,
+  mergeSystematicVouchers,
+  mergeSystematicWorkflows,
+  PROJECT_PIPELINE_STAGES,
+  resolveApplicationStage,
+  resolveRequestStage,
+  StageCascadeArtifacts,
+  SUPPORT_PIPELINE_STAGES,
+} from './lib/systematicPipeline';
+import { PortalGuideSection } from './components/PortalGuideSection';
+import { ContractorBidDraft, ContractorTenderModal } from './components/ContractorTenderModal';
+import { AdminTenderBidsPanel } from './components/AdminTenderBidsPanel';
+import {
+  buildAutoTenderCode,
+  buildTenderPromotedProjectId,
+  buildTenderStageCascade,
+  getTenderStageIndex,
+  mapTenderStageToStatus,
+  mergeTenderAppraisals,
+  mergeTenderContracts,
+  mergeTenderProjects,
+  mergeTenderRequisitions,
+  mergeTenderSuppliers,
+  mergeTenderVouchers,
+  mergeTenderWorkflows,
+  resolveTenderStage,
+  TENDER_PIPELINE_STAGES,
+  TenderCascadeArtifacts,
+} from './lib/tenderPipeline';
 import { inferDistrictForConstituency } from './lib/icdfmisData';
 import { compileContractorScorecards } from './lib/contractorScorecard';
 import { computeStatutoryCompliance } from './lib/statutoryCompliance';
@@ -204,10 +246,10 @@ function cleanAuditText(text: string): string {
 
 export default function App() {
   // Navigation & Tabs (persisted in sessionStorage so mobile camera/picker tab reloads resume seamlessly)
-  const [activeTab, setActiveTab] = useState<'projects' | 'constituencies' | 'contractors' | 'analytics' | 'report' | 'requests' | 'announcements' | 'support' | 'support_tracker' | 'pricing' | 'admin'>(() => {
+  const [activeTab, setActiveTab] = useState<'projects' | 'constituencies' | 'contractors' | 'analytics' | 'report' | 'requests' | 'announcements' | 'support' | 'pricing' | 'admin'>(() => {
     try {
       const saved = sessionStorage.getItem('cdf_active_tab');
-      if (saved && ['projects', 'constituencies', 'contractors', 'analytics', 'report', 'requests', 'announcements', 'support', 'support_tracker', 'pricing', 'admin'].includes(saved)) {
+      if (saved && ['projects', 'constituencies', 'contractors', 'analytics', 'report', 'requests', 'announcements', 'support', 'pricing', 'admin'].includes(saved)) {
         return saved as any;
       }
     } catch {}
@@ -283,11 +325,18 @@ export default function App() {
     } catch {}
     return new Set();
   });
-  const allProjectsRef = useRef<Project[]>(allProjects);
-  allProjectsRef.current = allProjects;
+  const [announcements, setAnnouncements] = useState<Announcement[]>(() => initialOfflineSnapshot?.announcements || []);
+  const [allTenderBids, setAllTenderBids] = useState<ContractorTenderApplication[]>([]);
+  const [tenderBids, setTenderBids] = useState<ContractorTenderApplication[]>([]);
+  const [activeBidTender, setActiveBidTender] = useState<Announcement | null>(null);
+  const mergedAllProjects = useMemo(() => {
+    const withPromotedRequests = mergePromotedRequestProjects(allProjects, allRequests, dbConstituencies);
+    return mergeTenderProjects(withPromotedRequests, allTenderBids, announcements, dbConstituencies);
+  }, [allProjects, allRequests, allTenderBids, announcements, dbConstituencies]);
+  const allProjectsRef = useRef<Project[]>(mergedAllProjects);
+  allProjectsRef.current = mergedAllProjects;
   const flaggedProjectIdsRef = useRef<Set<string>>(flaggedProjectIds);
   flaggedProjectIdsRef.current = flaggedProjectIds;
-  const [announcements, setAnnouncements] = useState<Announcement[]>(() => initialOfflineSnapshot?.announcements || []);
 
   // Search & Filter State
   const [searchQuery, setSearchQuery] = useState('');
@@ -411,7 +460,7 @@ export default function App() {
       if (t.endsWith('_report')) return 'reports';
       if (t.endsWith('_request') || t === 'vote_request' || t === 'comment_request') return 'requests';
       if (t.endsWith('_application')) return 'applications';
-      if (t.endsWith('_announcement')) return 'announcements';
+      if (t.endsWith('_announcement') || t.endsWith('_tender_bid')) return 'announcements';
       if (t.endsWith('_constituency')) return 'constituencies';
       if (t.endsWith('_payment')) return 'payments';
       return 'other';
@@ -491,6 +540,7 @@ export default function App() {
       if (type.endsWith('_request')) return '📥';
       if (type.endsWith('_application')) return '📝';
       if (type.endsWith('_announcement')) return '📣';
+      if (type.endsWith('_tender_bid')) return '🔨';
       if (type.endsWith('_constituency')) return '🗺️';
       if (type.endsWith('_payment')) return '📱';
       if (type.endsWith('_citizen')) return '👤';
@@ -772,10 +822,10 @@ export default function App() {
   const [newProjStatus, setNewProjStatus] = useState<'planned' | 'ongoing' | 'stalled' | 'complete'>('planned');
 
   // Admin Sub-Tab
-  const [adminSubTab, setAdminSubTab] = useState<'projects' | 'requests' | 'reports' | 'flagged' | 'constituencies' | 'payments' | 'support' | 'logs' | 'announcements' | 'wdc_appraisals' | 'contracts_ipc' | 'cashbook_vouchers' | 'sep_queries' | 'fund_loan_tracker' | 'requisitions_suppliers' | 'bursary_schedules' | 'process_workflow'>(() => {
+  const [adminSubTab, setAdminSubTab] = useState<'projects' | 'requests' | 'reports' | 'flagged' | 'constituencies' | 'payments' | 'support' | 'logs' | 'announcements' | 'tender_bids' | 'wdc_appraisals' | 'contracts_ipc' | 'cashbook_vouchers' | 'sep_queries' | 'fund_loan_tracker' | 'requisitions_suppliers' | 'bursary_schedules' | 'process_workflow'>(() => {
     try {
       const saved = sessionStorage.getItem('cdf_admin_subtab');
-      if (saved && ['projects', 'requests', 'reports', 'flagged', 'constituencies', 'payments', 'support', 'logs', 'announcements', 'wdc_appraisals', 'contracts_ipc', 'cashbook_vouchers', 'sep_queries', 'fund_loan_tracker', 'requisitions_suppliers', 'bursary_schedules', 'process_workflow'].includes(saved)) {
+      if (saved && ['projects', 'requests', 'reports', 'flagged', 'constituencies', 'payments', 'support', 'logs', 'announcements', 'tender_bids', 'wdc_appraisals', 'contracts_ipc', 'cashbook_vouchers', 'sep_queries', 'fund_loan_tracker', 'requisitions_suppliers', 'bursary_schedules', 'process_workflow'].includes(saved)) {
         return saved as any;
       }
     } catch {}
@@ -788,6 +838,7 @@ export default function App() {
   const [dbIcdfmisContracts, setDbIcdfmisContracts] = useState<ContractIpcRecord[]>([]);
   const [dbIcdfmisVouchers, setDbIcdfmisVouchers] = useState<CashbookVoucherRecord[]>([]);
   const [dbIcdfmisSupportTrackers, setDbIcdfmisSupportTrackers] = useState<SupportFundTrackerRecord[]>([]);
+  const [focusedTrackerId, setFocusedTrackerId] = useState<string | null>(null);
   const [dbIcdfmisSuppliers, setDbIcdfmisSuppliers] = useState<IcdfmisSupplierAccount[]>([]);
   const [dbIcdfmisRequisitions, setDbIcdfmisRequisitions] = useState<IcdfmisRequisitionRecord[]>([]);
   const [dbIcdfmisBursaries, setDbIcdfmisBursaries] = useState<IcdfmisBursaryScheduleRecord[]>([]);
@@ -805,6 +856,12 @@ export default function App() {
   const [newAnnBody, setNewAnnBody] = useState('');
   const [newAnnType, setNewAnnType] = useState<'Tender' | 'Meeting' | 'Budget Release' | 'General'>('General');
   const [newAnnConst, setNewAnnConst] = useState('');
+  const [newAnnTenderCode, setNewAnnTenderCode] = useState('');
+  const [newAnnTenderSector, setNewAnnTenderSector] = useState('Education');
+  const [newAnnTenderBudget, setNewAnnTenderBudget] = useState('');
+  const [newAnnTenderClosing, setNewAnnTenderClosing] = useState('');
+  const [newAnnTenderReqs, setNewAnnTenderReqs] = useState('NCC Grade 4+, valid ZRA TPIN & ZPPA Certificate');
+  const [newAnnLinkedProjectId, setNewAnnLinkedProjectId] = useState('');
   const [newAnnAttachments, setNewAnnAttachments] = useState<AnnouncementAttachment[]>([]);
   const [uploadingAnnFile, setUploadingAnnFile] = useState(false);
   const [annUploadError, setAnnUploadError] = useState('');
@@ -938,6 +995,16 @@ export default function App() {
       if (!isNetworkOfflineError(error)) handleFirestoreError(error, OperationType.GET, 'announcements');
     });
 
+    // Listen to real-time updates for Contractor Tender Applications
+    const unsubscribeTenderBids = onSnapshot(collection(db, 'tender_applications'), (snapshot) => {
+      const items: ContractorTenderApplication[] = [];
+      snapshot.forEach((docSnap) => { items.push(docSnap.data() as ContractorTenderApplication); });
+      items.sort((a, b) => (b.submittedDate || '').localeCompare(a.submittedDate || ''));
+      setAllTenderBids(items);
+    }, (error) => {
+      if (!isNetworkOfflineError(error)) handleFirestoreError(error, OperationType.GET, 'tender_applications');
+    });
+
     // Listen to real-time updates for support applications
     const unsubscribeApplications = onSnapshot(collection(db, 'applications'), (snapshot) => {
       const items: Application[] = [];
@@ -1057,6 +1124,7 @@ export default function App() {
       unsubscribeConstituencies();
       unsubscribeApplications();
       unsubscribeAnnouncements();
+      unsubscribeTenderBids();
       unsubscribeUpdates();
       unsubscribeCommittees();
       unsubscribeAppraisals();
@@ -1074,24 +1142,24 @@ export default function App() {
   // and restore an open AdminProjectEditModal if mobile browser reloaded mid-upload
   useEffect(() => {
     if (selectedProject) {
-      const fresh = allProjects.find(p => p.id === selectedProject.id);
+      const fresh = mergedAllProjects.find(p => p.id === selectedProject.id);
       if (fresh) setSelectedProject(fresh);
       else setSelectedProject(null);
     }
     if (editingAdminProject) {
-      const freshAdmin = allProjects.find(p => p.id === editingAdminProject.id);
+      const freshAdmin = mergedAllProjects.find(p => p.id === editingAdminProject.id);
       if (freshAdmin) setEditingAdminProject(freshAdmin);
       else setEditingAdminProject(null);
     } else if (currentUser) {
       try {
         const savedEditId = sessionStorage.getItem('cdf_editing_admin_project_id');
         if (savedEditId) {
-          const restored = allProjects.find(p => p.id === savedEditId);
+          const restored = mergedAllProjects.find(p => p.id === savedEditId);
           if (restored) setEditingAdminProject(restored);
         }
       } catch {}
     }
-  }, [allProjects, currentUser]);
+  }, [mergedAllProjects, currentUser]);
 
   // Persist tab & modal state so mobile activity/camera switches resume on the exact view
   useEffect(() => {
@@ -1211,17 +1279,19 @@ export default function App() {
     const c = currentUser?.constituency || null;
     if (c) {
       const targetKey = normalizeConstituencyKey(c);
-      setProjects(allProjects.filter(p => normalizeConstituencyKey(p.constituency) === targetKey));
+      setProjects(mergedAllProjects.filter(p => normalizeConstituencyKey(p.constituency) === targetKey));
       setReports(allReports.filter(r => normalizeConstituencyKey(r.constituency) === targetKey));
       setRequests(allRequests.filter(r => normalizeConstituencyKey(r.constituency) === targetKey));
       setApplications(allApplications.filter(a => normalizeConstituencyKey(a.constituency) === targetKey));
+      setTenderBids(allTenderBids.filter(b => normalizeConstituencyKey(b.constituency) === targetKey));
     } else {
-      setProjects(allProjects);
+      setProjects(mergedAllProjects);
       setReports(allReports);
       setRequests(allRequests);
       setApplications(allApplications);
+      setTenderBids(allTenderBids);
     }
-  }, [allProjects, allReports, allRequests, allApplications, currentUser]);
+  }, [mergedAllProjects, allReports, allRequests, allApplications, allTenderBids, currentUser]);
 
   // Set default selects when dbConstituencies updates
   useEffect(() => {
@@ -1494,6 +1564,11 @@ export default function App() {
     }
     const id = 'ANN-' + Date.now().toString(36).toUpperCase();
     const annConstituency = currentUser?.constituency || newAnnConst || '';
+    const isTender = newAnnType === 'Tender';
+    const resolvedTenderCode = isTender
+      ? (newAnnTenderCode.trim() || buildAutoTenderCode(annConstituency, announcements))
+      : undefined;
+    const numericBudget = Number(newAnnTenderBudget);
     const newAnn: Announcement = sanitizeForFirestore({
       id,
       title: newAnnTitle.trim(),
@@ -1504,17 +1579,32 @@ export default function App() {
       postedByUsername: currentUser?.username || '',
       date: new Date().toISOString().split('T')[0],
       ...(newAnnAttachments.length > 0 ? { attachments: newAnnAttachments } : {}),
+      ...(isTender
+        ? {
+            tenderCode: resolvedTenderCode,
+            tenderSector: newAnnTenderSector || 'Community',
+            ...(Number.isFinite(numericBudget) && numericBudget > 0 ? { tenderBudget: Math.round(numericBudget) } : {}),
+            ...(newAnnTenderClosing.trim() ? { tenderClosingDate: newAnnTenderClosing.trim() } : {}),
+            ...(newAnnTenderReqs.trim() ? { tenderRequirements: newAnnTenderReqs.trim() } : {}),
+            ...(newAnnLinkedProjectId.trim() ? { linkedProjectId: newAnnLinkedProjectId.trim() } : {}),
+            tenderStatus: 'Open',
+          }
+        : {}),
     });
     try {
       await setDoc(doc(db, 'announcements', id), newAnn);
-      await logAdminAction('create_announcement', id, newAnn.title, `Posted a new ${newAnnType.toLowerCase()} announcement${annConstituency ? ` for ${annConstituency}` : ' (national)'}${newAnnAttachments.length > 0 ? ` with ${newAnnAttachments.length} attachment(s)` : ''}`, undefined, { constituency: annConstituency || '' });
+      await logAdminAction('create_announcement', id, newAnn.title, `Posted a new ${newAnnType.toLowerCase()} announcement${isTender && resolvedTenderCode ? ` (${resolvedTenderCode})` : ''}${annConstituency ? ` for ${annConstituency}` : ' (national)'}${newAnnAttachments.length > 0 ? ` with ${newAnnAttachments.length} attachment(s)` : ''}`, undefined, { constituency: annConstituency || '' });
       setNewAnnTitle('');
       setNewAnnBody('');
       setNewAnnConst('');
       setNewAnnType('General');
+      setNewAnnTenderCode('');
+      setNewAnnTenderBudget('');
+      setNewAnnTenderClosing('');
+      setNewAnnLinkedProjectId('');
       setNewAnnAttachments([]);
       setAnnUploadError('');
-      showToast('Announcement published live!', 'success');
+      showToast(isTender ? `Tender ${resolvedTenderCode} published live — contractors can now reply with bids!` : 'Announcement published live!', 'success');
     } catch (err: any) {
       console.error('Failed to publish announcement:', err);
       const code = err?.code || '';
@@ -1582,6 +1672,16 @@ export default function App() {
             );
           } else {
             await setDoc(doc(db, 'requests', item.payload.id), sanitizeForFirestore(item.payload));
+            await syncCascadeBatch(
+              buildRequestStageCascade(
+                item.payload,
+                dbConstituencies,
+                undefined,
+                undefined,
+                item.payload.submitterName || 'Citizen',
+                item.payload.date
+              )
+            );
             logAdminAction(
               'create_request',
               item.payload.id,
@@ -1725,6 +1825,8 @@ export default function App() {
 
     const targetConst = reqConst || dbConstituencies[0]?.name || 'Lusaka Central';
     const id = generateNextSequentialId('REQ-', allRequests.map((r) => r.id));
+    const today = new Date().toISOString().split('T')[0];
+    const initialStage = PROJECT_PIPELINE_STAGES[0];
     const newReq: ProjectRequest = sanitizeForFirestore({
       id,
       submitterName: reqSubName.trim() || 'Citizen',
@@ -1736,8 +1838,18 @@ export default function App() {
       cost: reqCost.trim(),
       beneficiaries: reqBeneficiaries.trim(),
       desc: reqDesc.trim(),
-      date: new Date().toISOString().split('T')[0],
+      date: today,
       status: 'Pending',
+      pipelineStage: initialStage,
+      stageUpdatedAt: today,
+      stageHistory: [
+        {
+          stage: initialStage,
+          updatedAt: today,
+          actor: reqSubName.trim() || 'Citizen',
+          note: 'Filed community project proposal into Stage 1 (WDC Intake & Desk Appraisal).',
+        },
+      ],
     });
 
     const resetRequestForm = () => {
@@ -1775,6 +1887,8 @@ export default function App() {
 
     try {
       await setDoc(doc(db, 'requests', id), newReq);
+      const cascade = buildRequestStageCascade(newReq, dbConstituencies, undefined, undefined, reqSubName.trim() || 'Citizen', today);
+      await syncCascadeBatch(cascade);
       setRecentSubmissionRefs(
         saveRecentSubmissionRef({
           id: newReq.id,
@@ -1784,8 +1898,8 @@ export default function App() {
           savedAt: new Date().toISOString(),
         })
       );
-      logAdminAction('create_request', id, reqName, `Filed a new community project request "${reqName}" in ${targetConst}`, `${reqSubName || 'Citizen'} (Citizen)`, { constituency: targetConst });
-      setReqFeedback('✅ Community request filed and dispatched directly to local administration.');
+      logAdminAction('create_request', id, reqName, `Filed community project request "${reqName}" in ${targetConst} (Stage 1: ${initialStage})`, `${reqSubName || 'Citizen'} (Citizen)`, { constituency: targetConst });
+      setReqFeedback(`✅ Community request (${id}) filed into Stage 1 (${initialStage}) and synced across WDC Appraisals, Workflow & Tracker.`);
       resetRequestForm();
     } catch (err: any) {
       if (isNetworkOfflineError(err)) {
@@ -1879,6 +1993,8 @@ export default function App() {
 
     const targetConst = appConst || dbConstituencies[0]?.name || 'Lusaka Central';
     const id = generateNextSequentialId('APP-', allApplications.map((a) => a.id));
+    const today = new Date().toISOString().split('T')[0];
+    const initialStage = SUPPORT_PIPELINE_STAGES[0];
     const newApp: Application = sanitizeForFirestore({
       id,
       category: appCategory,
@@ -1890,7 +2006,17 @@ export default function App() {
       amount: appAmount,
       purpose: appPurpose.trim(),
       status: 'Pending',
-      date: new Date().toISOString().split('T')[0],
+      date: today,
+      pipelineStage: initialStage,
+      stageUpdatedAt: today,
+      stageHistory: [
+        {
+          stage: initialStage,
+          updatedAt: today,
+          actor: appApplicantName.trim(),
+          note: `Submitted ${appCategory} application into Stage 1 (${initialStage}).`,
+        },
+      ],
       ...(appCategory === 'Grant' ? { businessName: appBusinessName.trim(), businessSector: appBusinessSector } : {}),
       ...(appCategory === 'Empowerment Loan' ? { businessName: appBusinessName.trim(), businessSector: appBusinessSector, loanRepaymentMonths: appLoanRepaymentMonths, loanCollateral: appLoanCollateral.trim() } : {}),
       ...(appCategory === 'Bursary' ? { institution: appInstitution.trim(), levelOfStudy: appLevelOfStudy, guardianName: appGuardianName.trim() } : {}),
@@ -1900,6 +2026,8 @@ export default function App() {
 
     try {
       await setDoc(doc(db, 'applications', id), newApp);
+      const cascade = buildApplicationStageCascade(newApp, dbConstituencies, undefined, appApplicantName.trim(), today);
+      await syncCascadeBatch(cascade);
       setRecentSubmissionRefs(
         saveRecentSubmissionRef({
           id: newApp.id,
@@ -1909,8 +2037,8 @@ export default function App() {
           savedAt: new Date().toISOString(),
         })
       );
-      logAdminAction('create_application', id, appApplicantName.trim(), `Submitted a ${appCategory} application in ${targetConst}`, `${appApplicantName.trim() || 'Applicant'} (Applicant)`, { constituency: targetConst });
-      setAppFeedback('✅ Your empowerment/support application has been registered and synced live.');
+      logAdminAction('create_application', id, appApplicantName.trim(), `Submitted ${appCategory} application in ${targetConst} (Stage 1: ${initialStage})`, `${appApplicantName.trim() || 'Applicant'} (Applicant)`, { constituency: targetConst });
+      setAppFeedback(`✅ Application ${id} registered into Stage 1 (${initialStage}) and synced across Appraisal, Workflow & Fund Tracker.`);
       
       // Clear inputs
       setAppApplicantName('');
@@ -2191,54 +2319,340 @@ export default function App() {
     );
   };
 
-  // Admin Actions for Applications
-  const handleUpdateApplicationStatus = async (id: string, nextStatus: 'Pending' | 'Approved' | 'Rejected' | 'Under Review') => {
+  // Systematic batch persistence across iCDFMIS & Public Registry modules
+  const syncCascadeBatch = async (cascade: StageCascadeArtifacts) => {
+    const batch = writeBatch(db);
+    batch.set(doc(db, 'icdfmis_appraisals', cascade.appraisal.id), sanitizeForFirestore(cascade.appraisal));
+    batch.set(doc(db, 'icdfmis_process_workflows', cascade.workflow.id), sanitizeForFirestore(cascade.workflow));
+    batch.set(doc(db, 'icdfmis_support_trackers', cascade.tracker.id), sanitizeForFirestore(cascade.tracker));
+    if (cascade.requisition) {
+      batch.set(doc(db, 'icdfmis_requisitions', cascade.requisition.id), sanitizeForFirestore(cascade.requisition));
+    }
+    if (cascade.bursary) {
+      batch.set(doc(db, 'icdfmis_bursary_schedules', cascade.bursary.id), sanitizeForFirestore(cascade.bursary));
+    }
+    if (cascade.contract) {
+      batch.set(doc(db, 'icdfmis_contracts', cascade.contract.id), sanitizeForFirestore(cascade.contract));
+    }
+    if (cascade.voucher) {
+      batch.set(doc(db, 'icdfmis_vouchers', cascade.voucher.id), sanitizeForFirestore(cascade.voucher));
+    }
+    if (cascade.promotedProject) {
+      batch.set(doc(db, 'projects', cascade.promotedProject.id), sanitizeForFirestore(cascade.promotedProject), { merge: true });
+    }
+    await batch.commit();
+  };
+
+  // Systematic Contractor Tender Cascade Batch & Lifecycle Handlers
+  const syncTenderCascadeBatch = async (cascade: TenderCascadeArtifacts) => {
+    const batch = writeBatch(db);
+    batch.set(doc(db, 'icdfmis_appraisals', cascade.appraisal.id), sanitizeForFirestore(cascade.appraisal));
+    batch.set(doc(db, 'icdfmis_process_workflows', cascade.workflow.id), sanitizeForFirestore(cascade.workflow));
+    if (cascade.supplier) {
+      batch.set(doc(db, 'icdfmis_suppliers', cascade.supplier.id), sanitizeForFirestore(cascade.supplier), { merge: true });
+    }
+    if (cascade.contract) {
+      batch.set(doc(db, 'icdfmis_contracts', cascade.contract.id), sanitizeForFirestore(cascade.contract), { merge: true });
+    }
+    if (cascade.requisition) {
+      batch.set(doc(db, 'icdfmis_requisitions', cascade.requisition.id), sanitizeForFirestore(cascade.requisition), { merge: true });
+    }
+    if (cascade.voucher) {
+      batch.set(doc(db, 'icdfmis_vouchers', cascade.voucher.id), sanitizeForFirestore(cascade.voucher), { merge: true });
+    }
+    if (cascade.updatedProject) {
+      batch.set(doc(db, 'projects', cascade.updatedProject.id), sanitizeForFirestore(cascade.updatedProject), { merge: true });
+    }
+    if (cascade.announcementAwardUpdate) {
+      batch.set(
+        doc(db, 'announcements', cascade.announcementAwardUpdate.id),
+        { tenderStatus: cascade.announcementAwardUpdate.tenderStatus },
+        { merge: true }
+      );
+    }
+    await batch.commit();
+  };
+
+  const handleSubmitTenderBid = async (
+    draft: ContractorBidDraft
+  ): Promise<{ ok: boolean; bidId?: string; message: string }> => {
+    const id = generateNextSequentialId('BID-', allTenderBids.map((b) => b.id));
+    const today = new Date().toISOString().split('T')[0];
+    const initialStage = TENDER_PIPELINE_STAGES[0];
+    const newBid: ContractorTenderApplication = sanitizeForFirestore({
+      ...draft,
+      id,
+      submittedDate: today,
+      status: 'Pending',
+      pipelineStage: initialStage,
+      stageUpdatedAt: today,
+      stageHistory: [
+        {
+          stage: initialStage,
+          updatedAt: today,
+          actor: draft.companyName,
+          note: `Contractor bid submitted in response to tender ${draft.tenderCode || draft.tenderId}.`,
+        },
+      ],
+    });
+
     try {
-      // Fetch fresh from Firestore — never rely on local state which may lag
+      await setDoc(doc(db, 'tender_applications', id), newBid);
+      const tenderAnn = announcements.find((a) => a.id === draft.tenderId);
+      const cascade = buildTenderStageCascade(
+        newBid,
+        tenderAnn,
+        dbConstituencies,
+        allProjectsRef.current,
+        draft.companyName,
+        today
+      );
+      await syncTenderCascadeBatch(cascade);
+      setRecentSubmissionRefs(
+        saveRecentSubmissionRef({
+          id,
+          kind: 'tender',
+          label: `${draft.companyName} (${draft.tenderCode || 'Tender'})`,
+          constituency: draft.constituency,
+          savedAt: new Date().toISOString(),
+        })
+      );
+      await logAdminAction(
+        'create_tender_bid',
+        id,
+        `${draft.companyName} — ${draft.tenderTitle}`,
+        `Submitted contractor tender reply (${id}, ${zmw(draft.bidAmount)}, ${draft.nccGrade}) for "${draft.tenderTitle}"`,
+        `${draft.companyName} (Contractor)`,
+        { constituency: draft.constituency }
+      );
+      return {
+        ok: true,
+        bidId: id,
+        message: `Contractor bid ${id} entered Stage 1 (${initialStage}) and synced with iCDFMIS Procurement Appraisals & Workflow.`,
+      };
+    } catch (err: any) {
+      console.error('Failed to submit contractor tender bid:', err);
+      return {
+        ok: false,
+        message: `Could not submit bid: ${err?.message || 'Check database connection and try again.'}`,
+      };
+    }
+  };
+
+  const handleTransitionTenderStage = async (
+    id: string,
+    targetStage: TenderPipelineStage,
+    note?: string
+  ) => {
+    try {
+      const snap = await getDoc(doc(db, 'tender_applications', id));
+      const baseBid = snap.exists()
+        ? (snap.data() as ContractorTenderApplication)
+        : allTenderBids.find((b) => b.id === id) || null;
+      if (!baseBid) return;
+
+      const today = new Date().toISOString().split('T')[0];
+      const actor = currentUser?.name || currentUser?.username || 'CDF Procurement Admin';
+      const tenderAnn = announcements.find((a) => a.id === baseBid.tenderId);
+      const nextStatus = mapTenderStageToStatus(targetStage);
+      const nextHistory = appendStageHistory(
+        baseBid.stageHistory,
+        targetStage,
+        actor,
+        note || `Moved contractor bid to ${targetStage}`,
+        today
+      );
+
+      const provisionalBid: ContractorTenderApplication = {
+        ...baseBid,
+        status: nextStatus,
+        pipelineStage: targetStage,
+        stageUpdatedAt: today,
+        stageHistory: nextHistory,
+      };
+      const cascade = buildTenderStageCascade(
+        provisionalBid,
+        tenderAnn,
+        dbConstituencies,
+        allProjectsRef.current,
+        actor,
+        today
+      );
+
+      const updatedBid: ContractorTenderApplication = sanitizeForFirestore({
+        ...provisionalBid,
+        ...(cascade.updatedProject
+          ? { linkedProjectId: cascade.updatedProject.id }
+          : targetStage === 'Active Contract Delivery'
+            ? { linkedProjectId: buildTenderPromotedProjectId(provisionalBid) }
+            : {}),
+        ...(cascade.contract ? { linkedContractId: cascade.contract.id } : {}),
+        ...(cascade.supplier ? { linkedSupplierId: cascade.supplier.id } : {}),
+      });
+
+      await setDoc(doc(db, 'tender_applications', id), updatedBid, { merge: true });
+      await syncTenderCascadeBatch(cascade);
+
+      await logAdminAction(
+        'update_tender_bid',
+        id,
+        updatedBid.companyName,
+        targetStage === 'Active Contract Delivery'
+          ? `Activated contract delivery for ${updatedBid.companyName} (${id}) — synced Supplier, Contract/IPC, Voucher & Projects registry`
+          : `Moved contractor bid ${id} (${updatedBid.companyName}) to stage "${targetStage}"`,
+        undefined,
+        { constituency: updatedBid.constituency }
+      );
+      showToast(
+        targetStage === 'Active Contract Delivery'
+          ? `${updatedBid.companyName} contract activated across Projects, Contracts & Scorecards!`
+          : `${updatedBid.companyName} moved to Stage: ${targetStage}`,
+        'success'
+      );
+
+      if (baseBid.status !== nextStatus && (nextStatus === 'Awarded' || nextStatus === 'Rejected')) {
+        const decisionStatus = nextStatus === 'Awarded' ? 'Approved' : 'Rejected';
+        if (updatedBid.email?.trim()) {
+          sendDecisionEmail({
+            toEmail: updatedBid.email.trim(),
+            toName: updatedBid.contactPerson || updatedBid.companyName,
+            refId: id,
+            itemLabel: `Tender Bid: ${updatedBid.tenderTitle}`,
+            status: decisionStatus,
+            kind: 'application',
+            category: 'Contractor Tender',
+          }).catch((e) => console.warn('Tender email notice error:', e));
+        }
+        if (updatedBid.phone?.trim()) {
+          sendDecisionSms({
+            toPhone: updatedBid.phone.trim(),
+            toName: updatedBid.contactPerson || updatedBid.companyName,
+            refId: id,
+            itemLabel: updatedBid.tenderTitle,
+            status: decisionStatus,
+            kind: 'application',
+          });
+        }
+      }
+    } catch (err) {
+      console.error(err);
+      handleFirestoreError(err, OperationType.UPDATE, `tender_applications/${id}`);
+    }
+  };
+
+  const handleDeleteTenderBid = async (id: string) => {
+    try {
+      const existing = allTenderBids.find((b) => b.id === id);
+      await deleteDoc(doc(db, 'tender_applications', id));
+      await logAdminAction(
+        'delete_tender_bid',
+        id,
+        existing?.companyName || id,
+        `Removed contractor tender application ${id}`,
+        undefined,
+        { constituency: existing?.constituency || '' }
+      );
+      showToast(`Deleted contractor bid ${id}.`, 'info');
+    } catch (err) {
+      console.error(err);
+      handleFirestoreError(err, OperationType.DELETE, `tender_applications/${id}`);
+    }
+  };
+
+  // Systematic stage progression for Empowerment / Bursary / Agricultural Support Applications
+  const handleTransitionApplicationStage = async (
+    id: string,
+    targetStage: SupportPipelineStage,
+    note?: string
+  ) => {
+    try {
       const snap = await getDoc(doc(db, 'applications', id));
-      const appItem = snap.exists() ? (snap.data() as Application) : null;
-      const applicantName = appItem?.applicantName || 'Unknown Applicant';
+      const baseApp = snap.exists()
+        ? (snap.data() as Application)
+        : allApplications.find((a) => a.id === id) || null;
+      if (!baseApp) return;
 
-      await updateDoc(doc(db, 'applications', id), { status: nextStatus });
+      const today = new Date().toISOString().split('T')[0];
+      const actor = currentUser?.name || currentUser?.username || 'CDF Admin';
+      const nextStatus = mapApplicationStageToStatus(targetStage);
+      const nextHistory = appendStageHistory(
+        baseApp.stageHistory,
+        targetStage,
+        actor,
+        note || `Transitioned to ${targetStage}`,
+        today
+      );
+      const updatedApp: Application = sanitizeForFirestore({
+        ...baseApp,
+        status: nextStatus,
+        pipelineStage: targetStage,
+        stageUpdatedAt: today,
+        stageHistory: nextHistory,
+      });
+
+      await setDoc(doc(db, 'applications', id), updatedApp, { merge: true });
+      const existingTracker = dbIcdfmisSupportTrackers.find(
+        (t) => t.sourceKind === 'Application' && t.sourceId === id
+      );
+      const cascade = buildApplicationStageCascade(updatedApp, dbConstituencies, existingTracker, actor, today);
+      await syncCascadeBatch(cascade);
+
       if (selectedApplication?.id === id) {
-        setSelectedApplication((prev) => prev ? { ...prev, status: nextStatus } : null);
-      }
-      await logAdminAction('update_application', id, applicantName, `Updated status of empowerment application to "${nextStatus}"`, undefined, { constituency: appItem?.constituency || '' });
-
-      // Send decision email — read email directly from the fresh Firestore doc
-      const toEmail = appItem?.email?.trim();
-      console.log('Decision email target:', toEmail, '| status:', nextStatus);
-      if (toEmail) {
-        const result = await sendDecisionEmail({
-          toEmail,
-          toName: applicantName,
-          refId: id,
-          itemLabel: appItem?.purpose || appItem?.category || 'Application',
-          status: nextStatus,
-          kind: 'application',
-          category: appItem?.category,
-        });
-        console.log('Decision email sent:', result);
-      } else {
-        console.log('No email on file for application', id, '— skipping notification');
+        setSelectedApplication(updatedApp);
       }
 
-      // SMS alert — fires alongside the email, uses the applicant's contact number
-      const toPhone = appItem?.contact?.trim();
-      if (toPhone) {
-        sendDecisionSms({
-          toPhone,
-          toName: applicantName,
-          refId: id,
-          itemLabel: appItem?.purpose || appItem?.category || 'Application',
-          status: nextStatus,
-          kind: 'application',
-        });
+      await logAdminAction(
+        'update_application',
+        id,
+        updatedApp.applicantName,
+        `Moved ${updatedApp.category} (${id}) to stage "${targetStage}" (${nextStatus})`,
+        undefined,
+        { constituency: updatedApp.constituency }
+      );
+      showToast(`${updatedApp.applicantName} moved to Stage: ${targetStage}`, 'success');
+
+      if (baseApp.status !== nextStatus && (nextStatus === 'Approved' || nextStatus === 'Rejected' || nextStatus === 'Under Review')) {
+        const toEmail = updatedApp.email?.trim();
+        if (toEmail) {
+          sendDecisionEmail({
+            toEmail,
+            toName: updatedApp.applicantName,
+            refId: id,
+            itemLabel: updatedApp.purpose || updatedApp.category || 'Application',
+            status: nextStatus,
+            kind: 'application',
+            category: updatedApp.category,
+          }).catch((e) => console.warn('Decision email error:', e));
+        }
+        const toPhone = updatedApp.contact?.trim();
+        if (toPhone) {
+          sendDecisionSms({
+            toPhone,
+            toName: updatedApp.applicantName,
+            refId: id,
+            itemLabel: updatedApp.purpose || updatedApp.category || 'Application',
+            status: nextStatus,
+            kind: 'application',
+          });
+        }
       }
     } catch (err) {
       console.error(err);
       handleFirestoreError(err, OperationType.UPDATE, `applications/${id}`);
     }
+  };
+
+  // Admin Actions for Applications (legacy status buttons routed cleanly through the systematic pipeline)
+  const handleUpdateApplicationStatus = async (id: string, nextStatus: 'Pending' | 'Approved' | 'Rejected' | 'Under Review') => {
+    const targetStage: SupportPipelineStage =
+      nextStatus === 'Rejected'
+        ? 'Rejected / Deferred'
+        : nextStatus === 'Approved'
+          ? 'Funding Released'
+          : nextStatus === 'Under Review'
+            ? 'CDFC & PLGO Approval'
+            : 'Intake & WDC Screening';
+    await handleTransitionApplicationStage(id, targetStage);
   };
 
   // AI assistant multi-turn grounded Chat trigger
@@ -2821,49 +3235,121 @@ export default function App() {
     }
   };
 
-  const handleUpdateReqStatus = async (id: string, status: 'Approved' | 'Rejected' | 'Under Review') => {
+  // Systematic stage progression for Community Project Requests (auto-lands in Projects & Constituencies at Stage 6)
+  const handleTransitionRequestStage = async (
+    id: string,
+    targetStage: ProjectPipelineStage,
+    note?: string
+  ) => {
     try {
-      // Fetch fresh from Firestore — never rely on local state which may lag
       const snap = await getDoc(doc(db, 'requests', id));
-      const req = snap.exists() ? (snap.data() as ProjectRequest) : null;
-      const reqName = req?.name || 'Unknown Proposal';
+      const baseReq = snap.exists()
+        ? (snap.data() as ProjectRequest)
+        : allRequests.find((r) => r.id === id) || null;
+      if (!baseReq) return;
 
-      await updateDoc(doc(db, 'requests', id), { status });
-      await logAdminAction('update_request', id, reqName, `Updated status of CDF project proposal to "${status}"`, undefined, { constituency: req?.constituency || '' });
+      const today = new Date().toISOString().split('T')[0];
+      const actor = currentUser?.name || currentUser?.username || 'CDF Admin';
+      const nextStatus = mapRequestStageToStatus(targetStage);
+      const nextHistory = appendStageHistory(
+        baseReq.stageHistory,
+        targetStage,
+        actor,
+        note || `Transitioned to ${targetStage}`,
+        today
+      );
+      const linkedProjectId =
+        targetStage === 'Live in Public Registry'
+          ? baseReq.linkedProjectId || buildPromotedProjectId(baseReq.id)
+          : baseReq.linkedProjectId;
 
-      // Send decision email — read email directly from the fresh Firestore doc
-      const toEmail = req?.submitterEmail?.trim();
-      console.log('Decision email target (request):', toEmail, '| status:', status);
-      if (toEmail) {
-        const result = await sendDecisionEmail({
-          toEmail,
-          toName: req?.submitterName || 'Citizen',
-          refId: id,
-          itemLabel: reqName,
-          status,
-          kind: 'request',
-        });
-        console.log('Decision email sent:', result);
-      } else {
-        console.log('No email on file for request', id, '— skipping notification');
+      const updatedReq: ProjectRequest = sanitizeForFirestore({
+        ...baseReq,
+        status: nextStatus,
+        pipelineStage: targetStage,
+        stageUpdatedAt: today,
+        stageHistory: nextHistory,
+        ...(linkedProjectId ? { linkedProjectId } : {}),
+      });
+
+      await setDoc(doc(db, 'requests', id), updatedReq, { merge: true });
+
+      const existingTracker = dbIcdfmisSupportTrackers.find(
+        (t) => t.sourceKind === 'Request' && t.sourceId === id
+      );
+      const existingProj = allProjectsRef.current.find(
+        (p) => p.id === (linkedProjectId || buildPromotedProjectId(id)) || p.sourceRequestId === id
+      );
+      const cascade = buildRequestStageCascade(
+        updatedReq,
+        dbConstituencies,
+        existingTracker,
+        existingProj,
+        actor,
+        today
+      );
+      await syncCascadeBatch(cascade);
+
+      if (selectedRequest?.id === id) {
+        setSelectedRequest(updatedReq);
       }
 
-      // SMS alert — fires alongside the email, uses the submitter's contact number
-      const toPhone = req?.submitterContact?.trim();
-      if (toPhone && toPhone.toLowerCase() !== 'not provided') {
-        sendDecisionSms({
-          toPhone,
-          toName: req?.submitterName || 'Citizen',
-          refId: id,
-          itemLabel: reqName,
-          status,
-          kind: 'request',
-        });
+      await logAdminAction(
+        'update_request',
+        id,
+        updatedReq.name,
+        targetStage === 'Live in Public Registry'
+          ? `Passed all stages for "${updatedReq.name}" — auto-published to Projects & ${updatedReq.constituency} Constituency tabs (${cascade.promotedProject?.id || linkedProjectId})`
+          : `Moved project request "${updatedReq.name}" to stage "${targetStage}"`,
+        undefined,
+        { constituency: updatedReq.constituency }
+      );
+
+      showToast(
+        targetStage === 'Live in Public Registry'
+          ? `"${updatedReq.name}" passed all stages and landed live in Projects & ${updatedReq.constituency} Constituency tabs!`
+          : `"${updatedReq.name}" moved to Stage: ${targetStage}`,
+        'success'
+      );
+
+      if (baseReq.status !== nextStatus && (nextStatus === 'Approved' || nextStatus === 'Rejected' || nextStatus === 'Under Review')) {
+        const toEmail = updatedReq.submitterEmail?.trim();
+        if (toEmail) {
+          sendDecisionEmail({
+            toEmail,
+            toName: updatedReq.submitterName || 'Citizen',
+            refId: id,
+            itemLabel: updatedReq.name,
+            status: nextStatus,
+            kind: 'request',
+          }).catch((e) => console.warn('Request decision email error:', e));
+        }
+        const toPhone = updatedReq.submitterContact?.trim();
+        if (toPhone && toPhone.toLowerCase() !== 'not provided') {
+          sendDecisionSms({
+            toPhone,
+            toName: updatedReq.submitterName || 'Citizen',
+            refId: id,
+            itemLabel: updatedReq.name,
+            status: nextStatus,
+            kind: 'request',
+          });
+        }
       }
     } catch (err) {
       console.error(err);
       handleFirestoreError(err, OperationType.UPDATE, `requests/${id}`);
     }
+  };
+
+  const handleUpdateReqStatus = async (id: string, status: 'Approved' | 'Rejected' | 'Under Review') => {
+    const targetStage: ProjectPipelineStage =
+      status === 'Rejected'
+        ? 'Rejected / Deferred'
+        : status === 'Approved'
+          ? 'PLGO Ratification & Procurement'
+          : 'CDFC & Field Approval';
+    await handleTransitionRequestStage(id, targetStage);
   };
 
   const handleUpdateReportStatus = async (id: string, status: Report['status']) => {
@@ -3044,10 +3530,15 @@ export default function App() {
     );
 
     try {
-      await updateDoc(doc(db, 'projects', id), {
-        flagged: nextFlagged,
-        flaggedAt: nextFlagged ? nowIso : null,
-      });
+      await setDoc(
+        doc(db, 'projects', id),
+        sanitizeForFirestore({
+          ...(existing || {}),
+          flagged: nextFlagged,
+          flaggedAt: nextFlagged ? nowIso : undefined,
+        }),
+        { merge: true }
+      );
       if (currentUser && existing) {
         await logAdminAction(
           'update_project',
@@ -3084,10 +3575,15 @@ export default function App() {
     );
 
     try {
-      await updateDoc(doc(db, 'projects', project.id), {
-        flagged: false,
-        flaggedAt: null,
-      });
+      await setDoc(
+        doc(db, 'projects', project.id),
+        sanitizeForFirestore({
+          ...project,
+          flagged: false,
+          flaggedAt: undefined,
+        }),
+        { merge: true }
+      );
       await logAdminAction(
         'update_project',
         project.id,
@@ -3629,18 +4125,6 @@ export default function App() {
                 <span>Apply for Support</span>
               </button>
               <button
-                data-tab-id="support_tracker"
-                onClick={() => setActiveTab('support_tracker')}
-                className={`flex items-center gap-1.5 px-3 py-3 text-xs sm:text-sm border-b-2 whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
-                  activeTab === 'support_tracker'
-                    ? 'border-forest text-forest font-semibold'
-                    : 'border-transparent text-mu hover:text-ink font-medium'
-                }`}
-              >
-                <TrendingUp className="w-4 h-4 shrink-0" />
-                <span>Fund &amp; Loan Tracker</span>
-              </button>
-              <button
                 data-tab-id="pricing"
                 onClick={() => setActiveTab('pricing')}
                 className={`flex items-center gap-1.5 px-3 py-3 text-xs sm:text-sm border-b-2 whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
@@ -3871,6 +4355,13 @@ export default function App() {
                 <p className="text-xs text-red-700 font-medium">{translateError}</p>
               )}
             </div>
+
+            <PortalGuideSection
+              isAdminSignedIn={Boolean(currentUser)}
+              constScope={constScope}
+              openTendersCount={announcements.filter((a) => a.type === 'Tender' && a.tenderStatus !== 'Closed' && a.tenderStatus !== 'Awarded').length}
+              onNavigateTab={(tab) => setActiveTab(tab)}
+            />
 
             <SynchronizedSummaryBar
               testId="projects-summary-bar"
@@ -4852,6 +5343,7 @@ export default function App() {
                   <div className="space-y-3 divide-y divide-bo">
                     {[...allRequests].sort((a, b) => (b.votes || 0) - (a.votes || 0)).map((r) => {
                       const myVote = getMyVoteForRequest(r);
+                      const reqStage = resolveRequestStage(r);
                       return (
                       <div key={r.id} className="pt-3 first:pt-0 space-y-2.5">
                         <div className="flex justify-between items-start gap-2">
@@ -4866,6 +5358,19 @@ export default function App() {
                             'bg-amber-50 text-amber-800 border-amber-200'
                           }`}>{r.status}</span>
                         </div>
+
+                        <PipelineStageStepper
+                          kind="request"
+                          currentStage={reqStage}
+                          compact
+                          linkedProjectId={r.linkedProjectId || (reqStage === 'Live in Public Registry' ? buildPromotedProjectId(r.id) : undefined)}
+                          constituency={r.constituency}
+                          onViewInProjects={() => setActiveTab('projects')}
+                          onViewInConstituency={(c) => {
+                            setSelectedConstName(c);
+                            setActiveTab('constituencies');
+                          }}
+                        />
 
                         <div className="flex items-center gap-2">
                           <button
@@ -4958,23 +5463,79 @@ export default function App() {
 
             {announcements.length > 0 ? (
               <div className="space-y-4">
-                {announcements.map((a) => (
-                  <article key={a.id} className="bg-white border border-bo rounded-xl p-5 space-y-2.5 transition-all duration-200 hover:-translate-y-0.5 hover:shadow-md hover:border-slate-300">
-                    <div className="flex items-start justify-between gap-3">
-                      <div className="space-y-1">
-                        <div className="flex items-center gap-2 text-xs text-mu">
+                {announcements.map((a) => {
+                  const isTender = a.type === 'Tender';
+                  const tenderReplies = isTender
+                    ? allTenderBids.filter((b) => b.tenderId === a.id)
+                    : [];
+                  const bidCount = tenderReplies.length;
+                  const tenderState = a.tenderStatus || 'Open';
+                  const canBid = isTender && tenderState === 'Open';
+                  return (
+                  <article key={a.id} className="bg-white border border-bo rounded-xl p-5 space-y-3 transition-all duration-200 hover:shadow-md hover:border-slate-300">
+                    <div className="flex flex-wrap items-start justify-between gap-3">
+                      <div className="space-y-1 min-w-0 flex-1">
+                        <div className="flex flex-wrap items-center gap-2 text-xs text-mu">
                           <span className={`font-semibold ${
                             a.type === 'Tender' ? 'text-indigo-700' :
                             a.type === 'Meeting' ? 'text-sky-700' :
                             a.type === 'Budget Release' ? 'text-emerald-700' :
                             'text-slate-700'
                           }`}>{a.type}</span>
+                          {isTender && a.tenderCode && (
+                            <>
+                              <span aria-hidden="true">·</span>
+                              <span className="font-mono font-semibold text-ink">{a.tenderCode}</span>
+                            </>
+                          )}
                           <span aria-hidden="true">·</span>
                           <span className="font-mono">{a.date}</span>
+                          {isTender && (
+                            <>
+                              <span aria-hidden="true">·</span>
+                              <span className={`font-semibold ${
+                                tenderState === 'Awarded'
+                                  ? 'text-emerald-700'
+                                  : tenderState === 'Closed'
+                                    ? 'text-slate-600'
+                                    : 'text-forest'
+                              }`}>
+                                {tenderState === 'Open' ? 'Open for Contractor Applications' : tenderState}
+                              </span>
+                            </>
+                          )}
                         </div>
                         <h3 className="font-serif font-bold text-base text-ink">{a.title}</h3>
                       </div>
+                      {isTender && !canBid && (
+                        <span className="px-3 py-1.5 rounded-lg border border-bo bg-slate-50 text-xs font-semibold text-mu inline-block whitespace-nowrap shrink-0">
+                          {tenderState === 'Awarded' ? 'Contract Awarded' : 'Applications Closed'}
+                        </span>
+                      )}
                     </div>
+
+                    {isTender && (a.tenderBudget || a.tenderSector || a.tenderClosingDate || a.tenderRequirements || bidCount > 0) && (
+                      <div className="bg-slate-50/80 border border-bo rounded-xl p-3 space-y-1.5 text-xs">
+                        <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-slate-700">
+                          {a.tenderSector && (
+                            <span>Sector: <strong className="text-ink">{a.tenderSector}</strong></span>
+                          )}
+                          {a.tenderBudget && a.tenderBudget > 0 && (
+                            <span>Est. Budget: <strong className="font-mono text-ink tabular-nums">{zmw(a.tenderBudget)}</strong></span>
+                          )}
+                          {a.tenderClosingDate && (
+                            <span>Closes: <strong className="font-mono text-ink tabular-nums">{a.tenderClosingDate}</strong></span>
+                          )}
+                          <span>Replies: <strong className="font-mono text-indigo-700 tabular-nums">{bidCount}</strong></span>
+                        </div>
+                        {a.tenderRequirements && (
+                          <p className="text-[11px] text-mu">
+                            <strong className="text-ink">Requirements:</strong> {a.tenderRequirements}
+                          </p>
+                        )}
+                      </div>
+                    )}
+
                     <p className="text-sm text-ink leading-relaxed">{a.body}</p>
                     {a.attachments && a.attachments.length > 0 && (
                       <div className="pt-2 space-y-2">
@@ -5056,13 +5617,75 @@ export default function App() {
                         </div>
                       </div>
                     )}
-                    <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-bo text-xs text-mu">
-                      <span className="font-medium text-ink">{a.postedBy}</span>
-                      <span aria-hidden="true">·</span>
-                      <span>{a.constituency || 'National — all constituencies'}</span>
+                    <div className="flex flex-wrap items-center justify-between gap-2.5 pt-2.5 border-t border-bo text-xs text-mu">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="font-medium text-ink">{a.postedBy}</span>
+                        <span aria-hidden="true">·</span>
+                        <span>{a.constituency || 'National — all constituencies'}</span>
+                      </div>
+                      {isTender && canBid && (
+                        <button
+                          type="button"
+                          onClick={() => setActiveBidTender(a)}
+                          className="px-3.5 py-2 rounded-lg bg-forest hover:bg-leaf text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+                        >
+                          <MessageSquare className="w-3.5 h-3.5" />
+                          <span>Reply to Tender &amp; Apply</span>
+                        </button>
+                      )}
                     </div>
+
+                    {isTender && tenderReplies.length > 0 && (
+                      <div className="pt-2.5 border-t border-bo/70 space-y-2" data-testid={`tender-replies-${a.id}`}>
+                        <div className="text-[11px] font-semibold text-ink uppercase tracking-wider flex items-center gap-1.5">
+                          <Building2 className="w-3.5 h-3.5 text-indigo-700 shrink-0" />
+                          <span>Contractor Application Replies ({tenderReplies.length})</span>
+                        </div>
+                        <div className="border-l-2 border-indigo-200 pl-3.5 space-y-2">
+                          {tenderReplies.map((reply) => {
+                            const replyStage = resolveTenderStage(reply);
+                            const stageIdx = getTenderStageIndex(replyStage);
+                            const stepLabel =
+                              replyStage === 'Rejected / Disqualified'
+                                ? 'Disqualified'
+                                : `Stage ${stageIdx + 1}/${TENDER_PIPELINE_STAGES.length} · ${replyStage}`;
+                            return (
+                              <div
+                                key={reply.id}
+                                className="bg-slate-50/80 border border-bo rounded-lg px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-xs"
+                              >
+                                <div className="min-w-0 space-y-0.5">
+                                  <div className="flex flex-wrap items-center gap-1.5">
+                                    <span className="font-mono font-semibold text-indigo-700">{reply.id}</span>
+                                    <span aria-hidden="true">·</span>
+                                    <strong className="text-ink">{reply.companyName}</strong>
+                                    <span aria-hidden="true">·</span>
+                                    <span className="text-mu">{reply.nccGrade}</span>
+                                  </div>
+                                  <div className="text-[11px] text-mu font-mono tabular-nums">
+                                    Applied {reply.submittedDate} · {reply.durationWeeks} weeks proposed
+                                  </div>
+                                </div>
+                                <span
+                                  className={`text-[11px] font-semibold px-2.5 py-1 rounded-md border ${
+                                    replyStage === 'Active Contract Delivery'
+                                      ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                                      : replyStage === 'Rejected / Disqualified'
+                                        ? 'bg-red-50 border-red-200 text-red-700'
+                                        : 'bg-white border-bo text-ink'
+                                  }`}
+                                >
+                                  {stepLabel}
+                                </span>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    )}
                   </article>
-                ))}
+                  );
+                })}
               </div>
             ) : (
               <div className="bg-white border border-bo rounded-xl p-10 text-center">
@@ -5454,6 +6077,7 @@ export default function App() {
               applications={applications}
               requests={requests}
               reports={reports}
+              tenderBids={allTenderBids}
               recentRefs={recentSubmissionRefs}
             />
 
@@ -5969,22 +6593,6 @@ export default function App() {
           </div>
         )}
 
-        {/* TAB: PUBLIC SUPPORT, REQUESTS & REVOLVING LOAN TRACKER */}
-        {activeTab === 'support_tracker' && (
-          <div className="max-w-7xl mx-auto animate-tab-enter">
-            <SupportFundTrackerPanel
-              mode="public"
-              constScope={constScope}
-              records={filterIcdfmisByScope(
-                buildMergedSupportTrackers(applications, requests, dbIcdfmisSupportTrackers, true),
-                constScope
-              )}
-              zmw={zmw}
-              onNavigateToApply={() => setActiveTab('support')}
-            />
-          </div>
-        )}
-
         {/* TAB: ADMIN SECTION */}
         {activeTab === 'admin' && currentUser && (
           <div className="space-y-6 animate-tab-enter">
@@ -6101,6 +6709,16 @@ export default function App() {
                 🤝 Support Apps ({applications.length})
               </button>
               <button
+                onClick={() => setAdminSubTab('fund_loan_tracker')}
+                className={`px-3.5 py-2.5 text-xs font-semibold border-b-2 -mb-px whitespace-nowrap transition-all cursor-pointer shrink-0 ${
+                  adminSubTab === 'fund_loan_tracker'
+                    ? 'border-forest text-forest bg-forest/5'
+                    : 'border-transparent text-mu hover:text-ink hover:bg-bg/40'
+                }`}
+              >
+                💰 Fund &amp; Loan Tracking
+              </button>
+              <button
                 onClick={() => setAdminSubTab('wdc_appraisals')}
                 className={`px-3.5 py-2.5 text-xs font-semibold border-b-2 -mb-px whitespace-nowrap transition-all cursor-pointer shrink-0 ${
                   adminSubTab === 'wdc_appraisals'
@@ -6121,6 +6739,16 @@ export default function App() {
                 📑 Contracts &amp; IPCs
               </button>
               <button
+                onClick={() => setAdminSubTab('tender_bids')}
+                className={`px-3.5 py-2.5 text-xs font-semibold border-b-2 -mb-px whitespace-nowrap transition-all cursor-pointer shrink-0 ${
+                  adminSubTab === 'tender_bids'
+                    ? 'border-forest text-forest bg-forest/5'
+                    : 'border-transparent text-mu hover:text-ink hover:bg-bg/40'
+                }`}
+              >
+                🔨 Tender Bids ({tenderBids.length})
+              </button>
+              <button
                 onClick={() => setAdminSubTab('cashbook_vouchers')}
                 className={`px-3.5 py-2.5 text-xs font-semibold border-b-2 -mb-px whitespace-nowrap transition-all cursor-pointer shrink-0 ${
                   adminSubTab === 'cashbook_vouchers'
@@ -6139,16 +6767,6 @@ export default function App() {
                 }`}
               >
                 📊 SEP &amp; Data Queries
-              </button>
-              <button
-                onClick={() => setAdminSubTab('fund_loan_tracker')}
-                className={`px-3.5 py-2.5 text-xs font-semibold border-b-2 -mb-px whitespace-nowrap transition-all cursor-pointer shrink-0 ${
-                  adminSubTab === 'fund_loan_tracker'
-                    ? 'border-forest text-forest bg-forest/5'
-                    : 'border-transparent text-mu hover:text-ink hover:bg-bg/40'
-                }`}
-              >
-                💰 Fund Use &amp; Loan Recovery
               </button>
               <button
                 onClick={() => setAdminSubTab('requisitions_suppliers')}
@@ -6231,10 +6849,51 @@ export default function App() {
                   buildMergedSupportTrackers(applications, requests, dbIcdfmisSupportTrackers, true),
                   constScope
                 )}
+                focusedTrackerId={focusedTrackerId}
                 currentUserName={currentUser.name}
                 zmw={zmw}
                 onSaveTracker={handleSaveSupportTracker}
                 onRecordLoanRepayment={handleRecordLoanRepayment}
+                onChangePipelineStage={async (tracker, stage) => {
+                  if (tracker.sourceKind === 'Request' && allRequests.some((r) => r.id === tracker.sourceId)) {
+                    await handleTransitionRequestStage(tracker.sourceId, stage as ProjectPipelineStage);
+                  } else if (tracker.sourceKind === 'Application' && allApplications.some((a) => a.id === tracker.sourceId)) {
+                    await handleTransitionApplicationStage(tracker.sourceId, stage as SupportPipelineStage);
+                  } else {
+                    await handleSaveSupportTracker({
+                      ...tracker,
+                      pipelineStage: stage,
+                      stageUpdatedAt: new Date().toISOString().split('T')[0],
+                    });
+                  }
+                }}
+                onViewInProjects={() => setActiveTab('projects')}
+                onViewInConstituency={(c) => {
+                  setSelectedConstName(c);
+                  setActiveTab('constituencies');
+                }}
+              />
+            )}
+
+            {/* TAB CONTENT: CONTRACTOR TENDER BIDS & PROCUREMENT DESK */}
+            {adminSubTab === 'tender_bids' && (
+              <AdminTenderBidsPanel
+                bids={tenderBids}
+                announcements={announcements}
+                constScope={constScope}
+                onTransitionStage={handleTransitionTenderStage}
+                onDeleteBid={handleDeleteTenderBid}
+                onViewInProjects={() => setActiveTab('projects')}
+                onViewInConstituency={(c) => {
+                  setSelectedConstName(c);
+                  setActiveTab('constituencies');
+                }}
+                onJumpToContracts={() => setAdminSubTab('contracts_ipc')}
+                onJumpToSuppliers={() => setAdminSubTab('requisitions_suppliers')}
+                onOpenAnnouncementsTab={() => {
+                  setNewAnnType('Tender');
+                  setAdminSubTab('announcements');
+                }}
               />
             )}
 
@@ -6244,11 +6903,27 @@ export default function App() {
                 constScope={constScope}
                 constituencies={constScope ? dbConstituencies.filter((c) => normalizeConstituencyKey(c.name) === normalizeConstituencyKey(constScope)) : dbConstituencies}
                 requisitions={filterIcdfmisByScope(
-                  dbIcdfmisRequisitions.length > 0 ? dbIcdfmisRequisitions : buildDefaultRequisitions(projects, applications),
+                  mergeTenderRequisitions(
+                    mergeSystematicRequisitions(
+                      dbIcdfmisRequisitions,
+                      buildDefaultRequisitions(projects, applications),
+                      applications,
+                      requests,
+                      dbConstituencies
+                    ),
+                    tenderBids,
+                    announcements,
+                    dbConstituencies
+                  ),
                   constScope
                 )}
                 suppliers={filterIcdfmisByScope(
-                  dbIcdfmisSuppliers.length > 0 ? dbIcdfmisSuppliers : buildDefaultSuppliers(projects),
+                  mergeTenderSuppliers(
+                    dbIcdfmisSuppliers.length > 0 ? dbIcdfmisSuppliers : buildDefaultSuppliers(projects),
+                    tenderBids,
+                    announcements,
+                    dbConstituencies
+                  ),
                   constScope
                 )}
                 currentUserName={currentUser.name}
@@ -6266,7 +6941,12 @@ export default function App() {
                 constScope={constScope}
                 constituencies={constScope ? dbConstituencies.filter((c) => normalizeConstituencyKey(c.name) === normalizeConstituencyKey(constScope)) : dbConstituencies}
                 schedules={filterIcdfmisByScope(
-                  dbIcdfmisBursaries.length > 0 ? dbIcdfmisBursaries : buildDefaultBursarySchedules(applications),
+                  mergeSystematicBursaries(
+                    dbIcdfmisBursaries,
+                    buildDefaultBursarySchedules(applications),
+                    applications,
+                    dbConstituencies
+                  ),
                   constScope
                 )}
                 zmw={zmw}
@@ -6281,7 +6961,18 @@ export default function App() {
                 constScope={constScope}
                 constituencies={constScope ? dbConstituencies.filter((c) => normalizeConstituencyKey(c.name) === normalizeConstituencyKey(constScope)) : dbConstituencies}
                 workflows={filterIcdfmisByScope(
-                  dbIcdfmisWorkflows.length > 0 ? dbIcdfmisWorkflows : buildDefaultProcessWorkflows(projects, applications),
+                  mergeTenderWorkflows(
+                    mergeSystematicWorkflows(
+                      dbIcdfmisWorkflows,
+                      buildDefaultProcessWorkflows(projects, applications),
+                      applications,
+                      requests,
+                      dbConstituencies
+                    ),
+                    tenderBids,
+                    announcements,
+                    dbConstituencies
+                  ),
                   constScope
                 )}
                 currentUserName={currentUser.name}
@@ -6299,7 +6990,18 @@ export default function App() {
                 applications={applications}
                 requests={requests}
                 appraisals={filterIcdfmisByScope(
-                  dbIcdfmisAppraisals.length > 0 ? dbIcdfmisAppraisals : buildDefaultAppraisals(projects, applications, requests),
+                  mergeTenderAppraisals(
+                    mergeSystematicAppraisals(
+                      dbIcdfmisAppraisals,
+                      buildDefaultAppraisals(projects, applications, requests),
+                      applications,
+                      requests,
+                      dbConstituencies
+                    ),
+                    tenderBids,
+                    announcements,
+                    dbConstituencies
+                  ),
                   constScope
                 )}
                 committees={filterIcdfmisByScope(
@@ -6321,7 +7023,18 @@ export default function App() {
                 constScope={constScope}
                 projects={projects}
                 contracts={filterIcdfmisByScope(
-                  dbIcdfmisContracts.length > 0 ? dbIcdfmisContracts : buildDefaultContractsFromProjects(projects),
+                  mergeTenderContracts(
+                    mergeSystematicContracts(
+                      dbIcdfmisContracts,
+                      buildDefaultContractsFromProjects(projects),
+                      requests,
+                      dbConstituencies
+                    ),
+                    tenderBids,
+                    announcements,
+                    dbConstituencies,
+                    projects
+                  ),
                   constScope
                 )}
                 zmw={zmw}
@@ -6337,7 +7050,20 @@ export default function App() {
                 constituencies={constScope ? dbConstituencies.filter((c) => normalizeConstituencyKey(c.name) === normalizeConstituencyKey(constScope)) : dbConstituencies}
                 projects={projects}
                 applications={applications}
-                vouchers={filterIcdfmisByScope(dbIcdfmisVouchers, constScope)}
+                vouchers={filterIcdfmisByScope(
+                  mergeTenderVouchers(
+                    mergeSystematicVouchers(
+                      dbIcdfmisVouchers,
+                      applications,
+                      requests,
+                      dbConstituencies
+                    ),
+                    tenderBids,
+                    announcements,
+                    dbConstituencies
+                  ),
+                  constScope
+                )}
                 currentUserName={currentUser.name}
                 zmw={zmw}
                 onSaveVoucher={handleSaveIcdfmisVoucher}
@@ -6831,7 +7557,7 @@ export default function App() {
                     r.name.toLowerCase().includes(q) ||
                     r.id.toLowerCase().includes(q) ||
                     r.constituency.toLowerCase().includes(q) ||
-                    (r.subName || '').toLowerCase().includes(q) ||
+                    (r.submitterName || '').toLowerCase().includes(q) ||
                     (r.desc || '').toLowerCase().includes(q);
                   return matchesStatus && matchesQuery;
                 })
@@ -6945,10 +7671,10 @@ export default function App() {
                                   <span>{r.date}</span>
                                 </div>
                                 <h4 className="font-serif font-bold text-base text-ink leading-snug">{r.name}</h4>
-                                {(r.subName || r.cost) && (
+                                {(r.submitterName || r.cost) && (
                                   <p className="text-[11px] text-mu mt-1">
-                                    {r.subName ? `Submitted by ${r.subName}` : ''}
-                                    {r.subName && r.cost ? ' · ' : ''}
+                                    {r.submitterName ? `Submitted by ${r.submitterName}` : ''}
+                                    {r.submitterName && r.cost ? ' · ' : ''}
                                     {r.cost ? `Est. Budget: ${zmw(Number(r.cost))}` : ''}
                                     {r.beneficiaries ? ` · ${Number(r.beneficiaries).toLocaleString()} beneficiaries` : ''}
                                   </p>
@@ -6971,6 +7697,25 @@ export default function App() {
                             <p className="text-xs text-ink leading-relaxed bg-slate-50/70 border border-bo/60 rounded-xl p-3">
                               {r.desc}
                             </p>
+
+                            {(() => {
+                              const stage = resolveRequestStage(r);
+                              return (
+                                <PipelineStageStepper
+                                  kind="request"
+                                  currentStage={stage}
+                                  compact
+                                  linkedProjectId={r.linkedProjectId || (stage === 'Live in Public Registry' ? buildPromotedProjectId(r.id) : undefined)}
+                                  constituency={r.constituency}
+                                  onSelectStage={(targetStage) => handleTransitionRequestStage(r.id, targetStage as ProjectPipelineStage)}
+                                  onViewInProjects={() => setActiveTab('projects')}
+                                  onViewInConstituency={(c) => {
+                                    setSelectedConstName(c);
+                                    setActiveTab('constituencies');
+                                  }}
+                                />
+                              );
+                            })()}
 
                             {r.comments && r.comments.length > 0 && (
                               <div className="bg-bg/60 border border-bo/60 rounded-xl p-3 space-y-1">
@@ -7022,6 +7767,13 @@ export default function App() {
                                 className="bg-purple-50 hover:bg-purple-100 text-purple-700 text-[11px] font-bold px-3 py-1.5 rounded-lg cursor-pointer transition-colors"
                               >
                                 🤖 AI Evaluate
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => { setFocusedTrackerId(r.id); setAdminSubTab('fund_loan_tracker'); }}
+                                className="bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-200 text-[11px] font-bold px-3 py-1.5 rounded-lg cursor-pointer transition-colors"
+                              >
+                                💰 Track Funds
                               </button>
                               <button
                                 type="button"
@@ -7846,7 +8598,12 @@ export default function App() {
                             <tr key={app.id} className="hover:bg-slate-50/50 transition-colors">
                               <td className="p-3">
                                 <div className="font-bold text-ink">{app.applicantName}</div>
-                                <div className="text-[10px] text-mu font-mono">{app.nrc}</div>
+                                <div className="text-[10px] text-mu font-mono">
+                                  {app.nrc}{app.contact ? ` · ${app.contact}` : ''}
+                                </div>
+                                {app.email && (
+                                  <div className="text-[10px] text-mu truncate max-w-[180px]">{app.email}</div>
+                                )}
                               </td>
                               <td className="p-3 font-semibold text-slate-700">{app.category}</td>
                               <td className="p-3 text-mu font-medium">{app.constituency}</td>
@@ -7863,15 +8620,39 @@ export default function App() {
                                 )}
                               </td>
                               <td className="p-3">
-                                <span className={`px-2 py-0.5 rounded text-[10px] font-bold uppercase ${
-                                  app.status === 'Approved' ? 'bg-green-100 text-green-800' :
-                                  app.status === 'Rejected' ? 'bg-red-100 text-red-800' :
-                                  'bg-yellow-100 text-yellow-800'
-                                }`}>
-                                  {app.status}
-                                </span>
+                                {(() => {
+                                  const appStage = resolveApplicationStage(app);
+                                  return (
+                                    <div className="space-y-1">
+                                      <span className={`px-2 py-0.5 rounded text-[10px] font-bold uppercase ${
+                                        app.status === 'Approved' ? 'bg-green-100 text-green-800' :
+                                        app.status === 'Rejected' ? 'bg-red-100 text-red-800' :
+                                        app.status === 'Under Review' ? 'bg-sky-100 text-sky-800' :
+                                        'bg-yellow-100 text-yellow-800'
+                                      }`}>
+                                        {app.status}
+                                      </span>
+                                      <div className="text-[10px] font-medium text-ink max-w-[160px] leading-tight">
+                                        {appStage}
+                                      </div>
+                                    </div>
+                                  );
+                                })()}
                               </td>
                               <td className="p-3 text-right space-x-1 whitespace-nowrap">
+                                {(() => {
+                                  const nextAppStage = getNextApplicationStage(resolveApplicationStage(app));
+                                  return nextAppStage ? (
+                                    <button
+                                      type="button"
+                                      onClick={() => handleTransitionApplicationStage(app.id, nextAppStage)}
+                                      title={`Advance to Stage: ${nextAppStage}`}
+                                      className="bg-forest hover:bg-leaf text-white text-[10px] font-bold px-2.5 py-1 rounded-lg cursor-pointer transition-colors"
+                                    >
+                                      Advance →
+                                    </button>
+                                  ) : null;
+                                })()}
                                 <button
                                   type="button"
                                   onClick={() => handleUpdateApplicationStatus(app.id, 'Approved')}
@@ -7895,6 +8676,16 @@ export default function App() {
                                   className="bg-indigo-600 hover:bg-indigo-700 text-white text-[10px] font-bold px-2.5 py-1 rounded-lg cursor-pointer transition-colors"
                                 >
                                   🤖 Review
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setFocusedTrackerId(app.id);
+                                    setAdminSubTab('fund_loan_tracker');
+                                  }}
+                                  className="bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-200 text-[10px] font-bold px-2 py-1 rounded-lg cursor-pointer transition-colors"
+                                >
+                                  💰 Track
                                 </button>
                                 <button
                                   type="button"
@@ -7929,6 +8720,14 @@ export default function App() {
                         Close Panel
                       </button>
                     </div>
+
+                    <PipelineStageStepper
+                      kind="application"
+                      currentStage={resolveApplicationStage(selectedApplication)}
+                      onSelectStage={(stage) =>
+                        handleTransitionApplicationStage(selectedApplication.id, stage as SupportPipelineStage)
+                      }
+                    />
 
                     <div className="grid grid-cols-1 md:grid-cols-3 gap-6 text-xs">
                       <div className="space-y-2">
@@ -8072,22 +8871,103 @@ export default function App() {
                   <div className="space-y-1">
                     <label className="text-xs text-mu font-semibold block">Type *</label>
                     <select
+                      aria-label="Announcement Type"
                       value={newAnnType}
                       onChange={(e) => setNewAnnType(e.target.value as typeof newAnnType)}
                       className="w-full px-3 py-2 border border-bo rounded-xl text-sm focus:outline-none focus:border-sky-500"
                     >
                       <option value="General">📌 General</option>
-                      <option value="Tender">📄 Tender</option>
+                      <option value="Tender">📄 Tender (Contractor Replies Enabled)</option>
                       <option value="Meeting">🗓️ Meeting</option>
                       <option value="Budget Release">💰 Budget Release</option>
                     </select>
                   </div>
 
+                  {newAnnType === 'Tender' && (
+                    <div className="bg-indigo-50/60 border border-indigo-200 rounded-xl p-3.5 space-y-3">
+                      <div className="text-[11px] font-bold uppercase tracking-wider text-indigo-800">
+                        Structured Procurement Tender Specifications
+                      </div>
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                        <div className="space-y-1">
+                          <label className="text-[11px] text-mu font-semibold block">Tender Code (auto if blank)</label>
+                          <input
+                            type="text"
+                            placeholder="e.g. CDF/KAB/2026/T001"
+                            value={newAnnTenderCode}
+                            onChange={(e) => setNewAnnTenderCode(e.target.value)}
+                            className="w-full px-3 py-1.5 bg-white border border-bo rounded-lg text-xs font-mono focus:outline-none focus:border-indigo-500"
+                          />
+                        </div>
+                        <div className="space-y-1">
+                          <label className="text-[11px] text-mu font-semibold block">Sector</label>
+                          <select
+                            aria-label="Tender Sector"
+                            value={newAnnTenderSector}
+                            onChange={(e) => setNewAnnTenderSector(e.target.value)}
+                            className="w-full px-3 py-1.5 bg-white border border-bo rounded-lg text-xs focus:outline-none focus:border-indigo-500"
+                          >
+                            {['Education', 'Health', 'Water & Sanitation', 'Roads & Bridges', 'Agriculture', 'Energy', 'Security', 'Community'].map((s) => (
+                              <option key={s} value={s}>{s}</option>
+                            ))}
+                          </select>
+                        </div>
+                        <div className="space-y-1">
+                          <label className="text-[11px] text-mu font-semibold block">Est. Budget (ZMW)</label>
+                          <input
+                            type="number"
+                            min={0}
+                            placeholder="e.g. 500000"
+                            value={newAnnTenderBudget}
+                            onChange={(e) => setNewAnnTenderBudget(e.target.value)}
+                            className="w-full px-3 py-1.5 bg-white border border-bo rounded-lg text-xs font-mono focus:outline-none focus:border-indigo-500"
+                          />
+                        </div>
+                        <div className="space-y-1">
+                          <label className="text-[11px] text-mu font-semibold block">Closing Date</label>
+                          <input
+                            type="date"
+                            aria-label="Tender Closing Date"
+                            value={newAnnTenderClosing}
+                            onChange={(e) => setNewAnnTenderClosing(e.target.value)}
+                            className="w-full px-3 py-1.5 bg-white border border-bo rounded-lg text-xs font-mono focus:outline-none focus:border-indigo-500"
+                          />
+                        </div>
+                      </div>
+                      <div className="space-y-1">
+                        <label className="text-[11px] text-mu font-semibold block">Eligibility &amp; NCC/ZPPA Requirements</label>
+                        <input
+                          type="text"
+                          value={newAnnTenderReqs}
+                          onChange={(e) => setNewAnnTenderReqs(e.target.value)}
+                          placeholder="e.g. NCC Grade 4+, valid ZRA TPIN & ZPPA Certificate"
+                          className="w-full px-3 py-1.5 bg-white border border-bo rounded-lg text-xs focus:outline-none focus:border-indigo-500"
+                        />
+                      </div>
+                      <div className="space-y-1">
+                        <label className="text-[11px] text-mu font-semibold block">Link to Existing Project (optional)</label>
+                        <select
+                          aria-label="Link to Existing Project"
+                          value={newAnnLinkedProjectId}
+                          onChange={(e) => setNewAnnLinkedProjectId(e.target.value)}
+                          className="w-full px-3 py-1.5 bg-white border border-bo rounded-lg text-xs focus:outline-none focus:border-indigo-500"
+                        >
+                          <option value="">Auto-create live project on Contract Activation</option>
+                          {projects.slice(0, 60).map((p) => (
+                            <option key={p.id} value={p.id}>
+                              {p.id} · {p.name} ({p.constituency})
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                    </div>
+                  )}
+
                   <div className="space-y-1">
                     <label className="text-xs text-mu font-semibold block">Title *</label>
                     <input
                       type="text"
-                      placeholder="e.g. Q3 CDF Budget Release Notice"
+                      placeholder={newAnnType === 'Tender' ? 'e.g. Construction of Kabwata Skill Annex' : 'e.g. Q3 CDF Budget Release Notice'}
                       value={newAnnTitle}
                       onChange={(e) => setNewAnnTitle(e.target.value)}
                       className="w-full px-3.5 py-2 border border-bo rounded-xl text-sm focus:outline-none focus:border-sky-500"
@@ -8098,7 +8978,7 @@ export default function App() {
                     <label className="text-xs text-mu font-semibold block">Message *</label>
                     <textarea
                       rows={4}
-                      placeholder="Details for citizens..."
+                      placeholder={newAnnType === 'Tender' ? 'Scope of works, site inspection date, and submission instructions...' : 'Details for citizens...'}
                       value={newAnnBody}
                       onChange={(e) => setNewAnnBody(e.target.value)}
                       className="w-full px-3.5 py-2 border border-bo rounded-xl text-sm focus:outline-none focus:border-sky-500 resize-none"
@@ -8219,7 +9099,9 @@ export default function App() {
                   </h3>
                   {adminVisibleAnnouncements.length > 0 ? (
                     <div className="space-y-3 divide-y divide-bo/50">
-                      {adminVisibleAnnouncements.map((a) => (
+                      {adminVisibleAnnouncements.map((a) => {
+                        const bidCount = a.type === 'Tender' ? tenderBids.filter((b) => b.tenderId === a.id).length : 0;
+                        return (
                         <div key={a.id} className="pt-3 first:pt-0 space-y-2">
                           <div className="flex justify-between items-start gap-2">
                             <div>
@@ -8231,19 +9113,32 @@ export default function App() {
                                   a.type === 'Budget Release' ? 'bg-emerald-50 text-emerald-700' :
                                   'bg-slate-100 text-slate-700'
                                 }`}>{a.type}</span>
+                                {a.tenderCode && <span className="font-mono font-semibold text-indigo-700 mr-1">{a.tenderCode} ·</span>}
                                 {a.date} · by {a.postedBy} · {a.constituency || 'National'}
+                                {a.tenderBudget ? ` · Est. ${zmw(a.tenderBudget)}` : ''}
                               </p>
                             </div>
-                            {canDeleteAnnouncement(a) ? (
-                              <button
-                                onClick={() => handleDeleteAnnouncement(a)}
-                                className="bg-red-50 hover:bg-red-100 text-red-600 text-[9px] font-bold px-2 py-1 rounded cursor-pointer transition-colors shrink-0"
-                              >
-                                Delete
-                              </button>
-                            ) : (
-                              <span className="text-[9px] text-mu italic shrink-0" title="Only a national admin can delete announcements outside your constituency">🔒 Locked</span>
-                            )}
+                            <div className="flex items-center gap-1.5 shrink-0">
+                              {a.type === 'Tender' && (
+                                <button
+                                  type="button"
+                                  onClick={() => setAdminSubTab('tender_bids')}
+                                  className="bg-indigo-50 hover:bg-indigo-100 text-indigo-700 text-[9px] font-bold px-2 py-1 rounded cursor-pointer transition-colors"
+                                >
+                                  Review Bids ({bidCount}) →
+                                </button>
+                              )}
+                              {canDeleteAnnouncement(a) ? (
+                                <button
+                                  onClick={() => handleDeleteAnnouncement(a)}
+                                  className="bg-red-50 hover:bg-red-100 text-red-600 text-[9px] font-bold px-2 py-1 rounded cursor-pointer transition-colors"
+                                >
+                                  Delete
+                                </button>
+                              ) : (
+                                <span className="text-[9px] text-mu italic" title="Only a national admin can delete announcements outside your constituency">🔒 Locked</span>
+                              )}
+                            </div>
                           </div>
                           <p className="text-[10px] text-mu leading-relaxed">{a.body}</p>
                           {a.attachments && a.attachments.length > 0 && (
@@ -8285,7 +9180,8 @@ export default function App() {
                             </div>
                           )}
                         </div>
-                      ))}
+                        );
+                      })}
                     </div>
                   ) : (
                     <p className="text-xs text-mu italic">
@@ -8641,6 +9537,36 @@ export default function App() {
                 }`}>{selectedRequest.status}</span>
               </div>
 
+              {(() => {
+                const modalStage = resolveRequestStage(selectedRequest);
+                return (
+                  <PipelineStageStepper
+                    kind="request"
+                    currentStage={modalStage}
+                    compact
+                    linkedProjectId={
+                      selectedRequest.linkedProjectId ||
+                      (modalStage === 'Live in Public Registry' ? buildPromotedProjectId(selectedRequest.id) : undefined)
+                    }
+                    constituency={selectedRequest.constituency}
+                    onSelectStage={(stage) =>
+                      handleTransitionRequestStage(selectedRequest.id, stage as ProjectPipelineStage)
+                    }
+                    onViewInProjects={() => {
+                      setReqReviewOpen(false);
+                      setSelectedRequest(null);
+                      setActiveTab('projects');
+                    }}
+                    onViewInConstituency={(c) => {
+                      setReqReviewOpen(false);
+                      setSelectedRequest(null);
+                      setSelectedConstName(c);
+                      setActiveTab('constituencies');
+                    }}
+                  />
+                );
+              })()}
+
               {/* Info grid */}
               <div className="grid grid-cols-2 gap-3">
                 <div className="bg-slate-50 border border-bo rounded-xl p-3">
@@ -8759,6 +9685,15 @@ export default function App() {
             </div>
           </div>
         </div>
+      )}
+
+      {activeBidTender && (
+        <ContractorTenderModal
+          tender={activeBidTender}
+          constituencyOptions={dbConstituencies.map((c) => c.name)}
+          onClose={() => setActiveBidTender(null)}
+          onSubmitBid={handleSubmitTenderBid}
+        />
       )}
     </div>
     </MotionConfig>

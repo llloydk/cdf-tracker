@@ -5,7 +5,11 @@ import {
   buildDefaultRequisitions,
   buildMergedSupportTrackers,
   computeSupportTrackerMetrics,
+  filterSupportTrackerRows,
   maskNrcPublic,
+  matchesSupportTrackerQuery,
+  normalizeNrcDigits,
+  normalizePhoneDigits,
   summarizeSupportTrackers,
 } from './icdfmisTrackingEngine';
 import { Application, ProjectRequest, SupportFundTrackerRecord } from '../types';
@@ -13,6 +17,13 @@ import { Application, ProjectRequest, SupportFundTrackerRecord } from '../types'
 test('maskNrcPublic conceals sensitive leading NRC digits while keeping suffix identifiable', () => {
   assert.equal(maskNrcPublic('234561/10/1'), '****10/1');
   assert.equal(maskNrcPublic(''), 'Restricted');
+});
+
+test('normalizeNrcDigits and normalizePhoneDigits standardize Zambian NRCs and mobile numbers', () => {
+  assert.equal(normalizeNrcDigits('234561/10/1'), '234561101');
+  assert.equal(normalizePhoneDigits('+260 977-451-209'), '977451209');
+  assert.equal(normalizePhoneDigits('0977451209'), '977451209');
+  assert.equal(normalizePhoneDigits('260966318842'), '966318842');
 });
 
 test('computeSupportTrackerMetrics accurately tracks loan utilization and when funds start returning', () => {
@@ -24,6 +35,8 @@ test('computeSupportTrackerMetrics accurately tracks loan utilization and when f
     title: 'Ndola Bakery Coop',
     beneficiaryName: 'Mwila Banda',
     nrc: '112233/61/1',
+    phone: '0977123456',
+    email: 'mwila@ndolabakery.zm',
     constituency: 'Ndola Central',
     sourceStatus: 'Approved',
     approvedAmount: 100000,
@@ -123,7 +136,7 @@ test('computeSupportTrackerMetrics detects Grace Period, Overdue, and Fully Sett
   assert.equal(settled.loanRecoveryState, 'Fully Settled');
 });
 
-test('buildMergedSupportTrackers merges live Applications and ProjectRequests cleanly', () => {
+test('buildMergedSupportTrackers preserves all applicant NRC, phone, email & category fields and supports multi-field tracking', () => {
   const apps: Application[] = [
     {
       id: 'APP-901',
@@ -136,8 +149,28 @@ test('buildMergedSupportTrackers merges live Applications and ProjectRequests cl
       amount: '60000',
       purpose: 'Maize milling machine',
       businessName: 'Mandevu Milling Enterprise',
+      businessSector: 'Agro-Processing',
       loanRepaymentMonths: '12 Months',
+      loanCollateral: 'Mill Machine Chattel Charge',
+      lat: -15.38,
+      lng: 28.29,
       date: '2026-05-01',
+      status: 'Approved',
+    },
+    {
+      id: 'APP-902',
+      category: 'Bursary',
+      applicantName: 'Mutale Sichone',
+      nrc: '551122/61/1',
+      contact: '+260966554433',
+      email: 'mutale.sichone@school.zm',
+      constituency: 'Nkana',
+      amount: '9500',
+      purpose: 'TEVETA Electrical Engineering fees',
+      institution: 'NORTEC Ndola',
+      levelOfStudy: 'TEVETA / Trades Skills Training',
+      guardianName: 'Joseph Sichone',
+      date: '2026-05-10',
       status: 'Approved',
     },
   ];
@@ -146,6 +179,7 @@ test('buildMergedSupportTrackers merges live Applications and ProjectRequests cl
       id: 'REQ-801',
       submitterName: 'Chisomo Zulu',
       submitterContact: '0966001122',
+      submitterEmail: 'chisomo.zulu@matero.zm',
       constituency: 'Matero',
       sector: 'Water',
       name: 'Matero Market Borehole',
@@ -158,14 +192,36 @@ test('buildMergedSupportTrackers merges live Applications and ProjectRequests cl
   ];
 
   const merged = buildMergedSupportTrackers(apps, reqs, [], false);
-  assert.equal(merged.length, 2);
+  assert.equal(merged.length, 3);
   const loanRow = merged.find((r) => r.sourceId === 'APP-901')!;
   assert.equal(loanRow.disbursedAmount, 60000);
   assert.equal(loanRow.repaymentTermMonths, 12);
   assert.equal(loanRow.repaymentStartDate, '2026-08-01');
+  assert.equal(loanRow.phone, '0977001122');
+  assert.equal(loanRow.email, 'besa@example.zm');
+  assert.equal(loanRow.loanCollateral, 'Mill Machine Chattel Charge');
+  assert.equal(loanRow.lat, -15.38);
 
-  const kpis = summarizeSupportTrackers(merged.map((m) => computeSupportTrackerMetrics(m, '2026-07-01')));
-  assert.equal(kpis.totalTrackedItems, 2);
+  const reqRow = merged.find((r) => r.sourceId === 'REQ-801')!;
+  assert.equal(reqRow.phone, '0966001122');
+  assert.equal(reqRow.email, 'chisomo.zulu@matero.zm');
+  assert.equal(reqRow.projectSector, 'Water');
+  assert.equal(reqRow.beneficiaries, '1200');
+
+  const computed = merged.map((m) => computeSupportTrackerMetrics(m, '2026-07-01'));
+  // Track by NRC without slashes
+  assert.equal(filterSupportTrackerRows(computed, { nrcQuery: '998877101' }).length, 1);
+  // Track by phone in international or local format
+  assert.equal(filterSupportTrackerRows(computed, { phoneQuery: '+260 977 001 122' }).length, 1);
+  assert.equal(filterSupportTrackerRows(computed, { phoneQuery: '0966554433' }).length, 1);
+  // Track by email
+  assert.equal(filterSupportTrackerRows(computed, { emailQuery: 'CHISOMO.ZULU@MATERO.ZM' }).length, 1);
+  // Track by any applicant field (guardian name, collateral, institution)
+  assert.equal(matchesSupportTrackerQuery(computed.find((c) => c.tracker.sourceId === 'APP-902')!, 'Joseph Sichone'), true);
+  assert.equal(matchesSupportTrackerQuery(computed.find((c) => c.tracker.sourceId === 'APP-901')!, 'Chattel Charge'), true);
+
+  const kpis = summarizeSupportTrackers(computed);
+  assert.equal(kpis.totalTrackedItems, 3);
   assert.equal(kpis.loanCount, 1);
   assert.equal(kpis.loanPrincipalDisbursed, 60000);
 });

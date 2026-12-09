@@ -63,6 +63,127 @@ export function maskNrcPublic(nrc?: string): string {
   return `****${clean.slice(-4)}`;
 }
 
+export function normalizeNrcDigits(nrc?: string): string {
+  return (nrc || '').replace(/[^a-zA-Z0-9]/g, '').toLowerCase();
+}
+
+export function normalizePhoneDigits(phone?: string): string {
+  const digits = (phone || '').replace(/\D/g, '');
+  if (!digits) return '';
+  if (digits.startsWith('260') && digits.length >= 12) return digits.slice(3);
+  if (digits.startsWith('0') && digits.length >= 10) return digits.slice(1);
+  return digits;
+}
+
+export function matchesSupportTrackerQuery(
+  row: ComputedSupportTrackerMetrics,
+  rawQuery: string
+): boolean {
+  const q = rawQuery.trim().toLowerCase();
+  if (!q) return true;
+
+  const t = row.tracker;
+  const hay = [
+    t.sourceId,
+    t.id,
+    t.title,
+    t.beneficiaryName,
+    t.constituency,
+    t.category,
+    t.sourceStatus,
+    t.nrc,
+    t.phone,
+    t.email,
+    t.businessName,
+    t.businessSector,
+    t.loanCollateral,
+    t.institution,
+    t.levelOfStudy,
+    t.guardianName,
+    t.farmSize,
+    t.farmingType,
+    t.projectSector,
+    t.beneficiaries,
+    t.notes,
+    ...(t.utilizationItems || []).flatMap((u) => [u.description, u.supplierName, u.receiptNo, u.category]),
+    ...(t.loanRepayments || []).flatMap((r) => [r.receiptNo, r.channel, r.notes, r.recordedBy]),
+  ]
+    .filter(Boolean)
+    .join(' ')
+    .toLowerCase();
+
+  if (hay.includes(q)) return true;
+
+  const qNormNrc = normalizeNrcDigits(rawQuery);
+  if (qNormNrc && normalizeNrcDigits(t.nrc).includes(qNormNrc)) return true;
+
+  const qNormPhone = normalizePhoneDigits(rawQuery);
+  const tNormPhone = normalizePhoneDigits(t.phone);
+  if (qNormPhone.length >= 3 && tNormPhone && tNormPhone.includes(qNormPhone)) return true;
+
+  return false;
+}
+
+export interface SupportTrackerFilterOptions {
+  categoryFilter?: string;
+  stateFilter?: string;
+  query?: string;
+  nrcQuery?: string;
+  emailQuery?: string;
+  phoneQuery?: string;
+}
+
+export function filterSupportTrackerRows(
+  rows: ComputedSupportTrackerMetrics[],
+  filters: SupportTrackerFilterOptions
+): ComputedSupportTrackerMetrics[] {
+  const {
+    categoryFilter = 'ALL',
+    stateFilter = 'ALL',
+    query = '',
+    nrcQuery = '',
+    emailQuery = '',
+    phoneQuery = '',
+  } = filters;
+
+  const nrcNeedle = normalizeNrcDigits(nrcQuery);
+  const emailNeedle = emailQuery.trim().toLowerCase();
+  const phoneNeedle = normalizePhoneDigits(phoneQuery);
+  const phoneRawNeedle = phoneQuery.replace(/\s+/g, '').toLowerCase();
+
+  return rows.filter((row) => {
+    if (categoryFilter !== 'ALL' && row.tracker.category !== categoryFilter) return false;
+    if (stateFilter === 'REPAYING' && !row.repaymentStarted) return false;
+    if (stateFilter === 'GRACE' && row.loanRecoveryState !== 'Grace Period') return false;
+    if (stateFilter === 'OVERDUE' && row.loanRecoveryState !== 'Overdue / Arrears') return false;
+    if (stateFilter === 'SETTLED' && row.loanRecoveryState !== 'Fully Settled') return false;
+    if (stateFilter === 'ACCOUNTED' && row.utilizationState !== 'Fully Accounted') return false;
+    if (stateFilter === 'AWAITING' && row.utilizationState !== 'Awaiting Disbursement') return false;
+
+    if (nrcNeedle) {
+      const targetNrc = normalizeNrcDigits(row.tracker.nrc);
+      if (!targetNrc.includes(nrcNeedle)) return false;
+    }
+
+    if (emailNeedle) {
+      const targetEmail = (row.tracker.email || '').trim().toLowerCase();
+      if (!targetEmail.includes(emailNeedle)) return false;
+    }
+
+    if (phoneRawNeedle) {
+      const targetPhoneRaw = (row.tracker.phone || '').replace(/\s+/g, '').toLowerCase();
+      const targetPhoneNorm = normalizePhoneDigits(row.tracker.phone);
+      const rawMatch = targetPhoneRaw.includes(phoneRawNeedle);
+      const normMatch = phoneNeedle.length >= 3 && targetPhoneNorm.includes(phoneNeedle);
+      if (!rawMatch && !normMatch) return false;
+    }
+
+    if (query.trim() && !matchesSupportTrackerQuery(row, query)) return false;
+
+    return true;
+  });
+}
+
 export function parseTermMonths(termLabel?: string): number {
   const m = String(termLabel || '').match(/(\d+)/);
   if (!m) return 24;
@@ -207,14 +328,21 @@ export const DEFAULT_SEEDED_SUPPORT_TRACKERS: SupportFundTrackerRecord[] = [
     title: 'Kabulonga Cold-Chain & Fish Value Cooperative',
     beneficiaryName: 'Bwalya Mwamba (Chair)',
     nrc: '234561/10/1',
+    phone: '0977451209',
+    email: 'bwalya.mwamba@kabulongafish.zm',
     constituency: 'Lusaka Central',
     sourceStatus: 'Approved',
+    pipelineStage: 'Active Tracking',
     approvedAmount: 180000,
     disbursedAmount: 180000,
     disbursementDate: '2026-03-10',
     repaymentTermMonths: 24,
     gracePeriodMonths: 3,
     repaymentStartDate: '2026-06-10',
+    businessName: 'Kabulonga Cold-Chain & Fish Value Cooperative',
+    businessSector: 'Agri-Processing & Cold Storage',
+    loanCollateral: 'Cooperative Assets & Solar Freezers Lien',
+    applicationDate: '2026-02-18',
     utilizationItems: [
       {
         id: 'UTL-1',
@@ -277,14 +405,21 @@ export const DEFAULT_SEEDED_SUPPORT_TRACKERS: SupportFundTrackerRecord[] = [
     title: 'Matero Youth Hammer Mill & Maize Processing Enterprise',
     beneficiaryName: 'Chisomo Phiri',
     nrc: '449812/10/1',
+    phone: '0966318842',
+    email: 'chisomo.phiri@materomilling.zm',
     constituency: 'Matero',
     sourceStatus: 'Approved',
+    pipelineStage: 'Utilization Verification',
     approvedAmount: 120000,
     disbursedAmount: 120000,
     disbursementDate: '2026-07-01',
     repaymentTermMonths: 24,
     gracePeriodMonths: 3,
     repaymentStartDate: '2026-10-01',
+    businessName: 'Matero Youth Hammer Mill & Maize Processing Enterprise',
+    businessSector: 'Grain Milling & Agro-Value Addition',
+    loanCollateral: 'WDC Cooperative Guarantee & Milling Equipment Charge',
+    applicationDate: '2026-06-02',
     utilizationItems: [
       {
         id: 'UTL-3',
@@ -309,13 +444,19 @@ export const DEFAULT_SEEDED_SUPPORT_TRACKERS: SupportFundTrackerRecord[] = [
     title: 'Chawama Women Tailoring & School Uniform Cooperative',
     beneficiaryName: 'Mutinta Banda',
     nrc: '781204/10/1',
+    phone: '0955884120',
+    email: 'mutinta.banda@chawamatailor.zm',
     constituency: 'Chawama',
     sourceStatus: 'Approved',
+    pipelineStage: 'Active Tracking',
     approvedAmount: 40000,
     disbursedAmount: 40000,
     disbursementDate: '2026-05-04',
     repaymentTermMonths: 0,
     gracePeriodMonths: 0,
+    businessName: 'Chawama Women Tailoring & School Uniform Cooperative',
+    businessSector: 'Textiles & Garment Production',
+    applicationDate: '2026-04-09',
     utilizationItems: [
       {
         id: 'UTL-4',
@@ -350,13 +491,20 @@ export const DEFAULT_SEEDED_SUPPORT_TRACKERS: SupportFundTrackerRecord[] = [
     title: 'Nkana TEVETA Automotive Mechanics Skills Bursary Cohort',
     beneficiaryName: 'Kelvin Chanda',
     nrc: '519033/61/1',
+    phone: '0978229044',
+    email: 'kelvin.chanda@student.kvtc.zm',
     constituency: 'Nkana',
     sourceStatus: 'Approved',
+    pipelineStage: 'Active Tracking',
     approvedAmount: 18500,
     disbursedAmount: 18500,
     disbursementDate: '2026-02-02',
     repaymentTermMonths: 0,
     gracePeriodMonths: 0,
+    institution: 'Kitwe Vocational Training Centre (TEVETA)',
+    levelOfStudy: 'TEVETA / Trades Skills Training',
+    guardianName: 'Grace Chanda',
+    applicationDate: '2026-01-14',
     utilizationItems: [
       {
         id: 'UTL-6',
@@ -401,16 +549,60 @@ export function buildMergedSupportTrackers(
     const key = `Application:${app.id}`;
     const existing = bySourceKey.get(key);
     const parsedAmt = Number(String(app.amount || '').replace(/[^0-9.]/g, '')) || 0;
-    const isApproved = app.status === 'Approved';
+    const stageLabel =
+      app.pipelineStage ||
+      (app.status === 'Rejected'
+        ? 'Rejected / Deferred'
+        : app.status === 'Approved'
+          ? 'Funding Released'
+          : app.status === 'Under Review'
+            ? 'CDFC & PLGO Approval'
+            : 'Intake & WDC Screening');
+    const isFundingReleased =
+      app.status === 'Approved' &&
+      stageLabel !== 'Requisition & Voucher Prepared' &&
+      stageLabel !== 'Rejected / Deferred';
 
     if (existing) {
+      const nextDisbursed =
+        existing.disbursedAmount > 0
+          ? existing.disbursedAmount
+          : isFundingReleased
+            ? parsedAmt
+            : 0;
+      const nextDisbDate =
+        existing.disbursementDate || (isFundingReleased ? app.stageUpdatedAt || app.date : undefined);
+      const graceMonths = app.category === 'Empowerment Loan' ? (existing.gracePeriodMonths ?? 3) : 0;
       bySourceKey.set(key, {
         ...existing,
         sourceStatus: app.status,
+        pipelineStage: stageLabel,
+        stageUpdatedAt: app.stageUpdatedAt || existing.stageUpdatedAt,
+        beneficiaryName: app.applicantName || existing.beneficiaryName,
         nrc: app.nrc || existing.nrc,
+        phone: app.contact || existing.phone,
+        email: app.email || existing.email,
+        disbursedAmount: nextDisbursed,
+        disbursementDate: nextDisbDate,
+        repaymentStartDate:
+          existing.repaymentStartDate ||
+          (app.category === 'Empowerment Loan' && nextDisbDate ? addMonthsIso(nextDisbDate, graceMonths) : undefined),
+        businessName: app.businessName || existing.businessName,
+        businessSector: app.businessSector || existing.businessSector,
+        loanCollateral: app.loanCollateral || existing.loanCollateral,
+        institution: app.institution || existing.institution,
+        levelOfStudy: app.levelOfStudy || existing.levelOfStudy,
+        guardianName: app.guardianName || existing.guardianName,
+        farmSize: app.farmSize || existing.farmSize,
+        farmingType: app.farmingType || existing.farmingType,
+        lat: app.lat ?? existing.lat,
+        lng: app.lng ?? existing.lng,
+        applicationDate: app.date || existing.applicationDate,
+        notes: existing.notes || app.purpose,
       });
     } else {
       const termMonths = app.category === 'Empowerment Loan' ? parseTermMonths(app.loanRepaymentMonths) : 0;
+      const disbDate = isFundingReleased ? (app.stageUpdatedAt || app.date) : undefined;
       bySourceKey.set(key, {
         id: `TRK-${app.id}`,
         sourceKind: 'Application',
@@ -419,21 +611,36 @@ export function buildMergedSupportTrackers(
         title: app.businessName || app.institution || `${app.category} — ${app.applicantName}`,
         beneficiaryName: app.applicantName,
         nrc: app.nrc,
+        phone: app.contact,
+        email: app.email,
         constituency: app.constituency,
         sourceStatus: app.status,
+        pipelineStage: stageLabel,
+        stageUpdatedAt: app.stageUpdatedAt || app.date,
         approvedAmount: parsedAmt,
-        disbursedAmount: isApproved ? parsedAmt : 0,
-        disbursementDate: isApproved ? app.date : undefined,
+        disbursedAmount: isFundingReleased ? parsedAmt : 0,
+        disbursementDate: disbDate,
         repaymentTermMonths: termMonths,
         gracePeriodMonths: app.category === 'Empowerment Loan' ? 3 : 0,
         repaymentStartDate:
-          app.category === 'Empowerment Loan' && isApproved && app.date
-            ? addMonthsIso(app.date, 3)
+          app.category === 'Empowerment Loan' && disbDate
+            ? addMonthsIso(disbDate, 3)
             : undefined,
+        businessName: app.businessName,
+        businessSector: app.businessSector,
+        loanCollateral: app.loanCollateral,
+        institution: app.institution,
+        levelOfStudy: app.levelOfStudy,
+        guardianName: app.guardianName,
+        farmSize: app.farmSize,
+        farmingType: app.farmingType,
+        lat: app.lat,
+        lng: app.lng,
+        applicationDate: app.date,
         utilizationItems: [],
         loanRepayments: [],
         notes: app.purpose,
-        updatedAt: app.date || new Date().toISOString().split('T')[0],
+        updatedAt: app.stageUpdatedAt || app.date || new Date().toISOString().split('T')[0],
       });
     }
   }
@@ -442,12 +649,45 @@ export function buildMergedSupportTrackers(
     const key = `Request:${req.id}`;
     const existing = bySourceKey.get(key);
     const parsedCost = Number(String(req.cost || '').replace(/[^0-9.]/g, '')) || 0;
-    const isApproved = req.status === 'Approved';
+    const reqStage =
+      req.pipelineStage ||
+      (req.linkedProjectId
+        ? 'Live in Public Registry'
+        : req.status === 'Rejected'
+          ? 'Rejected / Deferred'
+          : req.status === 'Approved'
+            ? 'PLGO Ratification & Procurement'
+            : req.status === 'Under Review'
+              ? 'CDFC & Field Approval'
+              : 'WDC Intake & Desk Appraisal');
+    const isFundingReleased =
+      reqStage === 'Funding & Treasury Release' ||
+      reqStage === 'Site Mobilization & Tracking' ||
+      reqStage === 'Live in Public Registry' ||
+      (!req.pipelineStage && req.status === 'Approved');
 
     if (existing) {
+      const nextDisbursed =
+        existing.disbursedAmount > 0
+          ? existing.disbursedAmount
+          : isFundingReleased
+            ? Math.round(parsedCost * 0.25) || parsedCost
+            : 0;
       bySourceKey.set(key, {
         ...existing,
         sourceStatus: req.status,
+        pipelineStage: reqStage,
+        stageUpdatedAt: req.stageUpdatedAt || existing.stageUpdatedAt,
+        linkedProjectId: req.linkedProjectId || existing.linkedProjectId,
+        beneficiaryName: req.submitterName || existing.beneficiaryName,
+        phone: req.submitterContact || existing.phone,
+        email: req.submitterEmail || existing.email,
+        disbursedAmount: nextDisbursed,
+        disbursementDate: existing.disbursementDate || (isFundingReleased ? req.stageUpdatedAt || req.date : undefined),
+        projectSector: req.sector || existing.projectSector,
+        beneficiaries: req.beneficiaries || existing.beneficiaries,
+        applicationDate: req.date || existing.applicationDate,
+        notes: existing.notes || req.desc,
       });
     } else {
       bySourceKey.set(key, {
@@ -457,17 +697,25 @@ export function buildMergedSupportTrackers(
         category: 'Community Request',
         title: req.name,
         beneficiaryName: req.submitterName || 'Community Petitioner',
+        phone: req.submitterContact,
+        email: req.submitterEmail,
         constituency: req.constituency,
         sourceStatus: req.status,
+        pipelineStage: reqStage,
+        stageUpdatedAt: req.stageUpdatedAt || req.date,
+        linkedProjectId: req.linkedProjectId,
         approvedAmount: parsedCost,
-        disbursedAmount: isApproved ? parsedCost : 0,
-        disbursementDate: isApproved ? req.date : undefined,
+        disbursedAmount: isFundingReleased ? Math.round(parsedCost * 0.25) || parsedCost : 0,
+        disbursementDate: isFundingReleased ? (req.stageUpdatedAt || req.date) : undefined,
         repaymentTermMonths: 0,
         gracePeriodMonths: 0,
+        projectSector: req.sector,
+        beneficiaries: req.beneficiaries,
+        applicationDate: req.date,
         utilizationItems: [],
         loanRepayments: [],
         notes: req.desc,
-        updatedAt: req.date || new Date().toISOString().split('T')[0],
+        updatedAt: req.stageUpdatedAt || req.date || new Date().toISOString().split('T')[0],
       });
     }
   }

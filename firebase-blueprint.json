@@ -24,7 +24,8 @@
         "lat": { "type": "number" },
         "lng": { "type": "number" },
         "flagged": { "type": "boolean" },
-        "flaggedAt": { "type": "string" }
+        "flaggedAt": { "type": "string" },
+        "sourceRequestId": { "type": "string" }
       },
       "required": ["id", "name", "constituency", "province", "sector", "budget", "spent", "pct", "status", "mp"]
     },
@@ -59,7 +60,12 @@
         "sector": { "type": "string" },
         "submittedBy": { "type": "string" },
         "contact": { "type": "string" },
-        "timestamp": { "type": "string" }
+        "timestamp": { "type": "string" },
+        "status": { "type": "string" },
+        "pipelineStage": { "type": "string" },
+        "stageUpdatedAt": { "type": "string" },
+        "stageHistory": { "type": "array" },
+        "linkedProjectId": { "type": "string" }
       },
       "required": ["id", "name", "description", "constituency"]
     },
@@ -108,7 +114,10 @@
         "status": { "type": "string" },
         "date": { "type": "string" },
         "lat": { "type": "number" },
-        "lng": { "type": "number" }
+        "lng": { "type": "number" },
+        "pipelineStage": { "type": "string" },
+        "stageUpdatedAt": { "type": "string" },
+        "stageHistory": { "type": "array" }
       },
       "required": ["id", "category", "applicantName", "nrc", "contact", "constituency", "amount", "purpose", "status", "date"]
     },
@@ -140,7 +149,15 @@
         "postedBy": { "type": "string" },
         "postedByUsername": { "type": "string" },
         "date": { "type": "string" },
-        "attachments": { "type": "array" }
+        "attachments": { "type": "array" },
+        "tenderCode": { "type": "string" },
+        "tenderSector": { "type": "string" },
+        "tenderBudget": { "type": "number" },
+        "tenderClosingDate": { "type": "string" },
+        "tenderRequirements": { "type": "string" },
+        "linkedProjectId": { "type": "string" },
+        "linkedRequestId": { "type": "string" },
+        "tenderStatus": { "type": "string" }
       },
       "required": ["id", "title", "body", "type", "postedBy", "date"]
     },
@@ -245,6 +262,8 @@
         "title": { "type": "string" },
         "beneficiaryName": { "type": "string" },
         "nrc": { "type": "string" },
+        "phone": { "type": "string" },
+        "email": { "type": "string" },
         "constituency": { "type": "string" },
         "sourceStatus": { "type": "string" },
         "approvedAmount": { "type": "number" },
@@ -253,9 +272,25 @@
         "repaymentTermMonths": { "type": "number" },
         "gracePeriodMonths": { "type": "number" },
         "repaymentStartDate": { "type": "string" },
+        "businessName": { "type": "string" },
+        "businessSector": { "type": "string" },
+        "loanCollateral": { "type": "string" },
+        "institution": { "type": "string" },
+        "levelOfStudy": { "type": "string" },
+        "guardianName": { "type": "string" },
+        "farmSize": { "type": "string" },
+        "farmingType": { "type": "string" },
+        "projectSector": { "type": "string" },
+        "beneficiaries": { "type": "string" },
+        "lat": { "type": "number" },
+        "lng": { "type": "number" },
+        "applicationDate": { "type": "string" },
         "utilizationItems": { "type": "array" },
         "loanRepayments": { "type": "array" },
         "notes": { "type": "string" },
+        "pipelineStage": { "type": "string" },
+        "stageUpdatedAt": { "type": "string" },
+        "linkedProjectId": { "type": "string" },
         "updatedAt": { "type": "string" }
       },
       "required": ["id", "sourceKind", "sourceId", "category", "title", "constituency", "approvedAmount", "disbursedAmount", "updatedAt"]
@@ -337,6 +372,44 @@
         "lastActionDate": { "type": "string" }
       },
       "required": ["id", "referenceId", "title", "stream", "constituency", "currentTier", "progressPct"]
+    },
+    "ContractorTenderApplication": {
+      "title": "ContractorTenderApplication",
+      "description": "Contractor reply and bid submission to an admin-announced CDF Tender with 6-stage systematic evaluation",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "tenderId": { "type": "string" },
+        "tenderTitle": { "type": "string" },
+        "tenderCode": { "type": "string" },
+        "constituency": { "type": "string" },
+        "sector": { "type": "string" },
+        "companyName": { "type": "string" },
+        "contactPerson": { "type": "string" },
+        "phone": { "type": "string" },
+        "email": { "type": "string" },
+        "tpin": { "type": "string" },
+        "nccGrade": { "type": "string" },
+        "bankOrMobile": { "type": "string" },
+        "accountNumber": { "type": "string" },
+        "bidAmount": { "type": "number" },
+        "durationWeeks": { "type": "number" },
+        "proposalSummary": { "type": "string" },
+        "methodologyNote": { "type": "string" },
+        "complianceConfirmed": { "type": "boolean" },
+        "lat": { "type": "number" },
+        "lng": { "type": "number" },
+        "submittedDate": { "type": "string" },
+        "status": { "type": "string" },
+        "pipelineStage": { "type": "string" },
+        "stageUpdatedAt": { "type": "string" },
+        "stageHistory": { "type": "array" },
+        "linkedProjectId": { "type": "string" },
+        "linkedRequestId": { "type": "string" },
+        "linkedContractId": { "type": "string" },
+        "linkedSupplierId": { "type": "string" }
+      },
+      "required": ["id", "tenderId", "tenderTitle", "constituency", "companyName", "tpin", "nccGrade", "bidAmount", "submittedDate", "status"]
     }
   },
   "firestore": {
@@ -407,6 +480,10 @@
     "icdfmis_process_workflows": {
       "schema": "IcdfmisProcessWorkflowRecord",
       "description": "Collection of CDF Process Status and Data Entry Track records"
+    },
+    "tender_applications": {
+      "schema": "ContractorTenderApplication",
+      "description": "Collection of Contractor Tender Applications replying to Admin Tender Announcements"
     }
   }
 }

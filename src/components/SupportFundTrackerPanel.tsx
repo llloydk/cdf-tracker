@@ -5,6 +5,9 @@ import {
   FileText,
   Landmark,
   Lock,
+  Mail,
+  Pencil,
+  Phone,
   Plus,
   Receipt,
   RefreshCw,
@@ -12,6 +15,8 @@ import {
   ShieldCheck,
   Trash2,
   Unlock,
+  UserCheck,
+  X,
 } from 'lucide-react';
 import {
   FundUtilizationItem,
@@ -22,15 +27,19 @@ import {
 import {
   computeSupportTrackerMetrics,
   ComputedSupportTrackerMetrics,
+  filterSupportTrackerRows,
   maskNrcPublic,
   summarizeSupportTrackers,
 } from '../lib/icdfmisTrackingEngine';
 import { exportIcdfmisCsv } from '../lib/icdfmisEngine';
+import { PipelineStageStepper } from './PipelineStageStepper';
+import { resolveApplicationStage, resolveRequestStage } from '../lib/systematicPipeline';
 
 interface SupportFundTrackerPanelProps {
   mode: 'public' | 'admin';
   constScope?: string | null;
   records: SupportFundTrackerRecord[];
+  focusedTrackerId?: string | null;
   currentUserName?: string;
   zmw: (n: number) => string;
   onSaveTracker?: (record: SupportFundTrackerRecord) => Promise<void>;
@@ -38,6 +47,9 @@ interface SupportFundTrackerPanelProps {
     tracker: SupportFundTrackerRecord,
     installment: LoanRepaymentInstallment
   ) => Promise<void>;
+  onChangePipelineStage?: (tracker: SupportFundTrackerRecord, targetStage: string) => Promise<void>;
+  onViewInProjects?: () => void;
+  onViewInConstituency?: (constituency: string) => void;
   onNavigateToApply?: () => void;
 }
 
@@ -74,17 +86,35 @@ export const SupportFundTrackerPanel: React.FC<SupportFundTrackerPanelProps> = (
   mode,
   constScope,
   records,
+  focusedTrackerId,
   currentUserName = 'LA Finance Officer',
   zmw,
   onSaveTracker,
   onRecordLoanRepayment,
+  onChangePipelineStage,
+  onViewInProjects,
+  onViewInConstituency,
   onNavigateToApply,
 }) => {
   const [categoryFilter, setCategoryFilter] = useState<string>('ALL');
   const [stateFilter, setStateFilter] = useState<string>('ALL');
   const [searchQuery, setSearchQuery] = useState('');
+  const [nrcFilter, setNrcFilter] = useState('');
+  const [emailFilter, setEmailFilter] = useState('');
+  const [phoneFilter, setPhoneFilter] = useState('');
   const [unlockedNrc, setUnlockedNrc] = useState('');
-  const [selectedId, setSelectedId] = useState<string | null>(records[0]?.id || null);
+  const [selectedId, setSelectedId] = useState<string | null>(focusedTrackerId || records[0]?.id || null);
+
+  // Admin: Edit applicant tracking info
+  const [editingProfile, setEditingProfile] = useState(false);
+  const [editApplicantName, setEditApplicantName] = useState('');
+  const [editNrc, setEditNrc] = useState('');
+  const [editPhone, setEditPhone] = useState('');
+  const [editEmail, setEditEmail] = useState('');
+  const [editBusinessOrSchool, setEditBusinessOrSchool] = useState('');
+  const [editExtraDetail, setEditExtraDetail] = useState('');
+  const [editNotes, setEditNotes] = useState('');
+  const [savingProfile, setSavingProfile] = useState(false);
 
   // Admin: Disbursement update form
   const [editDisbursed, setEditDisbursed] = useState('');
@@ -124,40 +154,56 @@ export const SupportFundTrackerPanel: React.FC<SupportFundTrackerPanelProps> = (
   );
 
   const filteredRows = useMemo(() => {
-    const q = searchQuery.trim().toLowerCase();
-    return computedRows.filter((row) => {
-      if (categoryFilter !== 'ALL' && row.tracker.category !== categoryFilter) return false;
-      if (stateFilter === 'REPAYING' && !row.repaymentStarted) return false;
-      if (stateFilter === 'GRACE' && row.loanRecoveryState !== 'Grace Period') return false;
-      if (stateFilter === 'OVERDUE' && row.loanRecoveryState !== 'Overdue / Arrears') return false;
-      if (stateFilter === 'SETTLED' && row.loanRecoveryState !== 'Fully Settled') return false;
-      if (stateFilter === 'ACCOUNTED' && row.utilizationState !== 'Fully Accounted') return false;
-      if (stateFilter === 'AWAITING' && row.utilizationState !== 'Awaiting Disbursement') return false;
-
-      if (q) {
-        const hay = `${row.tracker.sourceId} ${row.tracker.title} ${row.tracker.beneficiaryName} ${row.tracker.constituency} ${row.tracker.category} ${row.tracker.nrc || ''}`.toLowerCase();
-        if (!hay.includes(q)) return false;
-      }
-      return true;
+    return filterSupportTrackerRows(computedRows, {
+      categoryFilter,
+      stateFilter,
+      query: searchQuery,
+      nrcQuery: nrcFilter,
+      emailQuery: emailFilter,
+      phoneQuery: phoneFilter,
     });
-  }, [computedRows, categoryFilter, stateFilter, searchQuery]);
+  }, [computedRows, categoryFilter, stateFilter, searchQuery, nrcFilter, emailFilter, phoneFilter]);
+
+  useEffect(() => {
+    if (!focusedTrackerId) return;
+    const match = computedRows.find(
+      (r) => r.tracker.id === focusedTrackerId || r.tracker.sourceId === focusedTrackerId
+    );
+    if (match) {
+      setSelectedId(match.tracker.id);
+      setCategoryFilter('ALL');
+      setStateFilter('ALL');
+      setSearchQuery('');
+      setNrcFilter('');
+      setEmailFilter('');
+      setPhoneFilter('');
+    }
+  }, [focusedTrackerId, computedRows]);
 
   const selectedRow = useMemo(() => {
     return (
       filteredRows.find((r) => r.tracker.id === selectedId) ||
-      computedRows.find((r) => r.tracker.id === selectedId) ||
       filteredRows[0] ||
       null
     );
-  }, [filteredRows, computedRows, selectedId]);
+  }, [filteredRows, selectedId]);
 
   useEffect(() => {
     if (!selectedRow) return;
-    setEditDisbursed(String(selectedRow.tracker.disbursedAmount || 0));
-    setEditDisbursementDate(selectedRow.tracker.disbursementDate || new Date().toISOString().split('T')[0]);
-    setEditTermMonths(String(selectedRow.tracker.repaymentTermMonths || 24));
-    setEditGraceMonths(String(selectedRow.tracker.gracePeriodMonths ?? 3));
-    setEditRepayStartDate(selectedRow.tracker.repaymentStartDate || '');
+    const t = selectedRow.tracker;
+    setEditDisbursed(String(t.disbursedAmount || 0));
+    setEditDisbursementDate(t.disbursementDate || new Date().toISOString().split('T')[0]);
+    setEditTermMonths(String(t.repaymentTermMonths || 24));
+    setEditGraceMonths(String(t.gracePeriodMonths ?? 3));
+    setEditRepayStartDate(t.repaymentStartDate || '');
+    setEditApplicantName(t.beneficiaryName || '');
+    setEditNrc(t.nrc || '');
+    setEditPhone(t.phone || '');
+    setEditEmail(t.email || '');
+    setEditBusinessOrSchool(t.businessName || t.institution || t.farmingType || t.projectSector || '');
+    setEditExtraDetail(t.loanCollateral || t.guardianName || t.levelOfStudy || t.farmSize || t.beneficiaries || '');
+    setEditNotes(t.notes || '');
+    setEditingProfile(false);
     setActionFeedback(null);
   }, [selectedRow?.tracker.id]);
 
@@ -167,8 +213,53 @@ export const SupportFundTrackerPanel: React.FC<SupportFundTrackerPanelProps> = (
     if (!cleanUnlocked) return false;
     return (
       (row.nrc || '').trim().toLowerCase() === cleanUnlocked ||
+      (row.email || '').trim().toLowerCase() === cleanUnlocked ||
+      (row.phone || '').trim().toLowerCase() === cleanUnlocked ||
       row.sourceId.trim().toLowerCase() === cleanUnlocked
     );
+  };
+
+  const handleSaveApplicantProfile = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!selectedRow || !onSaveTracker) return;
+    setSavingProfile(true);
+    setActionFeedback(null);
+    try {
+      const t = selectedRow.tracker;
+      const updated: SupportFundTrackerRecord = {
+        ...t,
+        beneficiaryName: editApplicantName.trim() || t.beneficiaryName,
+        nrc: editNrc.trim(),
+        phone: editPhone.trim(),
+        email: editEmail.trim(),
+        notes: editNotes.trim(),
+        ...(t.category === 'Grant' || t.category === 'Empowerment Loan'
+          ? {
+              businessName: editBusinessOrSchool.trim() || t.businessName,
+              loanCollateral: editExtraDetail.trim() || t.loanCollateral,
+            }
+          : t.category === 'Bursary'
+            ? {
+                institution: editBusinessOrSchool.trim() || t.institution,
+                guardianName: editExtraDetail.trim() || t.guardianName,
+              }
+            : t.category === 'Agricultural Support'
+              ? {
+                  farmingType: editBusinessOrSchool.trim() || t.farmingType,
+                  farmSize: editExtraDetail.trim() || t.farmSize,
+                }
+              : {
+                  projectSector: editBusinessOrSchool.trim() || t.projectSector,
+                  beneficiaries: editExtraDetail.trim() || t.beneficiaries,
+                }),
+        updatedAt: new Date().toISOString().split('T')[0],
+      };
+      await onSaveTracker(updated);
+      setEditingProfile(false);
+      setActionFeedback('Updated applicant NRC, phone, email & tracking profile.');
+    } finally {
+      setSavingProfile(false);
+    }
   };
 
   const handleSaveDisbursement = async (e: React.FormEvent) => {
@@ -306,12 +397,12 @@ export const SupportFundTrackerPanel: React.FC<SupportFundTrackerPanelProps> = (
             <RefreshCw className="w-5 h-5 text-emerald-700 shrink-0" />
             <span>
               {mode === 'admin'
-                ? 'Support Utilization & Empowerment Loan Recovery Console'
+                ? 'Admin Fund Utilization & Revolving Loan Recovery Tracker'
                 : 'CDF Support, Request & Revolving Loan Tracker'}
             </span>
           </h2>
           <p className="text-xs text-mu max-w-3xl">
-            Track approved grants, bursaries, agricultural packages, community project requests, and Empowerment Loans — showing itemized receipts of how funds are used and real-time repayments as loan recipients bring funds back into the CDF Revolving Fund.
+            Track every grant, bursary, agricultural package, community project request, and Empowerment Loan by NRC, email, phone number, business or institution, itemized fund usage receipts, and when loan recipients start bringing funds back.
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2 shrink-0">
@@ -331,8 +422,14 @@ export const SupportFundTrackerPanel: React.FC<SupportFundTrackerPanelProps> = (
                 [
                   'Ref ID',
                   'Category',
-                  'Title / Business',
+                  'Title / Business / Project',
+                  'Applicant Name',
+                  'NRC',
+                  'Phone',
+                  'Email',
                   'Constituency',
+                  'Business / School / Farm / Sector',
+                  'Collateral / Level / Beneficiaries',
                   'Approved ZMW',
                   'Disbursed ZMW',
                   'Utilized ZMW',
@@ -346,7 +443,13 @@ export const SupportFundTrackerPanel: React.FC<SupportFundTrackerPanelProps> = (
                   r.tracker.sourceId,
                   r.tracker.category,
                   r.tracker.title,
+                  r.tracker.beneficiaryName,
+                  mode === 'admin' ? r.tracker.nrc || '' : maskNrcPublic(r.tracker.nrc),
+                  mode === 'admin' ? r.tracker.phone || '' : '',
+                  mode === 'admin' ? r.tracker.email || '' : '',
                   r.tracker.constituency,
+                  r.tracker.businessName || r.tracker.institution || r.tracker.farmingType || r.tracker.projectSector || '',
+                  r.tracker.loanCollateral || r.tracker.levelOfStudy || r.tracker.farmSize || r.tracker.beneficiaries || '',
                   r.tracker.approvedAmount,
                   r.tracker.disbursedAmount,
                   r.totalUtilized,
@@ -404,7 +507,7 @@ export const SupportFundTrackerPanel: React.FC<SupportFundTrackerPanelProps> = (
         </div>
       </div>
 
-      {/* Filter Toolbar & Private NRC Unlock */}
+      {/* Filter Toolbar: Category, Multi-Field NRC / Email / Phone & General Applicant Lookup */}
       <div className="bg-white border border-bo rounded-2xl p-4 shadow-sm space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-3">
           {/* Segmented Category Buttons */}
@@ -433,18 +536,6 @@ export const SupportFundTrackerPanel: React.FC<SupportFundTrackerPanelProps> = (
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
-            <div className="relative min-w-[255px]">
-              <Search className="w-3.5 h-3.5 text-mu absolute left-3 top-1/2 -translate-y-1/2" />
-              <input
-                type="text"
-                value={searchQuery}
-                onChange={(e) => setSearchQuery(e.target.value)}
-                placeholder="Search ID, business, constituency..."
-                aria-label="Search tracked support items"
-                className="w-full pl-8 pr-3 py-1.5 text-xs bg-slate-50 border border-bo rounded-xl focus:bg-white focus:outline-none focus:border-forest"
-              />
-            </div>
-
             <select
               value={stateFilter}
               onChange={(e) => setStateFilter(e.target.value)}
@@ -459,6 +550,72 @@ export const SupportFundTrackerPanel: React.FC<SupportFundTrackerPanelProps> = (
               <option value="ACCOUNTED">Funds: Fully Accounted</option>
               <option value="AWAITING">Funds: Awaiting Disbursement</option>
             </select>
+
+            {(categoryFilter !== 'ALL' || stateFilter !== 'ALL' || searchQuery || nrcFilter || emailFilter || phoneFilter) && (
+              <button
+                type="button"
+                onClick={() => {
+                  setCategoryFilter('ALL');
+                  setStateFilter('ALL');
+                  setSearchQuery('');
+                  setNrcFilter('');
+                  setEmailFilter('');
+                  setPhoneFilter('');
+                }}
+                className="text-xs font-semibold text-red-700 hover:bg-red-50 border border-red-200 px-2.5 py-1.5 rounded-xl inline-flex items-center gap-1 cursor-pointer"
+              >
+                <X className="w-3.5 h-3.5" />
+                <span>Clear</span>
+              </button>
+            )}
+          </div>
+        </div>
+
+        {/* Multi-Attribute Applicant & Fund Tracking Inputs */}
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5 pt-2 border-t border-bo/60">
+          <div className="relative">
+            <Search className="w-3.5 h-3.5 text-mu absolute left-3 top-1/2 -translate-y-1/2" />
+            <input
+              type="text"
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              placeholder="Track Name, ID, School, Collateral..."
+              aria-label="Track by applicant name, ID, business, school, collateral, farm, or receipt"
+              className="w-full pl-8 pr-3 py-1.5 text-xs bg-slate-50 border border-bo rounded-xl focus:bg-white focus:outline-none focus:border-forest"
+            />
+          </div>
+          <div className="relative">
+            <UserCheck className="w-3.5 h-3.5 text-mu absolute left-3 top-1/2 -translate-y-1/2" />
+            <input
+              type="text"
+              value={nrcFilter}
+              onChange={(e) => setNrcFilter(e.target.value)}
+              placeholder="Track by NRC (e.g. 234561/10/1)"
+              aria-label="Track by applicant NRC number"
+              className="w-full pl-8 pr-3 py-1.5 text-xs font-mono bg-slate-50 border border-bo rounded-xl focus:bg-white focus:outline-none focus:border-forest"
+            />
+          </div>
+          <div className="relative">
+            <Mail className="w-3.5 h-3.5 text-mu absolute left-3 top-1/2 -translate-y-1/2" />
+            <input
+              type="text"
+              value={emailFilter}
+              onChange={(e) => setEmailFilter(e.target.value)}
+              placeholder="Track by Email Address"
+              aria-label="Track by applicant email address"
+              className="w-full pl-8 pr-3 py-1.5 text-xs bg-slate-50 border border-bo rounded-xl focus:bg-white focus:outline-none focus:border-forest"
+            />
+          </div>
+          <div className="relative">
+            <Phone className="w-3.5 h-3.5 text-mu absolute left-3 top-1/2 -translate-y-1/2" />
+            <input
+              type="text"
+              value={phoneFilter}
+              onChange={(e) => setPhoneFilter(e.target.value)}
+              placeholder="Track by Phone (0977 / +260)"
+              aria-label="Track by applicant phone number"
+              className="w-full pl-8 pr-3 py-1.5 text-xs font-mono bg-slate-50 border border-bo rounded-xl focus:bg-white focus:outline-none focus:border-forest"
+            />
           </div>
         </div>
 
@@ -466,7 +623,7 @@ export const SupportFundTrackerPanel: React.FC<SupportFundTrackerPanelProps> = (
           <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-bo/60 text-xs">
             <span className="text-mu flex items-center gap-1.5">
               <Lock className="w-3.5 h-3.5 text-mu" />
-              <span>Borrower NRCs are masked publicly. Enter your exact NRC or Case ID to verify your full repayment &amp; receipt ledger:</span>
+              <span>Borrower NRCs are masked publicly. Enter your exact NRC, Email, Phone, or Case ID to verify your full ledger:</span>
             </span>
             <div className="flex items-center gap-2">
               <input
@@ -499,7 +656,7 @@ export const SupportFundTrackerPanel: React.FC<SupportFundTrackerPanelProps> = (
             <h3 className="font-serif font-bold text-base text-ink">
               Tracked Supports, Loans &amp; Requests ({filteredRows.length})
             </h3>
-            <span className="text-xs text-mu">Click any row to inspect receipts &amp; repayments</span>
+            <span className="text-xs text-mu">Click any row to inspect profile, receipts &amp; repayments</span>
           </div>
 
           {filteredRows.length > 0 ? (
@@ -507,7 +664,7 @@ export const SupportFundTrackerPanel: React.FC<SupportFundTrackerPanelProps> = (
               <table className="w-full text-left text-xs border-collapse">
                 <thead>
                   <tr className="border-b border-bo bg-slate-50 text-mu font-semibold">
-                    <th className="p-2.5">Support / Borrower</th>
+                    <th className="p-2.5">Applicant / Support / Contact</th>
                     <th className="p-2.5 text-right">Disbursed</th>
                     <th className="p-2.5 text-right">Fund Used</th>
                     <th className="p-2.5 text-right">Brought Back</th>
@@ -528,10 +685,27 @@ export const SupportFundTrackerPanel: React.FC<SupportFundTrackerPanelProps> = (
                           <button
                             type="button"
                             onClick={() => setSelectedId(row.tracker.id)}
-                            className="text-left w-full cursor-pointer group"
+                            className="text-left w-full cursor-pointer group space-y-0.5"
                           >
                             <div className="font-bold text-ink group-hover:text-forest transition-colors">
                               {row.tracker.title}
+                            </div>
+                            <div className="text-[11px] text-ink/80 font-medium flex flex-wrap items-center gap-1">
+                              <span>{row.tracker.beneficiaryName}</span>
+                              {row.tracker.nrc && (
+                                <>
+                                  <span>·</span>
+                                  <span className="font-mono">
+                                    {canSeeFullNrc(row.tracker) ? row.tracker.nrc : maskNrcPublic(row.tracker.nrc)}
+                                  </span>
+                                </>
+                              )}
+                              {mode === 'admin' && row.tracker.phone && (
+                                <>
+                                  <span>·</span>
+                                  <span className="font-mono">{row.tracker.phone}</span>
+                                </>
+                              )}
                             </div>
                             <div className="text-[11px] text-mu flex flex-wrap items-center gap-1">
                               <span>{row.tracker.category}</span>
@@ -539,6 +713,18 @@ export const SupportFundTrackerPanel: React.FC<SupportFundTrackerPanelProps> = (
                               <span>{row.tracker.constituency}</span>
                               <span>·</span>
                               <span className="font-mono">{row.tracker.sourceId}</span>
+                              {row.tracker.pipelineStage && (
+                                <>
+                                  <span>·</span>
+                                  <span className="font-semibold text-forest">{row.tracker.pipelineStage}</span>
+                                </>
+                              )}
+                              {mode === 'admin' && row.tracker.email && (
+                                <>
+                                  <span>·</span>
+                                  <span className="truncate max-w-[180px]">{row.tracker.email}</span>
+                                </>
+                              )}
                             </div>
                           </button>
                         </td>
@@ -583,13 +769,16 @@ export const SupportFundTrackerPanel: React.FC<SupportFundTrackerPanelProps> = (
             </div>
           ) : (
             <div className="py-10 text-center space-y-2">
-              <p className="text-xs text-mu">No support applications, loans, or requests match your filters.</p>
+              <p className="text-xs text-mu">No support applications, loans, or requests match that NRC, email, phone, or keyword.</p>
               <button
                 type="button"
                 onClick={() => {
                   setCategoryFilter('ALL');
                   setStateFilter('ALL');
                   setSearchQuery('');
+                  setNrcFilter('');
+                  setEmailFilter('');
+                  setPhoneFilter('');
                 }}
                 className="text-xs font-semibold text-forest hover:underline cursor-pointer"
               >
@@ -599,7 +788,7 @@ export const SupportFundTrackerPanel: React.FC<SupportFundTrackerPanelProps> = (
           )}
         </div>
 
-        {/* Right: Selected Item Detailed Utilization & Loan Recovery Inspector */}
+        {/* Right: Selected Item Detailed Applicant Profile, Fund Usage & Loan Recovery Inspector */}
         <div className="lg:col-span-5 space-y-4">
           {selectedRow ? (
             <div className="bg-white border border-bo rounded-2xl p-5 shadow-sm space-y-5" data-testid="tracker-detail-inspector">
@@ -622,24 +811,284 @@ export const SupportFundTrackerPanel: React.FC<SupportFundTrackerPanelProps> = (
                     {selectedRow.isLoan ? selectedRow.loanRecoveryState : selectedRow.utilizationState}
                   </span>
                 </div>
-                <div className="text-xs text-mu flex flex-wrap items-center gap-2 pt-1">
-                  <span>Beneficiary: <strong className="text-ink">{selectedRow.tracker.beneficiaryName}</strong></span>
-                  {selectedRow.tracker.nrc && (
-                    <span className="font-mono inline-flex items-center gap-1">
-                      {canSeeFullNrc(selectedRow.tracker) ? (
-                        <>
-                          <Unlock className="w-3 h-3 text-emerald-700" />
-                          <span className="text-ink">{selectedRow.tracker.nrc}</span>
-                        </>
-                      ) : (
-                        <>
-                          <Lock className="w-3 h-3 text-mu" />
-                          <span>{maskNrcPublic(selectedRow.tracker.nrc)}</span>
-                        </>
-                      )}
-                    </span>
+              </div>
+
+              {/* Systematic Governance & Funding Stage Stepper */}
+              <PipelineStageStepper
+                kind={selectedRow.tracker.sourceKind === 'Request' ? 'request' : 'application'}
+                currentStage={
+                  selectedRow.tracker.pipelineStage ||
+                  (selectedRow.tracker.sourceKind === 'Request'
+                    ? resolveRequestStage({
+                        status: (selectedRow.tracker.sourceStatus || 'Pending') as any,
+                        linkedProjectId: selectedRow.tracker.linkedProjectId,
+                      })
+                    : resolveApplicationStage({
+                        status: (selectedRow.tracker.sourceStatus || 'Pending') as any,
+                      }))
+                }
+                compact
+                linkedProjectId={selectedRow.tracker.linkedProjectId}
+                constituency={selectedRow.tracker.constituency}
+                onSelectStage={
+                  mode === 'admin' && onChangePipelineStage
+                    ? async (targetStage) => {
+                        await onChangePipelineStage(selectedRow.tracker, targetStage);
+                        setActionFeedback(`Stage updated systematically to "${targetStage}".`);
+                      }
+                    : undefined
+                }
+                onViewInProjects={onViewInProjects}
+                onViewInConstituency={onViewInConstituency}
+              />
+
+              {/* Section 0: Full Applicant & Submission Tracking Profile */}
+              <div className="bg-slate-50 border border-bo rounded-xl p-3.5 space-y-2.5 text-xs" data-testid="applicant-tracking-profile">
+                <div className="flex items-center justify-between gap-2">
+                  <h5 className="font-bold text-ink flex items-center gap-1.5">
+                    <UserCheck className="w-3.5 h-3.5 text-forest" />
+                    <span>Applicant &amp; Submission Details</span>
+                  </h5>
+                  {mode === 'admin' && onSaveTracker && (
+                    <button
+                      type="button"
+                      onClick={() => setEditingProfile((prev) => !prev)}
+                      className="text-[11px] font-semibold text-forest hover:underline inline-flex items-center gap-1 cursor-pointer"
+                    >
+                      <Pencil className="w-3 h-3" />
+                      <span>{editingProfile ? 'Cancel' : 'Edit Contact / Info'}</span>
+                    </button>
                   )}
                 </div>
+
+                {editingProfile && mode === 'admin' && onSaveTracker ? (
+                  <form onSubmit={handleSaveApplicantProfile} className="space-y-2 pt-1">
+                    <div className="grid grid-cols-2 gap-2">
+                      <div>
+                        <label className="block text-[10px] font-semibold text-mu mb-0.5">Applicant Name</label>
+                        <input
+                          type="text"
+                          value={editApplicantName}
+                          onChange={(e) => setEditApplicantName(e.target.value)}
+                          className="w-full text-xs bg-white border border-bo rounded-lg px-2 py-1.5"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-[10px] font-semibold text-mu mb-0.5">NRC Number</label>
+                        <input
+                          type="text"
+                          value={editNrc}
+                          onChange={(e) => setEditNrc(e.target.value)}
+                          placeholder="e.g. 234561/10/1"
+                          className="w-full text-xs font-mono bg-white border border-bo rounded-lg px-2 py-1.5"
+                        />
+                      </div>
+                    </div>
+                    <div className="grid grid-cols-2 gap-2">
+                      <div>
+                        <label className="block text-[10px] font-semibold text-mu mb-0.5">Phone Number</label>
+                        <input
+                          type="text"
+                          value={editPhone}
+                          onChange={(e) => setEditPhone(e.target.value)}
+                          placeholder="e.g. 0977123456"
+                          className="w-full text-xs font-mono bg-white border border-bo rounded-lg px-2 py-1.5"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-[10px] font-semibold text-mu mb-0.5">Email Address</label>
+                        <input
+                          type="email"
+                          value={editEmail}
+                          onChange={(e) => setEditEmail(e.target.value)}
+                          placeholder="applicant@example.zm"
+                          className="w-full text-xs bg-white border border-bo rounded-lg px-2 py-1.5"
+                        />
+                      </div>
+                    </div>
+                    <div className="grid grid-cols-2 gap-2">
+                      <div>
+                        <label className="block text-[10px] font-semibold text-mu mb-0.5">
+                          {selectedRow.tracker.category === 'Bursary'
+                            ? 'School / Institution'
+                            : selectedRow.tracker.category === 'Agricultural Support'
+                              ? 'Farming Type'
+                              : selectedRow.tracker.category === 'Community Request'
+                                ? 'Project Sector'
+                                : 'Business / Coop Name'}
+                        </label>
+                        <input
+                          type="text"
+                          value={editBusinessOrSchool}
+                          onChange={(e) => setEditBusinessOrSchool(e.target.value)}
+                          className="w-full text-xs bg-white border border-bo rounded-lg px-2 py-1.5"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-[10px] font-semibold text-mu mb-0.5">
+                          {selectedRow.tracker.category === 'Bursary'
+                            ? 'Guardian / Level'
+                            : selectedRow.tracker.category === 'Agricultural Support'
+                              ? 'Farm Size (Ha)'
+                              : selectedRow.tracker.category === 'Community Request'
+                                ? 'Target Beneficiaries'
+                                : 'Security / Collateral'}
+                        </label>
+                        <input
+                          type="text"
+                          value={editExtraDetail}
+                          onChange={(e) => setEditExtraDetail(e.target.value)}
+                          className="w-full text-xs bg-white border border-bo rounded-lg px-2 py-1.5"
+                        />
+                      </div>
+                    </div>
+                    <div>
+                      <label className="block text-[10px] font-semibold text-mu mb-0.5">Purpose / Tracking Notes</label>
+                      <textarea
+                        rows={2}
+                        value={editNotes}
+                        onChange={(e) => setEditNotes(e.target.value)}
+                        className="w-full text-xs bg-white border border-bo rounded-lg px-2 py-1.5"
+                      />
+                    </div>
+                    <button
+                      type="submit"
+                      disabled={savingProfile}
+                      className="w-full bg-forest hover:bg-leaf disabled:opacity-60 text-white text-xs font-semibold py-1.5 rounded-lg cursor-pointer"
+                    >
+                      {savingProfile ? 'Saving Details...' : 'Save Applicant Tracking Info'}
+                    </button>
+                  </form>
+                ) : (
+                  <div className="space-y-2">
+                    <div className="grid grid-cols-2 gap-x-3 gap-y-1.5">
+                      <div>
+                        <span className="text-[10px] text-mu block">Applicant / Lead</span>
+                        <strong className="text-ink">{selectedRow.tracker.beneficiaryName}</strong>
+                      </div>
+                      <div>
+                        <span className="text-[10px] text-mu block">NRC Number</span>
+                        <strong className="font-mono text-ink inline-flex items-center gap-1">
+                          {canSeeFullNrc(selectedRow.tracker) ? (
+                            <>
+                              {mode === 'public' && <Unlock className="w-3 h-3 text-emerald-700" />}
+                              <span>{selectedRow.tracker.nrc || 'Not provided'}</span>
+                            </>
+                          ) : (
+                            <>
+                              <Lock className="w-3 h-3 text-mu" />
+                              <span>{maskNrcPublic(selectedRow.tracker.nrc)}</span>
+                            </>
+                          )}
+                        </strong>
+                      </div>
+                      {mode === 'admin' && (
+                        <>
+                          <div>
+                            <span className="text-[10px] text-mu block">Phone Number</span>
+                            {selectedRow.tracker.phone ? (
+                              <a
+                                href={`tel:${selectedRow.tracker.phone}`}
+                                className="font-mono font-semibold text-forest hover:underline"
+                              >
+                                {selectedRow.tracker.phone}
+                              </a>
+                            ) : (
+                              <span className="text-mu">Not provided</span>
+                            )}
+                          </div>
+                          <div>
+                            <span className="text-[10px] text-mu block">Email Address</span>
+                            {selectedRow.tracker.email ? (
+                              <a
+                                href={`mailto:${selectedRow.tracker.email}`}
+                                className="font-semibold text-forest hover:underline break-all"
+                              >
+                                {selectedRow.tracker.email}
+                              </a>
+                            ) : (
+                              <span className="text-mu">Not provided</span>
+                            )}
+                          </div>
+                        </>
+                      )}
+                      {selectedRow.tracker.applicationDate && (
+                        <div>
+                          <span className="text-[10px] text-mu block">Submitted Date</span>
+                          <span className="font-mono text-ink">{selectedRow.tracker.applicationDate}</span>
+                        </div>
+                      )}
+                      {selectedRow.tracker.lat != null && selectedRow.tracker.lng != null && (
+                        <div>
+                          <span className="text-[10px] text-mu block">Captured GPS</span>
+                          <span className="font-mono text-ink">
+                            {selectedRow.tracker.lat.toFixed(4)}, {selectedRow.tracker.lng.toFixed(4)}
+                          </span>
+                        </div>
+                      )}
+                      {selectedRow.tracker.businessSector && (
+                        <div>
+                          <span className="text-[10px] text-mu block">Business Sector</span>
+                          <span className="text-ink font-medium">{selectedRow.tracker.businessSector}</span>
+                        </div>
+                      )}
+                      {selectedRow.tracker.loanCollateral && (
+                        <div>
+                          <span className="text-[10px] text-mu block">Collateral / Security</span>
+                          <span className="text-ink font-medium">{selectedRow.tracker.loanCollateral}</span>
+                        </div>
+                      )}
+                      {selectedRow.tracker.institution && (
+                        <div>
+                          <span className="text-[10px] text-mu block">School / Institute</span>
+                          <span className="text-ink font-medium">{selectedRow.tracker.institution}</span>
+                        </div>
+                      )}
+                      {selectedRow.tracker.levelOfStudy && (
+                        <div>
+                          <span className="text-[10px] text-mu block">Level of Study</span>
+                          <span className="text-ink font-medium">{selectedRow.tracker.levelOfStudy}</span>
+                        </div>
+                      )}
+                      {selectedRow.tracker.guardianName && (
+                        <div>
+                          <span className="text-[10px] text-mu block">Guardian Name</span>
+                          <span className="text-ink font-medium">{selectedRow.tracker.guardianName}</span>
+                        </div>
+                      )}
+                      {selectedRow.tracker.farmSize && (
+                        <div>
+                          <span className="text-[10px] text-mu block">Farm Size</span>
+                          <span className="text-ink font-medium">{selectedRow.tracker.farmSize}</span>
+                        </div>
+                      )}
+                      {selectedRow.tracker.farmingType && (
+                        <div>
+                          <span className="text-[10px] text-mu block">Farming Type</span>
+                          <span className="text-ink font-medium">{selectedRow.tracker.farmingType}</span>
+                        </div>
+                      )}
+                      {selectedRow.tracker.projectSector && (
+                        <div>
+                          <span className="text-[10px] text-mu block">Request Sector</span>
+                          <span className="text-ink font-medium">{selectedRow.tracker.projectSector}</span>
+                        </div>
+                      )}
+                      {selectedRow.tracker.beneficiaries && (
+                        <div>
+                          <span className="text-[10px] text-mu block">Target Beneficiaries</span>
+                          <span className="text-ink font-medium">{selectedRow.tracker.beneficiaries}</span>
+                        </div>
+                      )}
+                    </div>
+                    {selectedRow.tracker.notes && (
+                      <div className="pt-1.5 border-t border-bo/60">
+                        <span className="text-[10px] text-mu block">Application Purpose / Notes</span>
+                        <p className="text-ink/90 leading-relaxed">{selectedRow.tracker.notes}</p>
+                      </div>
+                    )}
+                  </div>
+                )}
               </div>
 
               {actionFeedback && (

@@ -1,4 +1,4 @@
-import { Announcement, ExpenditureAttachment, Project } from '../types';
+import { Announcement, ContractorTenderApplication, ExpenditureAttachment, Project } from '../types';
 import { calculateProjectMetrics } from './cdfCalculations';
 
 export interface ContractorAttachmentRecord {
@@ -32,6 +32,8 @@ export interface ContractorScorecardItem {
   projects: Project[];
   attachments: ContractorAttachmentRecord[];
   tenderAnnouncements: Announcement[];
+  tpin?: string;
+  nccGrade?: string;
 }
 
 function normalizeContractorKey(name: string): string {
@@ -40,13 +42,18 @@ function normalizeContractorKey(name: string): string {
 
 export function compileContractorScorecards(
   projects: Project[],
-  announcements: Announcement[] = []
+  announcements: Announcement[] = [],
+  tenderBids: ContractorTenderApplication[] = []
 ): ContractorScorecardItem[] {
   const groups = new Map<
     string,
     {
       displayName: string;
       contacts: Set<string>;
+      extraConstituencies: Set<string>;
+      extraSectors: Set<string>;
+      tpin?: string;
+      nccGrade?: string;
       projectMap: Map<string, Project>;
       attachments: ContractorAttachmentRecord[];
     }
@@ -61,6 +68,8 @@ export function compileContractorScorecards(
       group = {
         displayName: clean,
         contacts: new Set<string>(),
+        extraConstituencies: new Set<string>(),
+        extraSectors: new Set<string>(),
         projectMap: new Map<string, Project>(),
         attachments: [],
       };
@@ -96,13 +105,29 @@ export function compileContractorScorecards(
     }
   }
 
+  for (const bid of tenderBids) {
+    if (bid.status !== 'Awarded') continue;
+    const grp = ensureGroup(bid.companyName);
+    if (!grp) continue;
+    if (bid.phone?.trim()) grp.contacts.add(bid.phone.trim());
+    if (bid.email?.trim()) grp.contacts.add(bid.email.trim());
+    if (bid.constituency?.trim()) grp.extraConstituencies.add(bid.constituency.trim());
+    if (bid.sector?.trim()) grp.extraSectors.add(bid.sector.trim());
+    if (bid.tpin?.trim()) grp.tpin = bid.tpin.trim();
+    if (bid.nccGrade) grp.nccGrade = bid.nccGrade;
+  }
+
   const tenderNotices = announcements.filter((a) => a.type === 'Tender');
   const results: ContractorScorecardItem[] = [];
 
   for (const [key, grp] of groups.entries()) {
     const projList = Array.from(grp.projectMap.values());
-    const constituencies = Array.from(new Set(projList.map((p) => p.constituency))).sort();
-    const sectors = Array.from(new Set(projList.map((p) => p.sector))).sort();
+    const constituencies = Array.from(
+      new Set([...projList.map((p) => p.constituency), ...Array.from(grp.extraConstituencies)])
+    ).sort();
+    const sectors = Array.from(
+      new Set([...projList.map((p) => p.sector), ...Array.from(grp.extraSectors)])
+    ).sort();
 
     let completedCount = 0;
     let ongoingCount = 0;

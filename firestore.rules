@@ -100,5 +100,11 @@ service cloud.firestore {
       allow read: if true;
       allow write: if workflowId.size() <= 128;
     }
+
+    // Contractor Tender Applications replying to Tender Announcements
+    match /tender_applications/{bidId} {
+      allow read: if true;
+      allow write: if bidId.size() >= 1 && bidId.size() <= 128;
+    }
   }
 }

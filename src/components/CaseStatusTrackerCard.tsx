@@ -1,6 +1,6 @@
 import React, { useMemo, useState } from 'react';
 import { ArrowRight, CheckCircle2, Clock, FileCheck2, Search, ShieldCheck, X } from 'lucide-react';
-import { Application, ProjectRequest, Report } from '../types';
+import { Application, ContractorTenderApplication, ProjectRequest, Report } from '../types';
 import {
   lookupCitizenSubmissions,
   RecentSubmissionRef,
@@ -12,20 +12,27 @@ interface CaseStatusTrackerCardProps {
   applications: Application[];
   requests: ProjectRequest[];
   reports: Report[];
+  tenderBids?: ContractorTenderApplication[];
   recentRefs: RecentSubmissionRef[];
+  title?: string;
+  subtitle?: string;
 }
 
 const KIND_LABEL: Record<TrackedSubmissionKind, string> = {
   application: 'Support Application',
   request: 'Project Request',
   report: 'Whistleblower Report',
+  tender: 'Contractor Tender Bid',
 };
 
 export const CaseStatusTrackerCard: React.FC<CaseStatusTrackerCardProps> = ({
   applications,
   requests,
   reports,
+  tenderBids = [],
   recentRefs,
+  title = 'Track Application, Request, Tender Bid & Report Status',
+  subtitle = 'Check real-time CDFC progress across Empowerment Grants, Bursaries, Community Requests, Contractor Bids, and Reports using your Reference ID, NRC/TPIN, or Email. Identities stay masked.',
 }) => {
   const [query, setQuery] = useState('');
   const [submittedQuery, setSubmittedQuery] = useState('');
@@ -38,15 +45,16 @@ export const CaseStatusTrackerCard: React.FC<CaseStatusTrackerCardProps> = ({
     if (items.length === 0) {
       if (applications[0]) items.push({ id: applications[0].id, label: `${applications[0].id} · ${applications[0].category}` });
       if (requests[0]) items.push({ id: requests[0].id, label: `${requests[0].id} · Request` });
+      if (tenderBids[0]) items.push({ id: tenderBids[0].id, label: `${tenderBids[0].id} · Tender Bid` });
       if (reports[0]) items.push({ id: reports[0].id, label: `${reports[0].id} · Report` });
     }
     return items;
-  }, [recentRefs, applications, requests, reports]);
+  }, [recentRefs, applications, requests, reports, tenderBids]);
 
   const results: TrackedSubmissionResult[] = useMemo(() => {
     if (!submittedQuery.trim()) return [];
-    return lookupCitizenSubmissions(submittedQuery, { applications, requests, reports });
-  }, [submittedQuery, applications, requests, reports]);
+    return lookupCitizenSubmissions(submittedQuery, { applications, requests, reports, tenderBids });
+  }, [submittedQuery, applications, requests, reports, tenderBids]);
 
   const handleSearch = (e: React.FormEvent) => {
     e.preventDefault();
@@ -72,21 +80,21 @@ export const CaseStatusTrackerCard: React.FC<CaseStatusTrackerCardProps> = ({
         <div className="space-y-1">
           <h3 className="font-serif font-bold text-lg text-ink flex items-center gap-2">
             <FileCheck2 className="w-4 h-4 text-forest shrink-0" />
-            <span>Track Application, Request &amp; Report Status</span>
+            <span>{title}</span>
           </h3>
           <p className="text-xs text-mu leading-relaxed">
-            Check real-time CDFC progress across Empowerment Grants, Bursaries, Community Requests, and Reports using your Reference ID, NRC, or Email. Identities stay masked.
+            {subtitle}
           </p>
         </div>
         <div className="text-xs text-mu font-mono tabular-nums whitespace-nowrap">
-          {applications.length + requests.length + reports.length} indexed records
+          {applications.length + requests.length + reports.length + tenderBids.length} indexed records
         </div>
       </div>
 
       <form onSubmit={handleSearch} className="flex flex-col sm:flex-row gap-2.5">
         <div className="relative flex-1">
           <label htmlFor="citizen-case-tracker-input" className="sr-only">
-            Reference ID, NRC number, or Email
+            Reference ID, NRC or TPIN number, or Email
           </label>
           <Search className="w-4 h-4 text-mu absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
           <input
@@ -94,7 +102,7 @@ export const CaseStatusTrackerCard: React.FC<CaseStatusTrackerCardProps> = ({
             type="text"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
-            placeholder="Enter Reference ID (e.g. APP-001, REQ-001, RPT-001), NRC, or Email"
+            placeholder="Enter Reference ID (APP-001, REQ-001, BID-001), NRC/TPIN, or Email"
             className="w-full pl-9 pr-9 py-2.5 border border-bo rounded-lg text-xs text-ink bg-slate-50 focus:bg-white focus:outline-none focus:border-forest"
           />
           {query && (
@@ -172,7 +180,7 @@ export const CaseStatusTrackerCard: React.FC<CaseStatusTrackerCardProps> = ({
                               : 'text-amber-700'
                         }`}
                       >
-                        {item.status}
+                        {item.pipelineStage || item.status}
                       </span>
                       {item.amountLabel && (
                         <div className="text-[11px] font-mono text-mu tabular-nums">{item.amountLabel}</div>
@@ -180,8 +188,8 @@ export const CaseStatusTrackerCard: React.FC<CaseStatusTrackerCardProps> = ({
                     </div>
                   </div>
 
-                  {/* 3-step visual progress rail */}
-                  <div className="grid grid-cols-3 gap-2 pt-1">
+                  {/* Systematic progress rail */}
+                  <div className={`grid gap-2 pt-1 ${item.steps.length > 3 ? 'grid-cols-2 sm:grid-cols-3' : 'grid-cols-3'}`}>
                     {item.steps.map((step, idx) => (
                       <div
                         key={step.label}

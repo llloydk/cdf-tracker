@@ -59,6 +59,42 @@ export interface Project {
   lng?: number;
   flagged?: boolean;
   flaggedAt?: string;
+  /** Reference ID of the Citizen ProjectRequest that automatically graduated into this Project. */
+  sourceRequestId?: string;
+}
+
+export type SupportPipelineStage =
+  | 'Intake & WDC Screening'
+  | 'CDFC & PLGO Approval'
+  | 'Requisition & Voucher Prepared'
+  | 'Funding Released'
+  | 'Utilization Verification'
+  | 'Active Tracking'
+  | 'Rejected / Deferred';
+
+export type ProjectPipelineStage =
+  | 'WDC Intake & Desk Appraisal'
+  | 'CDFC & Field Approval'
+  | 'PLGO Ratification & Procurement'
+  | 'Funding & Treasury Release'
+  | 'Site Mobilization & Tracking'
+  | 'Live in Public Registry'
+  | 'Rejected / Deferred';
+
+export type TenderPipelineStage =
+  | 'Bid Received & TPIN Screening'
+  | 'WDC & Technical Evaluation'
+  | 'CDFC Procurement Review'
+  | 'PLGO Approval & Contract Award'
+  | 'Mobilization & IPC Tracking'
+  | 'Active Contract Delivery'
+  | 'Rejected / Disqualified';
+
+export interface PipelineStageHistoryEntry {
+  stage: string;
+  updatedAt: string;
+  actor: string;
+  note?: string;
 }
 
 export interface Report {
@@ -103,6 +139,11 @@ export interface ProjectRequest {
    * or repeated. Anonymous (logged-out) visitors cannot vote.
    */
   voters?: Record<string, 'yes' | 'no'>;
+  pipelineStage?: ProjectPipelineStage;
+  stageUpdatedAt?: string;
+  stageHistory?: PipelineStageHistoryEntry[];
+  /** Auto-generated Project ID when all stages pass and request lands in Projects & Constituencies tabs. */
+  linkedProjectId?: string;
 }
 
 export interface RequestComment {
@@ -178,6 +219,9 @@ export interface Application {
   lng?: number;
   date: string;
   status: 'Pending' | 'Approved' | 'Rejected' | 'Under Review';
+  pipelineStage?: SupportPipelineStage;
+  stageUpdatedAt?: string;
+  stageHistory?: PipelineStageHistoryEntry[];
 }
 
 export interface LiveUpdate {
@@ -189,6 +233,7 @@ export interface LiveUpdate {
     | 'create_request' | 'update_request' | 'delete_request' | 'vote_request' | 'comment_request'
     | 'create_application' | 'update_application' | 'delete_application'
     | 'create_announcement' | 'delete_announcement'
+    | 'create_tender_bid' | 'update_tender_bid' | 'delete_tender_bid'
     | 'create_constituency' | 'update_constituency' | 'delete_constituency'
     | 'create_payment' | 'update_payment' | 'delete_payment'
     | 'create_citizen' | 'update_citizen'
@@ -230,6 +275,47 @@ export interface Announcement {
   postedByUsername?: string;
   date: string;
   attachments?: AnnouncementAttachment[];
+  tenderCode?: string;
+  tenderSector?: string;
+  tenderBudget?: number;
+  tenderClosingDate?: string;
+  tenderRequirements?: string;
+  linkedProjectId?: string;
+  linkedRequestId?: string;
+  tenderStatus?: 'Open' | 'Closed' | 'Awarded';
+}
+
+export interface ContractorTenderApplication {
+  id: string;
+  tenderId: string;
+  tenderTitle: string;
+  tenderCode?: string;
+  constituency: string;
+  sector?: string;
+  companyName: string;
+  contactPerson: string;
+  phone: string;
+  email: string;
+  tpin: string;
+  nccGrade: 'NCC Grade 1' | 'NCC Grade 2' | 'NCC Grade 3' | 'NCC Grade 4' | 'NCC Grade 5' | 'NCC Grade 6';
+  bankOrMobile: string;
+  accountNumber: string;
+  bidAmount: number;
+  durationWeeks: number;
+  proposalSummary: string;
+  methodologyNote?: string;
+  complianceConfirmed: boolean;
+  lat?: number;
+  lng?: number;
+  submittedDate: string;
+  status: 'Pending' | 'Under Evaluation' | 'Awarded' | 'Rejected';
+  pipelineStage?: TenderPipelineStage;
+  stageUpdatedAt?: string;
+  stageHistory?: PipelineStageHistoryEntry[];
+  linkedProjectId?: string;
+  linkedRequestId?: string;
+  linkedContractId?: string;
+  linkedSupplierId?: string;
 }
 
 export type IcdfmisCdfAccountType =
@@ -360,6 +446,8 @@ export interface SupportFundTrackerRecord {
   title: string;
   beneficiaryName: string;
   nrc?: string;
+  phone?: string;
+  email?: string;
   constituency: string;
   sourceStatus: string;
   approvedAmount: number;
@@ -368,9 +456,25 @@ export interface SupportFundTrackerRecord {
   repaymentTermMonths: number;
   gracePeriodMonths: number;
   repaymentStartDate?: string;
+  businessName?: string;
+  businessSector?: string;
+  loanCollateral?: string;
+  institution?: string;
+  levelOfStudy?: string;
+  guardianName?: string;
+  farmSize?: string;
+  farmingType?: string;
+  projectSector?: string;
+  beneficiaries?: string;
+  lat?: number;
+  lng?: number;
+  applicationDate?: string;
   utilizationItems: FundUtilizationItem[];
   loanRepayments: LoanRepaymentInstallment[];
   notes?: string;
+  pipelineStage?: string;
+  stageUpdatedAt?: string;
+  linkedProjectId?: string;
   updatedAt: string;
 }
 
