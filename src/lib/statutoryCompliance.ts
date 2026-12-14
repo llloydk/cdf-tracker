@@ -28,11 +28,22 @@ export interface SectorDistributionItem {
   sharePct: number;
 }
 
+export interface EmpowermentSubSplit {
+  grantsTargetPct: number;
+  loansTargetPct: number;
+  grantsTargetAmount: number;
+  loansTargetAmount: number;
+  grantsCommittedAmount: number;
+  loansCommittedAmount: number;
+}
+
 export interface StatutoryComplianceReport {
   scopeLabel: string;
   totalAllocation: number;
   totalCommitted: number;
   utilizationOfAllocationPct: number;
+  disasterReserveTargetAmount: number;
+  empowermentSubSplit: EmpowermentSubSplit;
   pillars: StatutoryPillarBreakdown[];
   sectorDistribution: SectorDistributionItem[];
   missingSectors: string[];
@@ -64,9 +75,19 @@ export function computeStatutoryCompliance(
 
   const nonRejectedApps = scopedApps.filter((a) => a.status !== 'Rejected');
   const grantAndAgriApps = nonRejectedApps.filter(
-    (a) => a.category === 'Grant' || a.category === 'Agricultural Support'
+    (a) =>
+      a.category === 'Grant' ||
+      a.category === 'Empowerment Loan' ||
+      a.category === 'Agricultural Support'
   );
   const bursaryApps = nonRejectedApps.filter((a) => a.category === 'Bursary');
+
+  const grantsAndAgriOnlyAmount = nonRejectedApps
+    .filter((a) => a.category === 'Grant' || a.category === 'Agricultural Support')
+    .reduce((sum, a) => sum + parseNumericAmount(a.amount), 0);
+  const softLoansAmount = nonRejectedApps
+    .filter((a) => a.category === 'Empowerment Loan')
+    .reduce((sum, a) => sum + parseNumericAmount(a.amount), 0);
 
   const empowermentAmount = grantAndAgriApps.reduce((sum, a) => sum + parseNumericAmount(a.amount), 0);
   const bursariesAmount = bursaryApps.reduce((sum, a) => sum + parseNumericAmount(a.amount), 0);
@@ -79,10 +100,12 @@ export function computeStatutoryCompliance(
   const empowermentSharePct = totalCommitted > 0 ? Number(((empowermentAmount / denom) * 100).toFixed(1)) : 0;
   const bursarySharePct = totalCommitted > 0 ? Number(((bursariesAmount / denom) * 100).toFixed(1)) : 0;
 
+  const empowermentTargetTotal = Math.round(allocation * 0.2);
+
   const pillars: StatutoryPillarBreakdown[] = [
     {
       key: 'communityProjects',
-      label: 'Community Infrastructure Projects',
+      label: 'Community Infrastructure Projects (incl. 5% Disaster Reserve)',
       targetPct: STATUTORY_BENCHMARKS.communityProjectsPct,
       targetAmount: Math.round(allocation * 0.6),
       committedAmount: projectBudgetTotal,
@@ -92,9 +115,9 @@ export function computeStatutoryCompliance(
     },
     {
       key: 'empowerment',
-      label: 'Youth, Women & Agro Empowerment',
+      label: 'Youth, Women & Community Empowerment (40% Grants / 60% Soft Loans)',
       targetPct: STATUTORY_BENCHMARKS.empowermentPct,
-      targetAmount: Math.round(allocation * 0.2),
+      targetAmount: empowermentTargetTotal,
       committedAmount: empowermentAmount,
       actualSharePct: empowermentSharePct,
       variancePct: Number((empowermentSharePct - STATUTORY_BENCHMARKS.empowermentPct).toFixed(1)),
@@ -102,7 +125,7 @@ export function computeStatutoryCompliance(
     },
     {
       key: 'bursaries',
-      label: 'Secondary Boarding & Skills Bursaries',
+      label: 'Secondary Boarding & TEVETA Skills Bursaries',
       targetPct: STATUTORY_BENCHMARKS.bursariesPct,
       targetAmount: Math.round(allocation * 0.2),
       committedAmount: bursariesAmount,
@@ -132,16 +155,16 @@ export function computeStatutoryCompliance(
 
   let complianceStatus: StatutoryComplianceReport['complianceStatus'] = 'Balanced';
   let complianceNote =
-    'Project, empowerment, and bursary commitments sit close to the CDF Act 60 / 20 / 20 guideline.';
+    'Project, empowerment (40% Grants / 60% Soft Loans), and bursary commitments sit close to the CDF Act 60 / 20 / 20 guideline.';
 
   if (totalCommitted === 0 || utilizationOfAllocationPct < 10) {
     complianceStatus = 'Low Commitment';
     complianceNote =
-      'Less than 10% of the statutory CDF allocation is committed across infrastructure, grants, or bursaries yet.';
+      'Less than 10% of the statutory CDF allocation is committed across infrastructure, empowerment, or bursaries yet.';
   } else if (empowermentSharePct < 5 && bursarySharePct < 5) {
     complianceStatus = 'Empowerment Gap';
     complianceNote =
-      'Commitments are concentrated in capital projects; Grants and Bursaries are below the 20% + 20% CDF empowerment benchmarks.';
+      'Commitments are concentrated in capital projects; Grants, Soft Loans, and Bursaries are below the 20% + 20% CDF benchmarks.';
   } else if (projectSharePct > 78) {
     complianceStatus = 'Infrastructure-Heavy';
     complianceNote =
@@ -153,6 +176,15 @@ export function computeStatutoryCompliance(
     totalAllocation: allocation,
     totalCommitted,
     utilizationOfAllocationPct,
+    disasterReserveTargetAmount: Math.round(allocation * 0.05),
+    empowermentSubSplit: {
+      grantsTargetPct: 40,
+      loansTargetPct: 60,
+      grantsTargetAmount: Math.round(empowermentTargetTotal * 0.4),
+      loansTargetAmount: Math.round(empowermentTargetTotal * 0.6),
+      grantsCommittedAmount: grantsAndAgriOnlyAmount,
+      loansCommittedAmount: softLoansAmount,
+    },
     pillars,
     sectorDistribution,
     missingSectors,

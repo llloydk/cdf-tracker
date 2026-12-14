@@ -5,6 +5,7 @@ import {
   AdminTabIncomingItem,
   AdminWorkflowTabId,
 } from '../lib/stageWorkflowRouting';
+import { isPlgoReviewStage } from '../lib/mlgrdWorkflowRules';
 
 interface AdminTabHandoffBannerProps {
   tabId: AdminWorkflowTabId;
@@ -51,6 +52,7 @@ export const AdminTabHandoffBanner: React.FC<AdminTabHandoffBannerProps> = ({
         {items.map((item) => {
           const isTreasuryGate =
             tabId === 'cashbook_vouchers' || item.route.fundReleaseInfo.phase === 'at_release_desk';
+          const isPlgoStage = isPlgoReviewStage(item.route.stage);
           return (
             <div
               key={`${item.kind}-${item.id}`}
@@ -81,6 +83,11 @@ export const AdminTabHandoffBanner: React.FC<AdminTabHandoffBannerProps> = ({
                   >
                     Stage {item.route.stageNumber}/{item.route.totalStages}: {item.route.stage}
                   </span>
+                  {isPlgoStage && (
+                    <span className="px-1.5 py-0.5 rounded font-mono text-[10px] font-semibold bg-amber-50 text-amber-800 border border-amber-200">
+                      PLGO 14-Working-Day SLA
+                    </span>
+                  )}
                 </div>
 
                 <div className="font-semibold text-xs sm:text-sm text-ink truncate">

@@ -17,6 +17,7 @@ import {
 } from '../lib/tenderPipeline';
 import { PipelineStageStepper } from './PipelineStageStepper';
 import { AdminWorkflowTabId } from '../lib/stageWorkflowRouting';
+import { computePlgoSlaStatus, evaluateTenderBidCompliance } from '../lib/mlgrdWorkflowRules';
 import { zmw } from '../utils';
 
 interface AdminTenderBidsPanelProps {
@@ -101,10 +102,10 @@ export const AdminTenderBidsPanel: React.FC<AdminTenderBidsPanelProps> = ({
           <div>
             <h3 className="font-serif font-bold text-lg text-ink flex items-center gap-2">
               <Hammer className="w-5 h-5 text-indigo-700 shrink-0" />
-              <span>Contractor Tender Bids &amp; Systematic Procurement Pipeline</span>
+              <span>Contractor Tender Bids &amp; ZPPA / Local Preference Procurement</span>
             </h3>
             <p className="text-xs text-mu mt-0.5">
-              Evaluate contractor replies to announced tenders. Advancing a bid through PLGO Award &amp; Active Contract Delivery automatically updates Suppliers, Contracts/IPCs, Cashbook Vouchers, Projects &amp; Constituencies.
+              Evaluates 5 statutory ZPPA compliances (PACRA, ZRA Tax Clearance, NCC, ZPPA Reg, Workers&apos; Comp), constituency Local Preference scoring (+15 pts), and 14-working-day PLGO approval before milestone IPC delivery.
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2">
@@ -191,6 +192,8 @@ export const AdminTenderBidsPanel: React.FC<AdminTenderBidsPanelProps> = ({
               bid.linkedProjectId ||
               tender?.linkedProjectId ||
               buildTenderPromotedProjectId(bid);
+            const compliance = evaluateTenderBidCompliance(bid, estBudget);
+            const plgoSla = computePlgoSlaStatus(stage, bid.stageUpdatedAt);
 
             return (
               <article
@@ -210,9 +213,22 @@ export const AdminTenderBidsPanel: React.FC<AdminTenderBidsPanelProps> = ({
                       <span aria-hidden="true">·</span>
                       <span className="font-mono tabular-nums">{bid.submittedDate}</span>
                     </div>
-                    <h4 className="font-serif font-bold text-base text-ink flex items-center gap-2">
+                    <h4 className="font-serif font-bold text-base text-ink flex flex-wrap items-center gap-2">
                       <Building2 className="w-4 h-4 text-forest shrink-0" />
                       <span>{bid.companyName}</span>
+                      <span className="font-mono text-[11px] font-semibold px-2 py-0.5 rounded bg-slate-100 text-ink">
+                        ZPPA Score {compliance.compositeScore}/100 ({compliance.docsVerifiedCount}/5 Docs)
+                      </span>
+                      {compliance.isLocalPreferenceEligible && (
+                        <span className="text-[11px] font-semibold px-2 py-0.5 rounded bg-emerald-50 border border-emerald-200 text-emerald-800">
+                          Local Preference +{compliance.localPreferenceBonusPts} pts
+                        </span>
+                      )}
+                      {plgoSla.applicable && (
+                        <span className="font-mono text-[10px] font-semibold px-2 py-0.5 rounded bg-amber-50 border border-amber-200 text-amber-800">
+                          {plgoSla.label}
+                        </span>
+                      )}
                     </h4>
                     <p className="text-xs text-mu">
                       For Tender: <strong className="text-ink">{bid.tenderTitle}</strong>
@@ -240,14 +256,16 @@ export const AdminTenderBidsPanel: React.FC<AdminTenderBidsPanelProps> = ({
 
                 <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 text-xs bg-slate-50/70 border border-bo rounded-xl p-3">
                   <div>
-                    <span className="text-[10px] text-mu uppercase font-semibold block">Representative</span>
+                    <span className="text-[10px] text-mu uppercase font-semibold block">Representative &amp; Base</span>
                     <span className="font-medium text-ink">{bid.contactPerson}</span>
-                    <span className="block text-[11px] text-mu font-mono">{bid.phone} · {bid.email}</span>
+                    <span className="block text-[11px] text-mu font-mono">
+                      {bid.phone} · Home: {bid.contractorHomeConstituency || 'Not specified'}
+                    </span>
                   </div>
                   <div>
-                    <span className="text-[10px] text-mu uppercase font-semibold block">Settlement Account</span>
-                    <span className="font-medium text-ink">{bid.bankOrMobile}</span>
-                    <span className="block text-[11px] text-mu font-mono">{bid.accountNumber}</span>
+                    <span className="text-[10px] text-mu uppercase font-semibold block">Settlement &amp; 5 ZPPA Docs</span>
+                    <span className="font-medium text-ink">{bid.bankOrMobile} ({bid.accountNumber})</span>
+                    <span className="block text-[11px] text-mu">{compliance.recommendationNote}</span>
                   </div>
                   <div>
                     <span className="text-[10px] text-mu uppercase font-semibold block">Proposal Summary</span>

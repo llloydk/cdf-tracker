@@ -152,6 +152,13 @@ import { AdminTabHandoffBanner } from './components/AdminTabHandoffBanner';
 import { CitizenSubmissionNextStageCard } from './components/CitizenSubmissionNextStageCard';
 import { DepartmentReviewModal, ReviewableWorkflowRecord } from './components/DepartmentReviewModal';
 import { StageMovementTable } from './components/StageMovementTable';
+import { InstitutionalRoleLensBar, MacroTreasurySplitPanel } from './components/MacroTreasurySplitPanel';
+import {
+  computeSubsidizedLoanEstimate,
+  MLGRD_GRANT_CEILING_GUIDELINE_ZMW,
+  MLGRD_MIN_GROUP_MEMBERS,
+  MLGRD_MIN_RESIDENCY_MONTHS,
+} from './lib/mlgrdWorkflowRules';
 import { FreePaymentCheckoutCard } from './components/FreePaymentCheckoutCard';
 import { AdminPaymentGatewaysPanel } from './components/AdminPaymentGatewaysPanel';
 import { VerifiedGatewayReceipt } from './lib/paymentGateway';
@@ -816,6 +823,10 @@ export default function App() {
   const [appGuardianName, setAppGuardianName] = useState('');
   const [appFarmSize, setAppFarmSize] = useState('');
   const [appFarmingType, setAppFarmingType] = useState('Crop farming');
+  const [appResidencyMonths, setAppResidencyMonths] = useState('12');
+  const [appGroupMemberCount, setAppGroupMemberCount] = useState('');
+  const [appRegistrationCertNo, setAppRegistrationCertNo] = useState('');
+  const [appAcceptanceLetterRef, setAppAcceptanceLetterRef] = useState('');
   const [appLat, setAppLat] = useState<number | null>(null);
   const [appLng, setAppLng] = useState<number | null>(null);
   const [appLocating, setAppLocating] = useState(false);
@@ -2201,10 +2212,34 @@ export default function App() {
           note: `Submitted ${appCategory} application into Stage 1 (${initialStage}).`,
         },
       ],
-      ...(appCategory === 'Grant' ? { businessName: appBusinessName.trim(), businessSector: appBusinessSector } : {}),
-      ...(appCategory === 'Empowerment Loan' ? { businessName: appBusinessName.trim(), businessSector: appBusinessSector, loanRepaymentMonths: appLoanRepaymentMonths, loanCollateral: appLoanCollateral.trim() } : {}),
-      ...(appCategory === 'Bursary' ? { institution: appInstitution.trim(), levelOfStudy: appLevelOfStudy, guardianName: appGuardianName.trim() } : {}),
+      ...(appCategory === 'Grant'
+        ? {
+            businessName: appBusinessName.trim(),
+            businessSector: appBusinessSector,
+            ...(appGroupMemberCount ? { groupMemberCount: Number(appGroupMemberCount) || undefined } : {}),
+            ...(appRegistrationCertNo.trim() ? { registrationCertNo: appRegistrationCertNo.trim() } : {}),
+          }
+        : {}),
+      ...(appCategory === 'Empowerment Loan'
+        ? {
+            businessName: appBusinessName.trim(),
+            businessSector: appBusinessSector,
+            loanRepaymentMonths: appLoanRepaymentMonths,
+            loanCollateral: appLoanCollateral.trim(),
+            interestRatePct: 5,
+            ...(appRegistrationCertNo.trim() ? { registrationCertNo: appRegistrationCertNo.trim() } : {}),
+          }
+        : {}),
+      ...(appCategory === 'Bursary'
+        ? {
+            institution: appInstitution.trim(),
+            levelOfStudy: appLevelOfStudy,
+            guardianName: appGuardianName.trim(),
+            ...(appAcceptanceLetterRef.trim() ? { acceptanceLetterRef: appAcceptanceLetterRef.trim() } : {}),
+          }
+        : {}),
       ...(appCategory === 'Agricultural Support' ? { farmSize: appFarmSize.trim(), farmingType: appFarmingType } : {}),
+      ...(appResidencyMonths ? { residencyMonths: Number(appResidencyMonths) || undefined } : {}),
       ...(appLat != null && appLng != null ? { lat: appLat, lng: appLng } : {}),
     });
 
@@ -2245,6 +2280,9 @@ export default function App() {
       setAppInstitution('');
       setAppGuardianName('');
       setAppFarmSize('');
+      setAppGroupMemberCount('');
+      setAppRegistrationCertNo('');
+      setAppAcceptanceLetterRef('');
       setAppLat(null);
       setAppLng(null);
       setAppLocError('');
@@ -2744,6 +2782,25 @@ export default function App() {
       `${record.entryKind} ${record.voucherNo} (${record.status}) — ${zmw(record.amount)} on ${record.accountType}`,
       undefined,
       { constituency: record.constituency }
+    );
+  };
+
+  const handlePostQuarterlyTranche = async (receipts: CashbookVoucherRecord[]) => {
+    if (receipts.length === 0) return;
+    const batch = writeBatch(db);
+    for (const rec of receipts) {
+      batch.set(doc(db, 'icdfmis_vouchers', rec.id), sanitizeForFirestore(rec), { merge: true });
+    }
+    await batch.commit();
+    const first = receipts[0];
+    const total = receipts.reduce((s, r) => s + (Number(r.amount) || 0), 0);
+    await logAdminAction(
+      'icdfmis_cashbook',
+      first.treasuryRefNo || first.id,
+      first.constituency,
+      `Posted MoF -> MLGRD Stage 1 ring-fenced quarterly tranche (${zmw(total)}) across 5 CDF bank sub-accounts for ${first.constituency}`,
+      undefined,
+      { constituency: first.constituency }
     );
   };
 
@@ -6599,6 +6656,16 @@ export default function App() {
                                   style={{ width: `${Math.min(100, pillar.actualSharePct)}%` }}
                                 />
                               </div>
+                              {pillar.key === 'communityProjects' && (
+                                <p className="text-[10px] text-mu font-mono tabular-nums">
+                                  Includes 5% ring-fenced Disaster Contingency reserve: {zmw(selectedConstStatutory.disasterReserveTargetAmount)}
+                                </p>
+                              )}
+                              {pillar.key === 'empowerment' && (
+                                <p className="text-[10px] text-mu font-mono tabular-nums">
+                                  MLGRD Sub-Split: 40% Non-Repayable Grants ({zmw(selectedConstStatutory.empowermentSubSplit.grantsTargetAmount)}) · 60% Soft Loans ({zmw(selectedConstStatutory.empowermentSubSplit.loansTargetAmount)} @ 5% p.a.)
+                                </p>
+                              )}
                             </div>
                           ))}
                         </div>
@@ -7850,6 +7917,19 @@ export default function App() {
                         className="w-full bg-slate-50 border border-bo rounded-xl px-3 py-2 text-xs focus:bg-white focus:outline-none focus:ring-1 focus:ring-emerald-500"
                       />
                     </div>
+                    <div>
+                      <label className="block text-xs font-semibold text-ink mb-1.5">
+                        Constituency Residency (Months · {MLGRD_MIN_RESIDENCY_MONTHS}+ mos required)
+                      </label>
+                      <input
+                        type="number"
+                        min={0}
+                        placeholder="e.g. 12"
+                        value={appResidencyMonths}
+                        onChange={(e) => setAppResidencyMonths(e.target.value)}
+                        className="w-full bg-slate-50 border border-bo rounded-xl px-3 py-2 text-xs font-mono focus:bg-white focus:outline-none focus:ring-1 focus:ring-emerald-500"
+                      />
+                    </div>
                   </div>
                 </div>
 
@@ -7860,98 +7940,164 @@ export default function App() {
                   </h4>
 
                   {(appCategory === 'Grant' || appCategory === 'Empowerment Loan') && (
-                    <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                      <div>
-                        <label className="block text-xs font-semibold text-ink mb-1.5">Cooperative / Business Name *</label>
-                        <input
-                          type="text"
-                          required
-                          placeholder="e.g. Chola Poultry Cooperative"
-                          value={appBusinessName}
-                          onChange={(e) => setAppBusinessName(e.target.value)}
-                          className="w-full bg-slate-50 border border-bo rounded-xl px-3 py-2 text-xs focus:bg-white focus:outline-none focus:ring-1 focus:ring-emerald-500"
-                        />
-                      </div>
-                      <div>
-                        <label className="block text-xs font-semibold text-ink mb-1.5">Business Sector *</label>
-                        <select
-                          value={appBusinessSector}
-                          onChange={(e) => setAppBusinessSector(e.target.value)}
-                          className="w-full bg-slate-50 border border-bo rounded-xl px-3 py-2 text-xs focus:bg-white focus:outline-none focus:ring-1 focus:ring-emerald-500"
-                        >
-                          <option value="Trading / Retail">Trading / Retail</option>
-                          <option value="Agriculture & Poultry">Agriculture & Poultry</option>
-                          <option value="Manufacturing / Tailoring">Manufacturing / Tailoring</option>
-                          <option value="Services / Transport">Services / Transport</option>
-                          <option value="Information Tech & Creative">Information Tech & Creative</option>
-                        </select>
-                      </div>
-                      {appCategory === 'Empowerment Loan' && (
-                        <>
+                    <div className="space-y-4">
+                      <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                        <div>
+                          <label className="block text-xs font-semibold text-ink mb-1.5">Cooperative / Business Name *</label>
+                          <input
+                            type="text"
+                            required
+                            placeholder="e.g. Chola Poultry Cooperative"
+                            value={appBusinessName}
+                            onChange={(e) => setAppBusinessName(e.target.value)}
+                            className="w-full bg-slate-50 border border-bo rounded-xl px-3 py-2 text-xs focus:bg-white focus:outline-none focus:ring-1 focus:ring-emerald-500"
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-xs font-semibold text-ink mb-1.5">Business Sector *</label>
+                          <select
+                            value={appBusinessSector}
+                            onChange={(e) => setAppBusinessSector(e.target.value)}
+                            className="w-full bg-slate-50 border border-bo rounded-xl px-3 py-2 text-xs focus:bg-white focus:outline-none focus:ring-1 focus:ring-emerald-500"
+                          >
+                            <option value="Trading / Retail">Trading / Retail</option>
+                            <option value="Agriculture & Poultry">Agriculture & Poultry</option>
+                            <option value="Manufacturing / Tailoring">Manufacturing / Tailoring</option>
+                            <option value="Services / Transport">Services / Transport</option>
+                            <option value="Information Tech & Creative">Information Tech & Creative</option>
+                          </select>
+                        </div>
+                        <div>
+                          <label className="block text-xs font-semibold text-ink mb-1.5">
+                            PACRA / Registrar of Societies Cert No. (Optional)
+                          </label>
+                          <input
+                            type="text"
+                            placeholder="e.g. SOC/2025/04192"
+                            value={appRegistrationCertNo}
+                            onChange={(e) => setAppRegistrationCertNo(e.target.value)}
+                            className="w-full bg-slate-50 border border-bo rounded-xl px-3 py-2 text-xs font-mono focus:bg-white focus:outline-none focus:ring-1 focus:ring-emerald-500"
+                          />
+                        </div>
+                        {appCategory === 'Grant' && (
                           <div>
-                            <label className="block text-xs font-semibold text-ink mb-1.5">Revolving Loan Repayment Period *</label>
-                            <select
-                              value={appLoanRepaymentMonths}
-                              onChange={(e) => setAppLoanRepaymentMonths(e.target.value)}
-                              className="w-full bg-slate-50 border border-bo rounded-xl px-3 py-2 text-xs focus:bg-white focus:outline-none focus:ring-1 focus:ring-emerald-500"
-                            >
-                              <option value="12 Months">12 Months</option>
-                              <option value="24 Months">24 Months</option>
-                              <option value="36 Months">36 Months</option>
-                            </select>
-                          </div>
-                          <div>
-                            <label className="block text-xs font-semibold text-ink mb-1.5">Security / Group Guarantee (Optional)</label>
+                            <label className="block text-xs font-semibold text-ink mb-1.5">
+                              Group / Club Member Count (Min {MLGRD_MIN_GROUP_MEMBERS} recommended)
+                            </label>
                             <input
-                              type="text"
-                              placeholder="e.g. Registered Cooperative Guarantee"
-                              value={appLoanCollateral}
-                              onChange={(e) => setAppLoanCollateral(e.target.value)}
-                              className="w-full bg-slate-50 border border-bo rounded-xl px-3 py-2 text-xs focus:bg-white focus:outline-none focus:ring-1 focus:ring-emerald-500"
+                              type="number"
+                              min={1}
+                              placeholder="e.g. 12"
+                              value={appGroupMemberCount}
+                              onChange={(e) => setAppGroupMemberCount(e.target.value)}
+                              className="w-full bg-slate-50 border border-bo rounded-xl px-3 py-2 text-xs font-mono focus:bg-white focus:outline-none focus:ring-1 focus:ring-emerald-500"
                             />
                           </div>
-                        </>
+                        )}
+                        {appCategory === 'Empowerment Loan' && (
+                          <>
+                            <div>
+                              <label className="block text-xs font-semibold text-ink mb-1.5">Revolving Loan Repayment Period *</label>
+                              <select
+                                value={appLoanRepaymentMonths}
+                                onChange={(e) => setAppLoanRepaymentMonths(e.target.value)}
+                                className="w-full bg-slate-50 border border-bo rounded-xl px-3 py-2 text-xs focus:bg-white focus:outline-none focus:ring-1 focus:ring-emerald-500"
+                              >
+                                <option value="12 Months">12 Months</option>
+                                <option value="24 Months">24 Months</option>
+                                <option value="36 Months">36 Months</option>
+                              </select>
+                            </div>
+                            <div>
+                              <label className="block text-xs font-semibold text-ink mb-1.5">Security / Group Guarantee (Required for MFI Appraisal)</label>
+                              <input
+                                type="text"
+                                placeholder="e.g. Registered Cooperative Guarantee"
+                                value={appLoanCollateral}
+                                onChange={(e) => setAppLoanCollateral(e.target.value)}
+                                className="w-full bg-slate-50 border border-bo rounded-xl px-3 py-2 text-xs focus:bg-white focus:outline-none focus:ring-1 focus:ring-emerald-500"
+                              />
+                            </div>
+                          </>
+                        )}
+                      </div>
+
+                      {appCategory === 'Grant' && (
+                        <p className="text-[11px] text-slate-600 bg-slate-50 border border-bo rounded-xl px-3.5 py-2">
+                          <strong>MLGRD Non-Repayable Grant Guideline (40% of 20%):</strong> Standard cycle ceiling ~K{MLGRD_GRANT_CEILING_GUIDELINE_ZMW.toLocaleString()} for registered clubs/cooperatives of {MLGRD_MIN_GROUP_MEMBERS}+ members; paid strictly to group corporate bank/MoMo wallet.
+                        </p>
                       )}
+
+                      {appCategory === 'Empowerment Loan' && (() => {
+                        const principal = Number(appAmount) || 50000;
+                        const term = parseInt(appLoanRepaymentMonths, 10) || 24;
+                        const est = computeSubsidizedLoanEstimate(principal, term);
+                        return (
+                          <div className="bg-slate-50 border border-bo rounded-xl px-3.5 py-2.5 text-[11px] text-slate-700 flex flex-wrap items-center justify-between gap-2 tabular-nums">
+                            <span>
+                              <strong>Subsidized Revolving Soft Loan (60% of 20%):</strong> {est.annualInterestPct}% p.a. · {est.gracePeriodMonths}-month statutory grace period · appraised with Partnered Bank/MFI.
+                            </span>
+                            <span className="font-mono font-bold text-forest">
+                              Est. Repayment ({est.termMonths} mos): {zmw(est.monthlyInstallmentAfterGrace)}/mo (Total {zmw(est.totalPayable)})
+                            </span>
+                          </div>
+                        );
+                      })()}
                     </div>
                   )}
 
                   {appCategory === 'Bursary' && (
-                    <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-                      <div className="md:col-span-1">
-                        <label className="block text-xs font-semibold text-ink mb-1.5">Institution Name *</label>
-                        <input
-                          type="text"
-                          required
-                          placeholder="e.g. Evelyn Hone College"
-                          value={appInstitution}
-                          onChange={(e) => setAppInstitution(e.target.value)}
-                          className="w-full bg-slate-50 border border-bo rounded-xl px-3 py-2 text-xs focus:bg-white focus:outline-none focus:ring-1 focus:ring-emerald-500"
-                        />
+                    <div className="space-y-3">
+                      <div className="grid grid-cols-1 md:grid-cols-4 gap-4">
+                        <div className="md:col-span-1">
+                          <label className="block text-xs font-semibold text-ink mb-1.5">Institution Name *</label>
+                          <input
+                            type="text"
+                            required
+                            placeholder="e.g. Evelyn Hone College"
+                            value={appInstitution}
+                            onChange={(e) => setAppInstitution(e.target.value)}
+                            className="w-full bg-slate-50 border border-bo rounded-xl px-3 py-2 text-xs focus:bg-white focus:outline-none focus:ring-1 focus:ring-emerald-500"
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-xs font-semibold text-ink mb-1.5">Level of Study *</label>
+                          <select
+                            value={appLevelOfStudy}
+                            onChange={(e) => setAppLevelOfStudy(e.target.value)}
+                            className="w-full bg-slate-50 border border-bo rounded-xl px-3 py-2 text-xs focus:bg-white focus:outline-none focus:ring-1 focus:ring-emerald-500"
+                          >
+                            <option value="Primary Boarding / Vulnerable Learner">Primary Boarding / Vulnerable Learner</option>
+                            <option value="Secondary School">Secondary School</option>
+                            <option value="Skills Training / Trade">Skills Training / Trade</option>
+                            <option value="College Diploma">College Diploma</option>
+                            <option value="University Degree">University Degree</option>
+                          </select>
+                        </div>
+                        <div>
+                          <label className="block text-xs font-semibold text-ink mb-1.5">Parent / Guardian Name</label>
+                          <input
+                            type="text"
+                            placeholder="e.g. John Chola"
+                            value={appGuardianName}
+                            onChange={(e) => setAppGuardianName(e.target.value)}
+                            className="w-full bg-slate-50 border border-bo rounded-xl px-3 py-2 text-xs focus:bg-white focus:outline-none focus:ring-1 focus:ring-emerald-500"
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-xs font-semibold text-ink mb-1.5">Acceptance Letter Ref (School / TEVETA / ZNS)</label>
+                          <input
+                            type="text"
+                            placeholder="e.g. TEVETA/2026/ADM-88"
+                            value={appAcceptanceLetterRef}
+                            onChange={(e) => setAppAcceptanceLetterRef(e.target.value)}
+                            className="w-full bg-slate-50 border border-bo rounded-xl px-3 py-2 text-xs font-mono focus:bg-white focus:outline-none focus:ring-1 focus:ring-emerald-500"
+                          />
+                        </div>
                       </div>
-                      <div>
-                        <label className="block text-xs font-semibold text-ink mb-1.5">Level of Study *</label>
-                        <select
-                          value={appLevelOfStudy}
-                          onChange={(e) => setAppLevelOfStudy(e.target.value)}
-                          className="w-full bg-slate-50 border border-bo rounded-xl px-3 py-2 text-xs focus:bg-white focus:outline-none focus:ring-1 focus:ring-emerald-500"
-                        >
-                          <option value="Primary Boarding / Vulnerable Learner">Primary Boarding / Vulnerable Learner</option>
-                          <option value="Secondary School">Secondary School</option>
-                          <option value="Skills Training / Trade">Skills Training / Trade</option>
-                          <option value="College Diploma">College Diploma</option>
-                          <option value="University Degree">University Degree</option>
-                        </select>
-                      </div>
-                      <div>
-                        <label className="block text-xs font-semibold text-ink mb-1.5">Parent / Guardian Name</label>
-                        <input
-                          type="text"
-                          placeholder="e.g. John Chola"
-                          value={appGuardianName}
-                          onChange={(e) => setAppGuardianName(e.target.value)}
-                          className="w-full bg-slate-50 border border-bo rounded-xl px-3 py-2 text-xs focus:bg-white focus:outline-none focus:ring-1 focus:ring-emerald-500"
-                        />
-                      </div>
+                      <p className="text-[11px] text-emerald-900 bg-emerald-50 border border-emerald-200 rounded-xl px-3.5 py-2">
+                        <strong>Zero-Cash Policy (20% Bursary Allocation):</strong> No cash is paid to students or parents. Approved tuition, boarding &amp; user fees are transferred by Bank EFT directly to the public boarding school, TEVETA institution, or ZNS training account.
+                      </p>
                     </div>
                   )}
 
@@ -8314,6 +8460,13 @@ export default function App() {
               constScope={constScope}
               title="Admin Financial, Project & Constituency Insights"
               subtitle="Real-time figures synchronized identically with the Hero Banner, Projects, Constituencies, and Analytics sections."
+            />
+
+            {/* 6 GRZ / MLGRD Institutional Actor Role Bar */}
+            <InstitutionalRoleLensBar
+              activeTab={adminSubTab as AdminWorkflowTabId}
+              tabCounts={adminTabIncoming.counts}
+              onNavigateTab={(t) => setAdminSubTab(t)}
             />
 
             {/* Nested Sub-Tab Row */}
@@ -8792,6 +8945,14 @@ export default function App() {
             {/* TAB CONTENT: GRZ iCDFMIS CDF CASHBOOK & PAYMENT VOUCHERS */}
             {adminSubTab === 'cashbook_vouchers' && (
               <div className="space-y-5">
+                <MacroTreasurySplitPanel
+                  constituencies={constScope ? dbConstituencies.filter((c) => normalizeConstituencyKey(c.name) === normalizeConstituencyKey(constScope)) : dbConstituencies}
+                  vouchers={filterIcdfmisByScope(dbIcdfmisVouchers, constScope)}
+                  constScope={constScope}
+                  currentUserName={currentUser.name}
+                  zmw={zmw}
+                  onPostQuarterlyTranche={handlePostQuarterlyTranche}
+                />
                 <AdminTabHandoffBanner
                   tabId="cashbook_vouchers"
                   items={adminTabIncoming.byTab.cashbook_vouchers}

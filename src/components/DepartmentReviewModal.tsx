@@ -31,6 +31,11 @@ import {
   getDepartmentReviewSpec,
   validateDepartmentReviewSubmission,
 } from '../lib/sequentialWorkflow';
+import {
+  computePlgoSlaStatus,
+  evaluateApplicationMlgrdCompliance,
+  evaluateTenderBidCompliance,
+} from '../lib/mlgrdWorkflowRules';
 
 export type ReviewableWorkflowRecord =
   | { kind: 'application'; data: Application }
@@ -81,6 +86,19 @@ export const DepartmentReviewModal: React.FC<DepartmentReviewModalProps> = ({
   const spec = useMemo(
     () => getDepartmentReviewSpec(record.kind, currentStage, appCategory),
     [record.kind, currentStage, appCategory]
+  );
+
+  const plgoSla = useMemo(
+    () => computePlgoSlaStatus(currentStage, record.data.stageUpdatedAt),
+    [currentStage, record.data.stageUpdatedAt]
+  );
+  const appMlgrdEval = useMemo(
+    () => (record.kind === 'application' ? evaluateApplicationMlgrdCompliance(record.data) : null),
+    [record]
+  );
+  const tenderCompliance = useMemo(
+    () => (record.kind === 'tender' ? evaluateTenderBidCompliance(record.data) : null),
+    [record]
   );
 
   const [reviewedBy, setReviewedBy] = useState(currentUserName || 'CDF Departmental Officer');
@@ -224,6 +242,11 @@ export const DepartmentReviewModal: React.FC<DepartmentReviewModalProps> = ({
                 ? ` → Next: ${spec.nextStage} (${spec.nextDepartmentLabel})`
                 : ''}
             </p>
+            {plgoSla.applicable && (
+              <div className="inline-block mt-1 px-2 py-0.5 rounded bg-amber-500/20 border border-amber-300/40 text-[10px] font-mono text-amber-100">
+                {plgoSla.label}
+              </div>
+            )}
           </div>
           <button
             type="button"
@@ -360,6 +383,26 @@ export const DepartmentReviewModal: React.FC<DepartmentReviewModalProps> = ({
                   </p>
                 </div>
 
+                {appMlgrdEval && (appMlgrdEval.highlights.length > 0 || appMlgrdEval.warnings.length > 0) && (
+                  <div className="bg-white border border-bo rounded-xl p-3 space-y-1.5 text-xs">
+                    <span className="text-[10px] font-bold text-forest uppercase block">
+                      MLGRD &amp; iCDFMIS Statutory Compliance Check
+                    </span>
+                    {appMlgrdEval.highlights.map((h) => (
+                      <div key={h} className="text-emerald-900 flex items-start gap-1.5">
+                        <CheckCircle2 className="w-3.5 h-3.5 text-emerald-700 shrink-0 mt-0.5" />
+                        <span>{h}</span>
+                      </div>
+                    ))}
+                    {appMlgrdEval.warnings.map((w) => (
+                      <div key={w} className="text-amber-800 flex items-start gap-1.5">
+                        <AlertCircle className="w-3.5 h-3.5 text-amber-700 shrink-0 mt-0.5" />
+                        <span>{w}</span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+
                 {record.data.adminDecisionNote && (
                   <div className="bg-indigo-50/70 border border-indigo-200 rounded-xl p-3 text-xs text-indigo-950">
                     <strong className="text-[10px] uppercase tracking-wider text-indigo-700 block mb-0.5">
@@ -472,6 +515,36 @@ export const DepartmentReviewModal: React.FC<DepartmentReviewModalProps> = ({
                     </strong>
                   </div>
                 </div>
+                {tenderCompliance && (
+                  <div className="bg-white border border-bo rounded-xl p-3 space-y-2">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="text-[10px] font-bold text-mu uppercase">
+                        5 ZPPA Statutory Compliances &amp; Local Preference Score
+                      </span>
+                      <span className="font-mono text-[11px] font-bold text-forest">
+                        Composite: {tenderCompliance.compositeScore}/100 ({tenderCompliance.docsVerifiedCount}/5 Docs
+                        {tenderCompliance.isLocalPreferenceEligible ? ' + 15 Local Pref' : ''})
+                      </span>
+                    </div>
+                    <div className="grid grid-cols-1 sm:grid-cols-5 gap-1.5 text-[11px]">
+                      {tenderCompliance.checklist.map((c) => (
+                        <div
+                          key={c.id}
+                          className={`p-2 rounded-lg border ${
+                            c.verified
+                              ? 'bg-emerald-50/60 border-emerald-200 text-emerald-950'
+                              : 'bg-amber-50/60 border-amber-200 text-amber-900'
+                          }`}
+                        >
+                          <div className="font-semibold truncate">{c.label}</div>
+                          <div className="font-mono text-[10px] text-mu truncate">{c.detail}</div>
+                        </div>
+                      ))}
+                    </div>
+                    <p className="text-[11px] text-slate-700">{tenderCompliance.recommendationNote}</p>
+                  </div>
+                )}
+
                 <div className="bg-white border border-bo rounded-xl p-3 space-y-1">
                   <span className="text-[10px] font-bold text-mu uppercase block">
                     Technical Proposal &amp; Methodology

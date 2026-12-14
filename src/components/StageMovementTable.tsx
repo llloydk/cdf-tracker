@@ -3,6 +3,7 @@ import { ArrowRight, ExternalLink, Landmark, Search } from 'lucide-react';
 import { Application, CashbookVoucherRecord, ProjectRequest } from '../types';
 import { buildStageMovementRows } from '../lib/sequentialWorkflow';
 import { AdminWorkflowTabId, getStageRouteDescriptor } from '../lib/stageWorkflowRouting';
+import { computePlgoSlaStatus } from '../lib/mlgrdWorkflowRules';
 
 interface StageMovementTableProps {
   requests: ProjectRequest[];
@@ -54,7 +55,7 @@ export const StageMovementTable: React.FC<StageMovementTableProps> = ({
             <span>Departmental Stage Movement &amp; Progression Table</span>
           </h3>
           <p className="text-xs text-mu mt-0.5">
-            Read-only live ledger showing how approved citizen requests and support applications are sequentially moving across downstream departments, Treasury vouchers, and Cashbook releases.
+            Read-only live ledger showing how approved citizen requests and support applications are sequentially moving across downstream departments, PLGO 14-working-day SLA gates, Treasury vouchers, and Cashbook releases.
           </p>
         </div>
 
@@ -126,6 +127,7 @@ export const StageMovementTable: React.FC<StageMovementTableProps> = ({
                   row.kind,
                   row.currentStage
                 );
+                const plgoSla = computePlgoSlaStatus(row.currentStage, row.updatedAt);
                 return (
                   <tr key={`${row.kind}-${row.id}`} className="hover:bg-slate-50/70">
                     <td className="p-2.5 align-top">
@@ -154,6 +156,19 @@ export const StageMovementTable: React.FC<StageMovementTableProps> = ({
                       <div className="text-[11px] font-medium text-ink mt-1">
                         Desk: {row.currentDepartment}
                       </div>
+                      {plgoSla.applicable && !row.isRejected && (
+                        <div
+                          className={`text-[10px] font-mono mt-0.5 ${
+                            plgoSla.status === 'Overdue'
+                              ? 'text-red-700 font-bold'
+                              : plgoSla.status === 'Due Soon'
+                                ? 'text-amber-800 font-semibold'
+                                : 'text-forest'
+                          }`}
+                        >
+                          {plgoSla.label}
+                        </div>
+                      )}
                     </td>
 
                     <td className="p-2.5 align-top">

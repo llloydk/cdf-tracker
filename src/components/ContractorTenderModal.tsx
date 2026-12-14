@@ -10,12 +10,17 @@ export interface ContractorBidDraft {
   tenderTitle: string;
   tenderCode?: string;
   constituency: string;
+  contractorHomeConstituency?: string;
   sector?: string;
   companyName: string;
   contactPerson: string;
   phone: string;
   email: string;
   tpin: string;
+  pacraRegNo?: string;
+  zppaRegNo?: string;
+  zraTaxClearanceRef?: string;
+  workersCompCertNo?: string;
   nccGrade: ContractorTenderApplication['nccGrade'];
   bankOrMobile: string;
   accountNumber: string;
@@ -55,8 +60,15 @@ export const ContractorTenderModal: React.FC<ContractorTenderModalProps> = ({
   const [phone, setPhone] = useState('');
   const [email, setEmail] = useState('');
   const [tpin, setTpin] = useState('');
+  const [pacraRegNo, setPacraRegNo] = useState('');
+  const [zppaRegNo, setZppaRegNo] = useState('');
+  const [zraTaxClearanceRef, setZraTaxClearanceRef] = useState('');
+  const [workersCompCertNo, setWorkersCompCertNo] = useState('');
   const [nccGrade, setNccGrade] = useState<ContractorTenderApplication['nccGrade']>('NCC Grade 4');
   const [constituency, setConstituency] = useState(
+    tender.constituency || constituencyOptions[0] || 'Lusaka Central'
+  );
+  const [contractorHomeConstituency, setContractorHomeConstituency] = useState(
     tender.constituency || constituencyOptions[0] || 'Lusaka Central'
   );
   const [bankOrMobile, setBankOrMobile] = useState('Zanaco Commercial');
@@ -103,7 +115,7 @@ export const ContractorTenderModal: React.FC<ContractorTenderModalProps> = ({
       return;
     }
     if (!complianceConfirmed) {
-      setErrorMsg('Confirm statutory ZPPA / ZRA tax clearance compliance before submitting.');
+      setErrorMsg('Confirm statutory ZPPA, PACRA, ZRA, NCC & Workers Compensation compliance before submitting.');
       return;
     }
 
@@ -114,12 +126,17 @@ export const ContractorTenderModal: React.FC<ContractorTenderModalProps> = ({
         tenderTitle: tender.title,
         tenderCode: tender.tenderCode,
         constituency: tender.constituency || constituency,
+        contractorHomeConstituency,
         sector: tender.tenderSector || 'Community',
         companyName: companyName.trim(),
         contactPerson: contactPerson.trim(),
         phone: phone.trim(),
         email: email.trim(),
         tpin: tpin.trim().toUpperCase(),
+        pacraRegNo: pacraRegNo.trim() || undefined,
+        zppaRegNo: zppaRegNo.trim() || undefined,
+        zraTaxClearanceRef: zraTaxClearanceRef.trim() || undefined,
+        workersCompCertNo: workersCompCertNo.trim() || undefined,
         nccGrade,
         bankOrMobile: bankOrMobile.trim(),
         accountNumber: accountNumber.trim(),
@@ -369,6 +386,86 @@ export const ContractorTenderModal: React.FC<ContractorTenderModalProps> = ({
               </div>
             </div>
 
+            {/* ZPPA 5 Statutory Compliances & Local Constituency Preference */}
+            <div className="border border-bo rounded-xl p-3.5 bg-slate-50/60 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-[11px] font-bold uppercase tracking-wider text-forest">
+                  ZPPA Statutory Compliance &amp; Local Preference
+                </span>
+                <span className="text-[10px] text-mu">
+                  Local Constituency contractors earn +15 Local Preference evaluation points
+                </span>
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div className="space-y-1">
+                  <label htmlFor="bid-home-const" className="text-xs font-semibold text-mu block">
+                    Contractor Registered Home Constituency
+                  </label>
+                  <select
+                    id="bid-home-const"
+                    value={contractorHomeConstituency}
+                    onChange={(e) => setContractorHomeConstituency(e.target.value)}
+                    className="w-full px-3 py-2 border border-bo rounded-lg text-xs text-ink bg-white focus:outline-none focus:border-forest"
+                  >
+                    {constituencyOptions.map((c) => (
+                      <option key={c} value={c}>
+                        {c}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div className="space-y-1">
+                  <label htmlFor="bid-pacra" className="text-xs font-semibold text-mu block">
+                    PACRA Reg No. (optional)
+                  </label>
+                  <input
+                    id="bid-pacra"
+                    type="text"
+                    placeholder="e.g. 120180009412"
+                    value={pacraRegNo}
+                    onChange={(e) => setPacraRegNo(e.target.value)}
+                    className="w-full px-3 py-2 border border-bo rounded-lg text-xs font-mono text-ink bg-white focus:outline-none focus:border-forest"
+                  />
+                </div>
+                <div className="space-y-1">
+                  <label htmlFor="bid-zra-tcc" className="text-xs font-semibold text-mu block">
+                    ZRA Tax Clearance Cert Ref (optional)
+                  </label>
+                  <input
+                    id="bid-zra-tcc"
+                    type="text"
+                    placeholder="e.g. TCC-2026-88412"
+                    value={zraTaxClearanceRef}
+                    onChange={(e) => setZraTaxClearanceRef(e.target.value)}
+                    className="w-full px-3 py-2 border border-bo rounded-lg text-xs font-mono text-ink bg-white focus:outline-none focus:border-forest"
+                  />
+                </div>
+                <div className="space-y-1">
+                  <label htmlFor="bid-zppa" className="text-xs font-semibold text-mu block">
+                    ZPPA Reg &amp; Workers&apos; Comp Ref (optional)
+                  </label>
+                  <div className="grid grid-cols-2 gap-1.5">
+                    <input
+                      id="bid-zppa"
+                      type="text"
+                      placeholder="ZPPA Reg"
+                      value={zppaRegNo}
+                      onChange={(e) => setZppaRegNo(e.target.value)}
+                      className="w-full px-2.5 py-2 border border-bo rounded-lg text-xs font-mono text-ink bg-white focus:outline-none focus:border-forest"
+                    />
+                    <input
+                      aria-label="Workers Compensation Certificate Number"
+                      type="text"
+                      placeholder="Workers Comp"
+                      value={workersCompCertNo}
+                      onChange={(e) => setWorkersCompCertNo(e.target.value)}
+                      className="w-full px-2.5 py-2 border border-bo rounded-lg text-xs font-mono text-ink bg-white focus:outline-none focus:border-forest"
+                    />
+                  </div>
+                </div>
+              </div>
+            </div>
+
             {!tender.constituency && (
               <div className="space-y-1">
                 <label htmlFor="bid-constituency" className="text-xs font-semibold text-mu block">
@@ -426,7 +523,7 @@ export const ContractorTenderModal: React.FC<ContractorTenderModalProps> = ({
                 className="mt-0.5 accent-forest cursor-pointer"
               />
               <span>
-                I confirm this company holds valid ZRA tax clearance, PACRA registration, and NCC certification, and accepts systematic iCDFMIS IPC &amp; audit verification.
+                I confirm this company holds valid PACRA registration, ZRA Tax Clearance, NCC grading, ZPPA registration, and Workers&apos; Compensation compliance, and accepts milestone IPC &amp; retention audit rules.
               </span>
             </label>
 

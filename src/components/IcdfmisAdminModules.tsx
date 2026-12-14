@@ -1563,9 +1563,9 @@ export const IcdfmisCashbookVouchersPanel: React.FC<CashbookVouchersProps> = ({
 
       {/* Payment Vouchers & Cashbook Entry Ledger */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
-        <div className="lg:col-span-8 bg-white border border-bo rounded-2xl p-5 shadow-sm space-y-4">
+        <div className="lg:col-span-8 min-w-0 bg-white border border-bo rounded-2xl p-5 shadow-sm space-y-4">
           <div className="flex flex-wrap items-center justify-between gap-2 border-b border-bo pb-3">
-            <div>
+            <div className="min-w-0">
               <h4 className="font-serif font-bold text-sm text-ink flex items-center gap-1.5">
                 <BookOpen className="w-4 h-4 text-emerald-700" />
                 <span>Constituency Payment Vouchers &amp; Treasury Fund Release</span>
@@ -1574,7 +1574,7 @@ export const IcdfmisCashbookVouchersPanel: React.FC<CashbookVouchersProps> = ({
                 3-Gate Control: Gate 1 Accounts Pre-Audit → Gate 2 Internal Audit &amp; Ceiling → Gate 3 Mandatory Cashbook Payment Entry (EFT/Cheque Ref, Folio &amp; Dual Sign-Off) before funds release.
               </p>
             </div>
-            <div className="flex items-center gap-1 p-1 bg-slate-100 rounded-xl">
+            <div className="flex flex-wrap items-center gap-1 p-1 bg-slate-100 rounded-xl max-w-full">
               {['ALL', 'Payment Voucher', 'Cashbook Receipt', 'Cashbook Payment'].map((k) => (
                 <button
                   key={k}
@@ -1724,7 +1724,7 @@ export const IcdfmisCashbookVouchersPanel: React.FC<CashbookVouchersProps> = ({
         </div>
 
         {/* Create Payment Voucher / Cashbook Entry Form */}
-        <form onSubmit={handleSubmit} className="lg:col-span-4 bg-white border border-bo rounded-2xl p-5 shadow-sm space-y-3">
+        <form onSubmit={handleSubmit} className="lg:col-span-4 min-w-0 bg-white border border-bo rounded-2xl p-5 shadow-sm space-y-3">
           <h4 className="font-serif font-bold text-sm text-ink border-b border-bo pb-2">
             CDF Cashbook Entry &amp; Payment Voucher
           </h4>

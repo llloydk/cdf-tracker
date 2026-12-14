@@ -225,9 +225,9 @@ export function getDepartmentReviewSpec(
         minRemarksLength,
         requiresTreasuryGateBeforeRelease: false,
         requiredChecks: [
-          { id: 'scope', label: 'Verified community need, beneficiary count & ward eligibility' },
-          { id: 'estimate', label: 'Checked preliminary cost estimate & constituency sector fit' },
-          { id: 'duplicate', label: 'Confirmed no duplicate active CDF request in this ward' },
+          { id: 'scope', label: 'Verified WDC zone/ward prioritization, beneficiary reach & community need' },
+          { id: 'estimate', label: 'Checked preliminary cost estimate & 60% Community Projects sector fit' },
+          { id: 'duplicate', label: 'Confirmed no duplicate active CDF project request in this ward' },
         ],
       };
     }
@@ -243,9 +243,9 @@ export function getDepartmentReviewSpec(
         minRemarksLength,
         requiresTreasuryGateBeforeRelease: false,
         requiredChecks: [
-          { id: 'field_visit', label: 'Completed Engineering Field Appraisal & site coordinates check' },
-          { id: 'boq', label: 'Reviewed technical BOQ, designs & statutory environmental clearance' },
-          { id: 'cdfc_min', label: 'CDFC committee resolution & quorum approval minute verified' },
+          { id: 'field_visit', label: 'Completed LA Technical Engineering & QS field appraisal, land title & GPS check' },
+          { id: 'boq', label: 'Reviewed drafted Bill of Quantities (BOQ), designs & environmental clearance' },
+          { id: 'cdfc_min', label: 'CDFC selection resolution within 60% Infrastructure ceiling verified' },
         ],
       };
     }
@@ -256,14 +256,14 @@ export function getDepartmentReviewSpec(
         nextStage,
         departmentLabel: route.currentTab.label,
         nextDepartmentLabel,
-        refLabel: 'PLGO Circular / LPO & Requisition Ref *',
+        refLabel: 'PLGO 14-Day SLA & ZPPA Requisition Ref *',
         refPlaceholder: 'e.g. PLGO/RAT/2026/108',
         minRemarksLength,
         requiresTreasuryGateBeforeRelease: true,
         requiredChecks: [
-          { id: 'plgo_memo', label: 'PLGO ratification memo & statutory compliance verified' },
-          { id: 'supplier_tpin', label: 'Verified registered supplier/contractor ZRA TPIN & bank details' },
-          { id: 'vote_queue', label: 'Prepared project requisition & queued Payment Voucher for Treasury audit' },
+          { id: 'plgo_memo', label: 'PLGO provincial approval within 14-working-day SLA & ZPPA procurement verified' },
+          { id: 'supplier_tpin', label: 'Verified supplier/contractor PACRA, ZRA TPIN, NCC, ZPPA & Workers Comp compliance' },
+          { id: 'vote_queue', label: 'Prepared project requisition & queued Payment Voucher for Treasury 3-Gate audit' },
         ],
       };
     }
@@ -281,7 +281,7 @@ export function getDepartmentReviewSpec(
         requiredChecks: [
           { id: 'cashbook_posted', label: 'Confirmed Cashbook debit entry & EFT/Cheque settlement posted' },
           { id: 'handover', label: 'Site handover schedule issued to LA Director of Engineering' },
-          { id: 'mobilize', label: 'Contractor/team authorized for site mobilization & IPC tracking' },
+          { id: 'mobilize', label: 'Contractor/team authorized for milestone execution & IPC tracking (no lump-sum payout)' },
         ],
       };
     }
@@ -297,7 +297,7 @@ export function getDepartmentReviewSpec(
       requiresTreasuryGateBeforeRelease: false,
       requiredChecks: [
         { id: 'site_progress', label: 'Verified physical site works & milestone progress inspection' },
-        { id: 'retention', label: 'Confirmed 10% statutory retention & IPC measurement sheet' },
+        { id: 'retention', label: 'Confirmed statutory retention deduction & Interim Payment Certificate (IPC) sheet' },
         { id: 'public_ready', label: 'Approved record for automatic publication in Projects & Constituency tabs' },
       ],
     };
@@ -311,18 +311,52 @@ export function getDepartmentReviewSpec(
         nextStage,
         departmentLabel: route.currentTab.label,
         nextDepartmentLabel,
-        refLabel: 'WDC Screening & Intake Ref *',
+        refLabel: 'WDC Vetting & 6-Month Residency Ref *',
         refPlaceholder: 'e.g. WDC/SCR/2026/033',
         minRemarksLength,
         requiresTreasuryGateBeforeRelease: false,
         requiredChecks: [
-          { id: 'nrc', label: 'Verified applicant NRC, constituency residency & contact details' },
-          { id: 'purpose', label: 'Checked proposal/fee quote & statutory category eligibility' },
+          { id: 'nrc', label: 'Verified Green/Guardian NRC & 6+ months constituency residency in the ward' },
+          { id: 'purpose', label: 'Checked vulnerability status, club/school docs & statutory category eligibility' },
           { id: 'nodup', label: 'Confirmed no conflicting duplicate NRC application in current cycle' },
         ],
       };
     }
     if (route.stage === 'CDFC & PLGO Approval') {
+      const isBursary = appCategory === 'Bursary';
+      const isLoan = appCategory === 'Empowerment Loan';
+      return {
+        kind,
+        currentStage: route.stage,
+        nextStage,
+        departmentLabel: route.currentTab.label,
+        nextDepartmentLabel,
+        refLabel: isBursary
+          ? 'CDFC Bursary & PLGO 14d SLA Minute Ref *'
+          : 'CDFC Selection & PLGO 14d SLA Ref *',
+        refPlaceholder: isBursary ? 'e.g. BUR/PLGO/2026/019' : 'e.g. CDFC/PLGO/2026/077',
+        minRemarksLength,
+        requiresTreasuryGateBeforeRelease: false,
+        requiredChecks: isBursary
+          ? [
+              { id: 'admission', label: 'Verified official Public Boarding / TEVETA / ZNS acceptance letter & NRC' },
+              { id: 'fees', label: 'Confirmed Zero-Cash Policy: tuition/boarding invoice matched to school bank account' },
+              { id: 'bursary_min', label: 'CDFC Bursary selection & PLGO final sign-off (14-working-day SLA) recorded' },
+            ]
+          : isLoan
+            ? [
+                { id: 'field_vet', label: 'Completed Council & Partnered Bank/MFI technical & creditworthiness appraisal' },
+                { id: 'quotes', label: 'Verified business plan, cash flow, collateral & 5% p.a. / 3-month grace terms' },
+                { id: 'cdfc_min', label: 'CDFC selection (within 60% Loan ceiling) & PLGO 14d SLA approval recorded' },
+              ]
+            : [
+                { id: 'field_vet', label: 'Verified registered club/co-op (min 10 members, PACRA/Societies cert & field check)' },
+                { id: 'quotes', label: 'Checked supplier quotes, group bank/MoMo wallet & ~K40,000 grant ceiling rule' },
+                { id: 'cdfc_min', label: 'CDFC selection (within 40% Grant ceiling) & PLGO 14d SLA approval recorded' },
+              ],
+      };
+    }
+    if (route.stage === 'Requisition & Voucher Prepared') {
       const isBursary = appCategory === 'Bursary';
       return {
         kind,
@@ -330,38 +364,19 @@ export function getDepartmentReviewSpec(
         nextStage,
         departmentLabel: route.currentTab.label,
         nextDepartmentLabel,
-        refLabel: isBursary ? 'Bursary Subcommittee Minute Ref *' : 'CDFC / Field Vetting Minute Ref *',
-        refPlaceholder: isBursary ? 'e.g. BUR/CDFC/2026/019' : 'e.g. CDFC/SEP/2026/077',
-        minRemarksLength,
-        requiresTreasuryGateBeforeRelease: false,
-        requiredChecks: isBursary
-          ? [
-              { id: 'admission', label: 'Verified learner acceptance letter & NRC/Exam Slip ID' },
-              { id: 'fees', label: 'Matched tuition & boarding/TEVETA fee invoice to institution schedule' },
-              { id: 'bursary_min', label: 'CDFC Bursary Subcommittee vetting minute signed' },
-            ]
-          : [
-              { id: 'field_vet', label: 'Completed cooperative/business physical field appraisal' },
-              { id: 'quotes', label: 'Verified equipment/input supplier quotes & loan terms/collateral' },
-              { id: 'cdfc_min', label: 'CDFC & PLGO approval resolution recorded for requisitioning' },
-            ],
-      };
-    }
-    if (route.stage === 'Requisition & Voucher Prepared') {
-      return {
-        kind,
-        currentStage: route.stage,
-        nextStage,
-        departmentLabel: route.currentTab.label,
-        nextDepartmentLabel,
-        refLabel: 'SEP Requisition / PLGO Ratification Ref *',
+        refLabel: 'SEP Requisition / Town Clerk Warrant Ref *',
         refPlaceholder: 'e.g. REQ-SEP/2026/210',
         minRemarksLength,
         requiresTreasuryGateBeforeRelease: true,
         requiredChecks: [
-          { id: 'payee_acc', label: 'Verified beneficiary/school/supplier bank or MoMo settlement account' },
-          { id: 'ceiling', label: 'Confirmed sub-account vote allocation & statutory ceiling availability' },
-          { id: 'pv_queued', label: 'Prepared Payment Voucher & routed to Treasury Cashbook desk' },
+          {
+            id: 'payee_acc',
+            label: isBursary
+              ? 'Confirmed Direct EFT solely to School / TEVETA / ZNS bank account (Zero cash to learner/parent)'
+              : 'Verified Group / Cooperative corporate bank or MoMo settlement account (no personal payout)',
+          },
+          { id: 'ceiling', label: 'Confirmed ring-fenced statutory sub-account balance & ceiling availability' },
+          { id: 'pv_queued', label: 'Prepared Payment Voucher & routed to Town Clerk / Treasury 3-Gate Cashbook desk' },
         ],
       };
     }
@@ -377,9 +392,9 @@ export function getDepartmentReviewSpec(
         minRemarksLength,
         requiresTreasuryGateBeforeRelease: false,
         requiredChecks: [
-          { id: 'cashbook_conf', label: 'Confirmed Treasury Cashbook debit & EFT/MoMo receipt acknowledged' },
-          { id: 'briefed', label: 'Beneficiary briefed on receipt submission / grace period obligations' },
-          { id: 'tracker_open', label: 'Transferred file to Fund & Loan Utilization Verification desk' },
+          { id: 'cashbook_conf', label: 'Confirmed Treasury Cashbook debit & institutional/group settlement receipt' },
+          { id: 'briefed', label: 'Beneficiary/group briefed on receipt compliance or 3-month loan grace schedule' },
+          { id: 'tracker_open', label: 'Transferred file to Fund & Revolving Loan Utilization Verification desk' },
         ],
       };
     }
@@ -396,7 +411,7 @@ export function getDepartmentReviewSpec(
       requiredChecks: [
         { id: 'receipts', label: 'Verified supplier invoices, school fee receipts & delivery notes' },
         { id: 'spotcheck', label: 'Confirmed physical equipment/stock or learner enrollment on site' },
-        { id: 'revolving', label: 'Activated ongoing compliance / revolving loan repayment schedule' },
+        { id: 'revolving', label: 'Activated ongoing compliance / 5% p.a. revolving loan repayment schedule' },
       ],
     };
   }
@@ -409,14 +424,14 @@ export function getDepartmentReviewSpec(
       nextStage,
       departmentLabel: route.currentTab.label,
       nextDepartmentLabel,
-      refLabel: 'ZPPA / TPIN Opening Register Ref *',
+      refLabel: 'ZPPA / 5-Doc Compliance Screening Ref *',
       refPlaceholder: 'e.g. TND-OPN/2026/011',
       minRemarksLength,
       requiresTreasuryGateBeforeRelease: false,
       requiredChecks: [
-        { id: 'tpin', label: 'Verified ZRA TPIN tax clearance & PACRA registration certificate' },
-        { id: 'ncc', label: 'Confirmed NCC contractor grade matches tender threshold' },
-        { id: 'sealed', label: 'Bid amount, duration & compliance declaration recorded on register' },
+        { id: 'tpin', label: 'Verified PACRA registration, ZRA Tax Clearance & ZPPA registration' },
+        { id: 'ncc', label: 'Confirmed NCC Contractor Grade & Workers Compensation compliance certificate' },
+        { id: 'sealed', label: 'Recorded bid amount, duration & Local Constituency registration status' },
       ],
     };
   }
@@ -427,14 +442,14 @@ export function getDepartmentReviewSpec(
       nextStage,
       departmentLabel: route.currentTab.label,
       nextDepartmentLabel,
-      refLabel: 'Technical Evaluation Score Sheet Ref *',
+      refLabel: 'Technical Evaluation & Local Preference Ref *',
       refPlaceholder: 'e.g. TEC-EVL/2026/028',
       minRemarksLength,
       requiresTreasuryGateBeforeRelease: false,
       requiredChecks: [
         { id: 'boq_rate', label: 'Evaluated contractor BOQ unit rates against LA engineering estimate' },
-        { id: 'equipment', label: 'Verified key technical personnel, plant & prior CDF track record' },
-        { id: 'tech_pass', label: 'Technical Evaluation Committee scorecard signed for CDFC review' },
+        { id: 'equipment', label: 'Applied ZPPA Local Preference Rule & checked key plant/personnel' },
+        { id: 'tech_pass', label: 'Technical Evaluation Committee scorecard signed for CDFC Procurement review' },
       ],
     };
   }
@@ -445,14 +460,14 @@ export function getDepartmentReviewSpec(
       nextStage,
       departmentLabel: route.currentTab.label,
       nextDepartmentLabel,
-      refLabel: 'CDFC Procurement Minute Ref *',
+      refLabel: 'LA Procurement Committee & CDFC Ref *',
       refPlaceholder: 'e.g. CDFC-PROC/2026/045',
       minRemarksLength,
       requiresTreasuryGateBeforeRelease: false,
       requiredChecks: [
-        { id: 'compare', label: 'Reviewed bid variance vs budget ceiling and responsiveness ranking' },
+        { id: 'compare', label: 'Reviewed bid variance vs 60% budget ceiling and Local Preference composite score' },
         { id: 'conflict', label: 'Cleared conflict-of-interest & constituency anti-fraud screening' },
-        { id: 'award_rec', label: 'Recommended contract award for PLGO ratification & supplier onboarding' },
+        { id: 'award_rec', label: 'Recommended contract award to PLGO (14-working-day statutory approval SLA)' },
       ],
     };
   }
@@ -463,14 +478,14 @@ export function getDepartmentReviewSpec(
       nextStage,
       departmentLabel: route.currentTab.label,
       nextDepartmentLabel,
-      refLabel: 'PLGO Award Ratification & Contract Ref *',
+      refLabel: 'PLGO 14d SLA Ratification & Contract Ref *',
       refPlaceholder: 'e.g. PLGO-AWD/2026/063',
       minRemarksLength,
       requiresTreasuryGateBeforeRelease: true,
       requiredChecks: [
-        { id: 'award_letter', label: 'PLGO award approval letter & signed contract agreement verified' },
-        { id: 'supplier_acct', label: 'Contractor enrolled in Supplier Registry & bank details verified' },
-        { id: 'mob_pv', label: '20% mobilization voucher queued in Treasury Cashbook for 3-gate release' },
+        { id: 'award_letter', label: 'PLGO provincial award approval (14-working-day SLA) & formal contract signed' },
+        { id: 'supplier_acct', label: 'Contractor enrolled in Supplier Registry & commercial bank verified' },
+        { id: 'mob_pv', label: 'Milestone/mobilization voucher queued in Treasury Cashbook (retention & IPC enforced)' },
       ],
     };
   }

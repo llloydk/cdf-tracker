@@ -227,17 +227,17 @@ export const PortalGuideSection: React.FC<PortalGuideSectionProps> = ({
               <div className="border border-bo rounded-xl p-4 space-y-2">
                 <div className="flex items-center gap-2 text-xs font-bold text-forest uppercase tracking-wider">
                   <Shield className="w-4 h-4 shrink-0" />
-                  <span>Role Scopes &amp; Controls</span>
+                  <span>6 Institutional Actors (iCDFMIS)</span>
                 </div>
                 <ul className="text-xs text-slate-700 space-y-2 leading-relaxed">
                   <li>
-                    <strong className="text-ink">National / ACC / Officer:</strong> National oversight across all constituencies, flagged audit queues, ACC escalations, and statutory compliance rules.
+                    <strong className="text-ink">WDC &amp; Technical Appraisal Team:</strong> Grassroots residency (6+ mos) vetting, zone prioritization, Civil/QS feasibility, land &amp; BOQs.
                   </li>
                   <li>
-                    <strong className="text-ink">Constituency Admin:</strong> Strictly locked to their assigned constituency{constScope ? ` (${constScope})` : ''} across projects, requests, support, cashbooks, and tenders.
+                    <strong className="text-ink">CDFC &amp; PLGO (14-Working-Day SLA):</strong> CDFC selects priority works/scholars within ceilings{constScope ? ` (${constScope})` : ''}; PLGO grants final provincial sign-off within 14 working days.
                   </li>
                   <li>
-                    <strong className="text-ink">Audit &amp; Daily Ledgers:</strong> Record daily material expenditures, receipt attachments, milestone site photos with GPS distance checks, and bulk status updates.
+                    <strong className="text-ink">Local Authority (Town Clerk):</strong> Accounting officer managing the ring-fenced CDF bank account, ZPPA procurement, IPC retention &amp; disbursements.
                   </li>
                 </ul>
               </div>
@@ -249,13 +249,13 @@ export const PortalGuideSection: React.FC<PortalGuideSectionProps> = ({
                 </div>
                 <ul className="text-xs text-slate-700 space-y-2 leading-relaxed">
                   <li>
-                    <strong className="text-ink">Requests &amp; Support Intake (Email Only):</strong> Screen community requests and support applications and email the applicant <strong>Approved</strong> or <strong>Rejected</strong> (with an optional decision note). Stages do not execute in Requests; track downstream movement in the read-only progression table.
+                    <strong className="text-ink">Intake Desks (Email Only):</strong> Citizen Requests and Support Apps send Approved/Rejected email decisions. Stages advance sequentially in downstream departments and appear in the read-only movement table.
                   </li>
                   <li>
-                    <strong className="text-ink">Sequential Departmental Verification:</strong> Every stage is locked until its assigned department (WDC &amp; Appraisals, Bursary Schedules, Requisitions &amp; Suppliers, Contracts &amp; IPCs) inspects the complete file, signs off all checklist items, records a minute ref, and documents findings.
+                    <strong className="text-ink">Zero-Cash Bursaries &amp; 5% Soft Loans:</strong> Tuition transfers directly to School/TEVETA/ZNS bank accounts; Grants require 10+ members; Soft Loans carry 5% p.a. with a 3-month grace period.
                   </li>
                   <li>
-                    <strong className="text-ink">Auto-Promotion:</strong> Passing Treasury Release, IPC certification, or utilization tracking updates <strong>Projects</strong> &amp; <strong>Constituencies</strong> automatically.
+                    <strong className="text-ink">Auto-Promotion:</strong> Certified IPCs, Treasury releases, and utilization audits sync live into <strong>Projects</strong> &amp; <strong>Constituencies</strong>.
                   </li>
                 </ul>
               </div>
@@ -263,17 +263,17 @@ export const PortalGuideSection: React.FC<PortalGuideSectionProps> = ({
               <div className="border border-bo rounded-xl p-4 space-y-2">
                 <div className="flex items-center gap-2 text-xs font-bold text-indigo-800 uppercase tracking-wider">
                   <Megaphone className="w-4 h-4 shrink-0" />
-                  <span>Tenders &amp; Procurement Desk</span>
+                  <span>ZPPA Tendering &amp; Local Preference</span>
                 </div>
                 <ul className="text-xs text-slate-700 space-y-2 leading-relaxed">
                   <li>
-                    <strong className="text-ink">Publish Structured Tenders:</strong> Announce constituency or national tenders with tender code, estimated budget, sector, closing date, and NCC grade requirements.
+                    <strong className="text-ink">5 Statutory Compliances:</strong> Bidders declare PACRA, ZRA Tax Clearance, NCC Grade, ZPPA Registration, and Workers&apos; Compensation.
                   </li>
                   <li>
-                    <strong className="text-ink">Sequential Bid Review:</strong> Every stage from Bid Screening through Technical Evaluation, CDFC, and PLGO Award requires full bid review &amp; signed checklists.
+                    <strong className="text-ink">Local Preference Rule (+15 pts):</strong> Contractors registered and operating inside the target constituency receive preferential evaluation scoring.
                   </li>
                   <li>
-                    <strong className="text-ink">Treasury-Gated Mobilization:</strong> Awarded tenders queue a Payment Voucher that must clear all 3 Cashbook gates before mobilization funds release into Contracts, IPCs &amp; Projects.
+                    <strong className="text-ink">Milestone IPCs (No Lump Sum):</strong> Engineers inspect works and issue certified IPCs with statutory retention before Town Clerk payment.
                   </li>
                 </ul>
               </div>
@@ -283,7 +283,7 @@ export const PortalGuideSection: React.FC<PortalGuideSectionProps> = ({
           {view === 'systematic' && (
             <div className="space-y-4">
               <p className="text-xs text-mu leading-relaxed">
-                <strong>Citizen Requests</strong> and <strong>Support Apps</strong> handle intake screening and communicate Approved or Rejected decisions via email. Once approved, files advance strictly one stage at a time—requiring full departmental dossier review—and funds release only after passing all 3 Treasury Cashbook gates.
+                <strong>Stage 1 National Macro Release:</strong> Parliament&apos;s annual CDF allocation flows from <strong>MoF quarterly tranches → MLGRD → each Local Authority&apos;s ring-fenced CDF Bank Account</strong>, automatically divided into <strong>60% Community Projects</strong> (incl. 5% Disaster Contingency), <strong>20% Empowerment</strong> (40% Grants / 60% Soft Loans @ 5% p.a.), and <strong>20% Direct-to-School Bursaries</strong>.
               </p>
 
               <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
@@ -292,7 +292,7 @@ export const PortalGuideSection: React.FC<PortalGuideSectionProps> = ({
                   <div className="flex items-center justify-between gap-2">
                     <span className="text-xs font-bold text-ink inline-flex items-center gap-1.5">
                       <HandHeart className="w-4 h-4 text-forest shrink-0" />
-                      <span>1. Support &amp; Loan Track</span>
+                      <span>1. Bursary, Grant &amp; Loan Track</span>
                     </span>
                     <span className="text-[10px] font-mono text-forest font-semibold">APP → TRK</span>
                   </div>
@@ -307,7 +307,7 @@ export const PortalGuideSection: React.FC<PortalGuideSectionProps> = ({
                     ))}
                   </ol>
                   <p className="text-[11px] text-mu pt-2 border-t border-bo leading-relaxed">
-                    Auto-syncs <strong className="text-ink">Appraisal</strong>, <strong className="text-ink">SEP Requisition</strong>, <strong className="text-ink">Payment Voucher</strong>, <strong className="text-ink">Bursary Schedule</strong>, and <strong className="text-ink">Fund &amp; Revolving Loan Tracker</strong>.
+                    Zero-cash EFT for Boarding/TEVETA Bursaries; 10+ member club Grants; 5% p.a. (3-mo grace) Partnered Bank/MFI Soft Loans.
                   </p>
                 </div>
 
@@ -316,7 +316,7 @@ export const PortalGuideSection: React.FC<PortalGuideSectionProps> = ({
                   <div className="flex items-center justify-between gap-2">
                     <span className="text-xs font-bold text-ink inline-flex items-center gap-1.5">
                       <Lightbulb className="w-4 h-4 text-amber-700 shrink-0" />
-                      <span>2. Community Project Track</span>
+                      <span>2. Community Infrastructure (60%)</span>
                     </span>
                     <span className="text-[10px] font-mono text-amber-800 font-semibold">REQ → PRJ</span>
                   </div>
@@ -331,7 +331,7 @@ export const PortalGuideSection: React.FC<PortalGuideSectionProps> = ({
                     ))}
                   </ol>
                   <p className="text-[11px] text-mu pt-2 border-t border-bo leading-relaxed">
-                    Once Stage 6 passes, automatically lands live in the <strong className="text-ink">Projects</strong> tab and its matching <strong className="text-ink">Constituency</strong> tab without manual spawn.
+                    WDC need ID → LA Engineering BOQ appraisal → CDFC 60% selection → PLGO 14-working-day approval → milestone IPCs into <strong className="text-ink">Projects</strong>.
                   </p>
                 </div>
 
@@ -340,7 +340,7 @@ export const PortalGuideSection: React.FC<PortalGuideSectionProps> = ({
                   <div className="flex items-center justify-between gap-2">
                     <span className="text-xs font-bold text-ink inline-flex items-center gap-1.5">
                       <Hammer className="w-4 h-4 text-indigo-700 shrink-0" />
-                      <span>3. Tender &amp; Contractor Track</span>
+                      <span>3. ZPPA Tender &amp; IPC Track</span>
                     </span>
                     <span className="text-[10px] font-mono text-indigo-800 font-semibold">TND → BID → CTR</span>
                   </div>
@@ -355,7 +355,7 @@ export const PortalGuideSection: React.FC<PortalGuideSectionProps> = ({
                     ))}
                   </ol>
                   <p className="text-[11px] text-mu pt-2 border-t border-bo leading-relaxed">
-                    Award &amp; delivery automatically enroll <strong className="text-ink">Supplier Account</strong>, generate <strong className="text-ink">Contract &amp; IPC</strong>, post <strong className="text-ink">Mobilization Voucher</strong>, and update <strong className="text-ink">Projects &amp; Contractor Scorecards</strong>.
+                    5 ZPPA compliance docs + Local Preference scoring → Supplier Registry → Contract &amp; IPCs → Milestone Voucher into <strong className="text-ink">Projects &amp; Scorecards</strong>.
                   </p>
                 </div>
               </div>
@@ -367,35 +367,35 @@ export const PortalGuideSection: React.FC<PortalGuideSectionProps> = ({
               >
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <span className="text-xs font-bold text-ink">
-                    How Fund Releasing Works (Zambia CDF Act &amp; 3-Gate Treasury Cashbook Controls)
+                    How Fund Releasing Works (MoF Ring-Fenced Tranches &amp; 3-Gate Town Clerk Cashbook Controls)
                   </span>
                   <span className="text-[11px] font-mono text-forest font-semibold">
-                    3 TREASURY GATES + CASHBOOK FOLIO
+                    PLGO 14d SLA + 3 TREASURY GATES
                   </span>
                 </div>
                 <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5 text-[11px]">
                   <div className="bg-white border border-bo rounded-lg p-2.5 space-y-0.5">
-                    <div className="font-bold text-ink">1. WDC, CDFC &amp; Procurement</div>
+                    <div className="font-bold text-ink">1. MoF → MLGRD Ring-Fence</div>
                     <p className="text-mu leading-snug">
-                      Every stage requires signed checklist verification and prepares a Payment Voucher (<span className="font-mono">Pending CDFC</span>).
+                      Quarterly tranches credit dedicated council CDF sub-accounts (60% incl. 5% Disaster / 20% [40% Grants &amp; 60% Loans] / 20% Bursaries).
                     </p>
                   </div>
                   <div className="bg-white border border-bo rounded-lg p-2.5 space-y-0.5">
-                    <div className="font-bold text-ink">2. Accounts &amp; Internal Audit</div>
+                    <div className="font-bold text-ink">2. WDC, CDFC &amp; PLGO (14d SLA)</div>
                     <p className="text-mu leading-snug">
-                      Gate 1 Pre-Audit verifies supporting quotes &amp; TPIN/NRC; Gate 2 Internal Audit checks the sub-account ceiling and grants LA approval.
+                      Sequential signed checklist verification at each desk generates a queued Payment Voucher (<span className="font-mono">Pending CDFC</span>).
                     </p>
                   </div>
                   <div className="bg-white border border-emerald-200 rounded-lg p-2.5 space-y-0.5">
-                    <div className="font-bold text-forest">3. Cashbook Debit &amp; Dual Sign-Off</div>
+                    <div className="font-bold text-forest">3. 3-Gate Cashbook &amp; Dual Sign-Off</div>
                     <p className="text-slate-700 leading-snug">
-                      Gate 3 posts a real <span className="font-mono font-semibold">CB-PAY</span> Cashbook Payment Entry (Bank EFT/Cheque/MoMo ref, Folio &amp; Dual Sign-Off) to release funds.
+                      Gate 1 Pre-Audit → Gate 2 Internal Audit &amp; Ceiling → Gate 3 formal <span className="font-mono font-semibold">CB-PAY</span> Cashbook Folio &amp; Town Clerk Dual Sign-Off.
                     </p>
                   </div>
                   <div className="bg-white border border-bo rounded-lg p-2.5 space-y-0.5">
-                    <div className="font-bold text-ink">4. Utilization, IPCs &amp; Recovery</div>
+                    <div className="font-bold text-ink">4. Zero-Cash, Retention &amp; Grace</div>
                     <p className="text-mu leading-snug">
-                      Post-release receipts, 3-month loan grace &amp; repayments, or 10% IPC works publish live into Trackers, Projects &amp; Constituencies.
+                      Direct School EFT (Zero Cash), IPC milestones with retention, and 5% p.a. loan recovery sync live into Trackers &amp; Projects.
                     </p>
                   </div>
                 </div>

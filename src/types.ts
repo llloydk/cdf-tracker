@@ -228,10 +228,17 @@ export interface Application {
   businessSector?: string;
   loanRepaymentMonths?: string;
   loanCollateral?: string;
+  groupMemberCount?: number;
+  registrationCertNo?: string;
+  interestRatePct?: number;
   // Specific to Bursary:
   institution?: string;
   levelOfStudy?: string;
   guardianName?: string;
+  acceptanceLetterRef?: string;
+  vulnerabilityCategory?: string;
+  // Constituency residency proof (MLGRD 6+ months rule):
+  residencyMonths?: number;
   // Specific to Agricultural Support:
   farmSize?: string;
   farmingType?: string;
@@ -330,6 +337,11 @@ export interface ContractorTenderApplication {
   proposalSummary: string;
   methodologyNote?: string;
   complianceConfirmed: boolean;
+  contractorHomeConstituency?: string;
+  pacraRegNo?: string;
+  zppaRegNo?: string;
+  zraTaxClearanceRef?: string;
+  workersCompCertNo?: string;
   lat?: number;
   lng?: number;
   submittedDate: string;

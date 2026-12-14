@@ -765,10 +765,10 @@ export const IcdfmisBursarySchedulesPanel: React.FC<BursarySchedulesProps> = ({
         <div>
           <h3 className="font-serif font-bold text-base text-ink flex items-center gap-2">
             <GraduationCap className="w-4 h-4 text-emerald-700" />
-            <span>Primary, Secondary Boarding &amp; TEVETA Skills Bursary Schedules (iCDFMIS)</span>
+            <span>Secondary Boarding &amp; TEVETA Skills Bursary Schedules (iCDFMIS · 20%)</span>
           </h3>
           <p className="text-xs text-mu mt-0.5">
-            Track school fee &amp; boarding schedules across Primary Bursary, Secondary Boarding Bursaries, and Skills Development Bursaries.
+            <strong>Zero-Cash Policy:</strong> Tuition, boarding &amp; user fees are paid by Direct Bank EFT strictly to public boarding schools, TEVETA institutes, or ZNS — zero cash is issued to learners or parents.
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-1 p-1 bg-slate-100 rounded-xl shrink-0">
