@@ -1,6 +1,8 @@
 import React, { useState } from 'react';
 import { Building2, CheckCircle2, FileCheck2, Hammer, X } from 'lucide-react';
 import { Announcement, ContractorTenderApplication } from '../types';
+import { TENDER_PIPELINE_STAGES } from '../lib/tenderPipeline';
+import { CitizenSubmissionNextStageCard } from './CitizenSubmissionNextStageCard';
 import { zmw } from '../utils';
 
 export interface ContractorBidDraft {
@@ -181,20 +183,13 @@ export const ContractorTenderModal: React.FC<ContractorTenderModalProps> = ({
 
         {submittedRef ? (
           <div className="p-6 space-y-4">
-            <div className="bg-emerald-50 border border-emerald-200 rounded-xl p-5 space-y-2.5">
-              <div className="flex items-center gap-2 text-emerald-800 font-semibold text-sm">
-                <CheckCircle2 className="w-5 h-5 shrink-0" />
-                <span>Contractor Bid Logged into Systematic Evaluation</span>
-              </div>
-              <p className="text-xs text-emerald-900 leading-relaxed">{submittedRef.message}</p>
-              <div className="bg-white border border-emerald-200 rounded-lg px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
-                <span className="text-mu">Your Bid Reference ID:</span>
-                <strong className="font-mono text-forest text-sm">{submittedRef.bidId}</strong>
-              </div>
-              <p className="text-[11px] text-emerald-800">
-                Your reply now appears directly under the Tender announcement post and moves systematically through all 6 procurement stages (TPIN Screening → WDC Technical → CDFC → PLGO Award → Mobilization → Active Delivery).
-              </p>
-            </div>
+            <CitizenSubmissionNextStageCard
+              kind="tender"
+              refId={submittedRef.bidId}
+              title={`${companyName} — ${tender.title}`}
+              constituency={tender.constituency || constituency}
+              stage={TENDER_PIPELINE_STAGES[0]}
+            />
             <div className="flex justify-end">
               <button
                 type="button"

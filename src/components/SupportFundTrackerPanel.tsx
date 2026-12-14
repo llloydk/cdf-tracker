@@ -34,6 +34,7 @@ import {
 import { exportIcdfmisCsv } from '../lib/icdfmisEngine';
 import { PipelineStageStepper } from './PipelineStageStepper';
 import { resolveApplicationStage, resolveRequestStage } from '../lib/systematicPipeline';
+import { getStageRouteDescriptor } from '../lib/stageWorkflowRouting';
 
 interface SupportFundTrackerPanelProps {
   mode: 'public' | 'admin';
@@ -47,7 +48,7 @@ interface SupportFundTrackerPanelProps {
     tracker: SupportFundTrackerRecord,
     installment: LoanRepaymentInstallment
   ) => Promise<void>;
-  onChangePipelineStage?: (tracker: SupportFundTrackerRecord, targetStage: string) => Promise<void>;
+  onOpenReviewModal?: (tracker: SupportFundTrackerRecord) => void;
   onViewInProjects?: () => void;
   onViewInConstituency?: (constituency: string) => void;
   onNavigateToApply?: () => void;
@@ -91,7 +92,7 @@ export const SupportFundTrackerPanel: React.FC<SupportFundTrackerPanelProps> = (
   zmw,
   onSaveTracker,
   onRecordLoanRepayment,
-  onChangePipelineStage,
+  onOpenReviewModal,
   onViewInProjects,
   onViewInConstituency,
   onNavigateToApply,
@@ -830,17 +831,39 @@ export const SupportFundTrackerPanel: React.FC<SupportFundTrackerPanelProps> = (
                 compact
                 linkedProjectId={selectedRow.tracker.linkedProjectId}
                 constituency={selectedRow.tracker.constituency}
-                onSelectStage={
-                  mode === 'admin' && onChangePipelineStage
-                    ? async (targetStage) => {
-                        await onChangePipelineStage(selectedRow.tracker, targetStage);
-                        setActionFeedback(`Stage updated systematically to "${targetStage}".`);
-                      }
-                    : undefined
-                }
                 onViewInProjects={onViewInProjects}
                 onViewInConstituency={onViewInConstituency}
               />
+
+              {mode === 'admin' &&
+                onOpenReviewModal &&
+                (() => {
+                  const st =
+                    selectedRow.tracker.pipelineStage ||
+                    (selectedRow.tracker.sourceKind === 'Request'
+                      ? resolveRequestStage({
+                          status: (selectedRow.tracker.sourceStatus || 'Pending') as any,
+                          linkedProjectId: selectedRow.tracker.linkedProjectId,
+                        })
+                      : resolveApplicationStage({
+                          status: (selectedRow.tracker.sourceStatus || 'Pending') as any,
+                        }));
+                  const route = getStageRouteDescriptor(
+                    selectedRow.tracker.sourceKind === 'Request' ? 'request' : 'application',
+                    st
+                  );
+                  if (route.isRejected || route.isFinalStage) return null;
+                  return (
+                    <button
+                      type="button"
+                      onClick={() => onOpenReviewModal(selectedRow.tracker)}
+                      className="w-full py-2.5 px-3.5 rounded-xl bg-forest hover:bg-leaf text-white text-xs font-bold inline-flex items-center justify-center gap-1.5 cursor-pointer"
+                    >
+                      <ShieldCheck className="w-3.5 h-3.5 shrink-0" />
+                      <span>Review Dossier &amp; Verify Utilization Stage →</span>
+                    </button>
+                  );
+                })()}
 
               {/* Section 0: Full Applicant & Submission Tracking Profile */}
               <div className="bg-slate-50 border border-bo rounded-xl p-3.5 space-y-2.5 text-xs" data-testid="applicant-tracking-profile">
@@ -1097,6 +1120,74 @@ export const SupportFundTrackerPanel: React.FC<SupportFundTrackerPanelProps> = (
                   <span>{actionFeedback}</span>
                 </div>
               )}
+
+              {(() => {
+                const resolvedStage =
+                  selectedRow.tracker.pipelineStage ||
+                  (selectedRow.tracker.sourceKind === 'Request'
+                    ? resolveRequestStage({
+                        status: (selectedRow.tracker.sourceStatus || 'Pending') as any,
+                        linkedProjectId: selectedRow.tracker.linkedProjectId,
+                      })
+                    : resolveApplicationStage({
+                        status: (selectedRow.tracker.sourceStatus || 'Pending') as any,
+                      }));
+                const releaseRoute = getStageRouteDescriptor(
+                  selectedRow.tracker.sourceKind === 'Request' ? 'request' : 'application',
+                  resolvedStage,
+                  selectedRow.tracker.sourceKind === 'Application'
+                    ? (selectedRow.tracker.category as any)
+                    : undefined
+                );
+                const fr = releaseRoute.fundReleaseInfo;
+                const badgeStyle =
+                  fr.phase === 'released'
+                    ? 'bg-emerald-50 border-emerald-200 text-emerald-950'
+                    : fr.phase === 'at_release_desk'
+                      ? 'bg-amber-50 border-amber-200 text-amber-950'
+                      : fr.phase === 'rejected'
+                        ? 'bg-red-50 border-red-200 text-red-900'
+                        : 'bg-slate-50 border-bo text-ink';
+                return (
+                  <div
+                    className={`border rounded-xl p-3.5 space-y-2 text-xs ${badgeStyle}`}
+                    data-testid="tracker-fund-release-snapshot"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-bold flex items-center gap-1.5">
+                        <Landmark className="w-3.5 h-3.5 text-forest shrink-0" />
+                        <span>Treasury Fund Release Snapshot</span>
+                      </span>
+                      <span className="font-mono text-[11px] font-semibold">
+                        PV-{selectedRow.tracker.sourceId}
+                      </span>
+                    </div>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                      <div>
+                        <span className="text-[10px] opacity-75 block">CDF Sub-Account</span>
+                        <strong className="text-[11px]">{fr.cdfAccountType}</strong>
+                      </div>
+                      <div>
+                        <span className="text-[10px] opacity-75 block">Release Status &amp; Date</span>
+                        <strong className="text-[11px]">
+                          {releaseRoute.fundingStatusLabel}
+                          {selectedRow.tracker.disbursementDate ? ` · ${selectedRow.tracker.disbursementDate}` : ''}
+                        </strong>
+                      </div>
+                    </div>
+                    <div className="pt-1.5 border-t border-current/15 space-y-1 text-[11px]">
+                      <div>
+                        <span className="font-semibold">Channel: </span>
+                        <span>{fr.disbursementChannel}</span>
+                      </div>
+                      <div className="opacity-90">
+                        <span className="font-semibold">Post-Release Rule: </span>
+                        <span>{fr.postReleaseAction}</span>
+                      </div>
+                    </div>
+                  </div>
+                );
+              })()}
 
               {/* Section 1: How the Fund Is Being Used */}
               <div className="space-y-3">

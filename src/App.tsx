@@ -63,11 +63,11 @@ import { useTranslation } from 'react-i18next';
 import { db, handleFirestoreError, OperationType } from './lib/firebase';
 import { seedDatabase, DEF_PROJECTS, enrichSeededProjectsWithContractors } from './lib/dbSeeder';
 import { ALL_CONSTITUENCIES, ALL_CONSTITUENCIES_ENRICHED, ConstituencyInfo } from './constituencies';
-import { Project, ProjectPipelineStage, Report, ProjectRequest, PaymentMethod, CitizenAccount, SystemUser, Application, LiveUpdate, Announcement, AnnouncementAttachment, RequestComment, ExpenditureAttachment, WdcCommittee, AppraisalRecord, ContractIpcRecord, CashbookVoucherRecord, SupportFundTrackerRecord, SupportPipelineStage, LoanRepaymentInstallment, IcdfmisSupplierAccount, IcdfmisRequisitionRecord, IcdfmisBursaryScheduleRecord, IcdfmisProcessWorkflowRecord, ContractorTenderApplication, TenderPipelineStage } from './types';
+import { Project, ProjectPipelineStage, Report, ProjectRequest, PaymentMethod, CitizenAccount, SystemUser, Application, LiveUpdate, Announcement, AnnouncementAttachment, RequestComment, ExpenditureAttachment, WdcCommittee, AppraisalRecord, ContractIpcRecord, CashbookVoucherRecord, SupportFundTrackerRecord, SupportPipelineStage, LoanRepaymentInstallment, IcdfmisSupplierAccount, IcdfmisRequisitionRecord, IcdfmisBursaryScheduleRecord, IcdfmisProcessWorkflowRecord, ContractorTenderApplication, TenderPipelineStage, DepartmentalReviewEntry } from './types';
 import { zmw, sClass, sLabel, hashPassword, expCSV } from './utils';
 import { sendOtpEmail, sendDecisionEmail } from './lib/emailService';
 import { sendDecisionSms } from './lib/smsService';
-import { API_BASE_URL } from './lib/apiBase';
+import { API_BASE_URL, checkGeminiConfigured } from './lib/apiBase';
 import {
   calculateProjectMetrics,
   buildSyncedProjectPayload,
@@ -131,7 +131,6 @@ import {
 import { SupportFundTrackerPanel } from './components/SupportFundTrackerPanel';
 import {
   IcdfmisBursarySchedulesPanel,
-  IcdfmisProcessWorkflowPanel,
   IcdfmisRequisitionsSuppliersPanel,
 } from './components/IcdfmisExtendedAdminModules';
 import {
@@ -146,16 +145,47 @@ import {
   buildDefaultRequisitions,
   buildDefaultSuppliers,
   buildMergedSupportTrackers,
+  computeSupportTrackerMetrics,
 } from './lib/icdfmisTrackingEngine';
 import { PipelineStageStepper } from './components/PipelineStageStepper';
+import { AdminTabHandoffBanner } from './components/AdminTabHandoffBanner';
+import { CitizenSubmissionNextStageCard } from './components/CitizenSubmissionNextStageCard';
+import { DepartmentReviewModal, ReviewableWorkflowRecord } from './components/DepartmentReviewModal';
+import { StageMovementTable } from './components/StageMovementTable';
+import { FreePaymentCheckoutCard } from './components/FreePaymentCheckoutCard';
+import { AdminPaymentGatewaysPanel } from './components/AdminPaymentGatewaysPanel';
+import { VerifiedGatewayReceipt } from './lib/paymentGateway';
+import {
+  appendDepartmentalReview,
+  canTransitionSequentially,
+} from './lib/sequentialWorkflow';
+import {
+  AdminTabIncomingItem,
+  AdminWorkflowTabId,
+  buildStageNotificationSummary,
+  computeAdminTabIncomingQueues,
+  getStageRouteDescriptor,
+} from './lib/stageWorkflowRouting';
 import {
   appendStageHistory,
   buildApplicationStageCascade,
   buildPromotedProjectId,
   buildRequestStageCascade,
-  getNextApplicationStage,
+  deriveRequestStageFromTracker,
+  deriveSupportStageFromTracker,
+  getProjectStageIndex,
+  getSupportStageIndex,
   mapApplicationStageToStatus,
+  mapAppraisalStageToApplicationStage,
+  mapAppraisalStageToRequestStage,
+  mapBursaryStatusToApplicationStage,
+  mapRequisitionStatusToApplicationStage,
+  mapRequisitionStatusToRequestStage,
   mapRequestStageToStatus,
+  mapVoucherStatusToApplicationStage,
+  mapVoucherStatusToRequestStage,
+  mapWorkflowTierToApplicationStage,
+  mapWorkflowTierToRequestStage,
   mergePromotedRequestProjects,
   mergeSystematicAppraisals,
   mergeSystematicBursaries,
@@ -174,10 +204,14 @@ import { ContractorBidDraft, ContractorTenderModal } from './components/Contract
 import { AdminTenderBidsPanel } from './components/AdminTenderBidsPanel';
 import {
   buildAutoTenderCode,
+  buildContractIpcCascade,
   buildTenderPromotedProjectId,
   buildTenderStageCascade,
   getTenderStageIndex,
+  mapAppraisalStageToTenderStage,
   mapTenderStageToStatus,
+  mapVoucherStatusToTenderStage,
+  mapWorkflowTierToTenderStage,
   mergeTenderAppraisals,
   mergeTenderContracts,
   mergeTenderProjects,
@@ -329,6 +363,8 @@ export default function App() {
   const [allTenderBids, setAllTenderBids] = useState<ContractorTenderApplication[]>([]);
   const [tenderBids, setTenderBids] = useState<ContractorTenderApplication[]>([]);
   const [activeBidTender, setActiveBidTender] = useState<Announcement | null>(null);
+  const [reviewModalRecord, setReviewModalRecord] = useState<ReviewableWorkflowRecord | null>(null);
+  const [focusedVoucherId, setFocusedVoucherId] = useState<string | null>(null);
   const mergedAllProjects = useMemo(() => {
     const withPromotedRequests = mergePromotedRequestProjects(allProjects, allRequests, dbConstituencies);
     return mergeTenderProjects(withPromotedRequests, allTenderBids, announcements, dbConstituencies);
@@ -735,6 +771,7 @@ export default function App() {
   const [signupError, setSignupError] = useState('');
   const [signupOtpNotice, setSignupOtpNotice] = useState('');
   const [accessCodeInput, setAccessCodeInput] = useState('');
+  const [verifiedPaymentReceipt, setVerifiedPaymentReceipt] = useState<VerifiedGatewayReceipt | null>(null);
 
   // Returning Citizen Login modal open state
   const [showCitizenLoginModal, setShowCitizenLoginModal] = useState(false);
@@ -749,6 +786,12 @@ export default function App() {
   const [reqSubContact, setReqSubContact] = useState('');
   const [reqSubEmail, setReqSubEmail] = useState('');
   const [reqFeedback, setReqFeedback] = useState('');
+  const [lastSubmittedRequest, setLastSubmittedRequest] = useState<{
+    id: string;
+    name: string;
+    constituency: string;
+    stage: ProjectPipelineStage;
+  } | null>(null);
   const [requestSortMode, setRequestSortMode] = useState<'votes' | 'date'>('votes');
   const [commentDrafts, setCommentDrafts] = useState<Record<string, string>>({});
   const [commenterName, setCommenterName] = useState('');
@@ -778,6 +821,13 @@ export default function App() {
   const [appLocating, setAppLocating] = useState(false);
   const [appLocError, setAppLocError] = useState('');
   const [appFeedback, setAppFeedback] = useState('');
+  const [lastSubmittedApp, setLastSubmittedApp] = useState<{
+    id: string;
+    applicantName: string;
+    category: Application['category'];
+    constituency: string;
+    stage: SupportPipelineStage;
+  } | null>(null);
   const [selectedApplication, setSelectedApplication] = useState<Application | null>(null);
   const [nrcLookupQuery, setNrcLookupQuery] = useState('');
   const [nrcLookupMessage, setNrcLookupMessage] = useState('');
@@ -822,10 +872,11 @@ export default function App() {
   const [newProjStatus, setNewProjStatus] = useState<'planned' | 'ongoing' | 'stalled' | 'complete'>('planned');
 
   // Admin Sub-Tab
-  const [adminSubTab, setAdminSubTab] = useState<'projects' | 'requests' | 'reports' | 'flagged' | 'constituencies' | 'payments' | 'support' | 'logs' | 'announcements' | 'tender_bids' | 'wdc_appraisals' | 'contracts_ipc' | 'cashbook_vouchers' | 'sep_queries' | 'fund_loan_tracker' | 'requisitions_suppliers' | 'bursary_schedules' | 'process_workflow'>(() => {
+  const [adminSubTab, setAdminSubTab] = useState<'projects' | 'requests' | 'reports' | 'flagged' | 'constituencies' | 'payments' | 'support' | 'logs' | 'announcements' | 'tender_bids' | 'wdc_appraisals' | 'contracts_ipc' | 'cashbook_vouchers' | 'sep_queries' | 'fund_loan_tracker' | 'requisitions_suppliers' | 'bursary_schedules'>(() => {
     try {
       const saved = sessionStorage.getItem('cdf_admin_subtab');
-      if (saved && ['projects', 'requests', 'reports', 'flagged', 'constituencies', 'payments', 'support', 'logs', 'announcements', 'tender_bids', 'wdc_appraisals', 'contracts_ipc', 'cashbook_vouchers', 'sep_queries', 'fund_loan_tracker', 'requisitions_suppliers', 'bursary_schedules', 'process_workflow'].includes(saved)) {
+      if (saved === 'process_workflow') return 'requests';
+      if (saved && ['projects', 'requests', 'reports', 'flagged', 'constituencies', 'payments', 'support', 'logs', 'announcements', 'tender_bids', 'wdc_appraisals', 'contracts_ipc', 'cashbook_vouchers', 'sep_queries', 'fund_loan_tracker', 'requisitions_suppliers', 'bursary_schedules'].includes(saved)) {
         return saved as any;
       }
     } catch {}
@@ -852,6 +903,10 @@ export default function App() {
   const [selectedAdminProjIds, setSelectedAdminProjIds] = useState<string[]>([]);
   const [bulkProjStatus, setBulkProjStatus] = useState<Project['status']>('ongoing');
   const [bulkProjUpdating, setBulkProjUpdating] = useState(false);
+  const [reqEmailNotes, setReqEmailNotes] = useState<Record<string, string>>({});
+  const [reqEmailBusyId, setReqEmailBusyId] = useState<string | null>(null);
+  const [appEmailNotes, setAppEmailNotes] = useState<Record<string, string>>({});
+  const [appEmailBusyId, setAppEmailBusyId] = useState<string | null>(null);
   const [newAnnTitle, setNewAnnTitle] = useState('');
   const [newAnnBody, setNewAnnBody] = useState('');
   const [newAnnType, setNewAnnType] = useState<'Tender' | 'Meeting' | 'Budget Release' | 'General'>('General');
@@ -862,6 +917,7 @@ export default function App() {
   const [newAnnTenderClosing, setNewAnnTenderClosing] = useState('');
   const [newAnnTenderReqs, setNewAnnTenderReqs] = useState('NCC Grade 4+, valid ZRA TPIN & ZPPA Certificate');
   const [newAnnLinkedProjectId, setNewAnnLinkedProjectId] = useState('');
+  const [newAnnLinkedRequestId, setNewAnnLinkedRequestId] = useState('');
   const [newAnnAttachments, setNewAnnAttachments] = useState<AnnouncementAttachment[]>([]);
   const [uploadingAnnFile, setUploadingAnnFile] = useState(false);
   const [annUploadError, setAnnUploadError] = useState('');
@@ -1010,7 +1066,9 @@ export default function App() {
       const items: Application[] = [];
       snapshot.forEach((doc) => { items.push(doc.data() as Application); });
       setAllApplications(items);
-    }, (error) => handleFirestoreError(error, OperationType.GET, 'applications'));
+    }, (error) => {
+      if (!isNetworkOfflineError(error)) handleFirestoreError(error, OperationType.GET, 'applications');
+    });
 
     // Listen to real-time updates for platform activity logs
     const unsubscribeUpdates = onSnapshot(collection(db, 'updates'), (snapshot) => {
@@ -1020,7 +1078,9 @@ export default function App() {
       });
       items.sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime());
       setLiveUpdates(items);
-    }, (error) => handleFirestoreError(error, OperationType.GET, 'updates'));
+    }, (error) => {
+      if (!isNetworkOfflineError(error)) handleFirestoreError(error, OperationType.GET, 'updates');
+    });
 
     // Listen to GRZ iCDFMIS collections (WDC Committees, Appraisals, Contracts/IPCs, Cashbook Vouchers)
     const unsubscribeCommittees = onSnapshot(collection(db, 'icdfmis_committees'), (snapshot) => {
@@ -1378,17 +1438,43 @@ export default function App() {
       const cleanEmail = signupEmail.trim().toLowerCase();
       const finalUsername = (signupUsername || cleanEmail.split('@')[0]).trim().toLowerCase();
       const passwordHash = await hashPassword(signupPassword);
+
+      let gatewayPremiumGranted = false;
+      if (verifiedPaymentReceipt) {
+        try {
+          const checkRes = await fetch('/api/payments/verify-receipt', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ receipt: verifiedPaymentReceipt }),
+          });
+          const checkData = await checkRes.json();
+          gatewayPremiumGranted = Boolean(checkData?.ok && checkData?.valid);
+        } catch {
+          gatewayPremiumGranted = false;
+        }
+      }
+
       const newAccount: CitizenAccount = {
         email: cleanEmail,
         name: signupName.trim(),
         username: finalUsername,
         passwordHash,
-        wallet: signupWallet,
+        wallet: verifiedPaymentReceipt?.walletOrPhone || signupWallet,
         plan: selectedPlan,
         amount: selectedPlan === 'monthly' ? 50 : 500,
         verified: true,
-        premium: false,
+        premium: gatewayPremiumGranted,
         createdAt: new Date().toISOString(),
+        ...(verifiedPaymentReceipt
+          ? {
+              paymentProvider: verifiedPaymentReceipt.provider,
+              paymentReference: verifiedPaymentReceipt.reference,
+              paymentChannel: verifiedPaymentReceipt.channel,
+              paymentMode: verifiedPaymentReceipt.mode,
+              paymentVerifiedAt: verifiedPaymentReceipt.verifiedAt,
+              paymentSignature: verifiedPaymentReceipt.receiptSignature,
+            }
+          : {}),
       };
       setCitizenAccount(newAccount);
       localStorage.setItem('citizen_account', JSON.stringify(newAccount));
@@ -1397,12 +1483,72 @@ export default function App() {
       } catch (err) {
         console.error(err);
       }
-      logAdminAction('create_citizen', newAccount.email, newAccount.name, `Created a new citizen account (${newAccount.email})`, `${newAccount.name} (Citizen)`, { constituency: '' });
+      logAdminAction(
+        'create_citizen',
+        newAccount.email,
+        newAccount.name,
+        gatewayPremiumGranted
+          ? `Created & auto-activated Premium citizen account via ${verifiedPaymentReceipt?.providerLabel || 'Payment Gateway'} (${verifiedPaymentReceipt?.reference || 'verified'})`
+          : `Created a new citizen account (${newAccount.email})`,
+        `${newAccount.name} (Citizen)`,
+        { constituency: '' }
+      );
+      if (gatewayPremiumGranted) {
+        showToast('💎 Payment verified via gateway & Premium activated automatically!', 'success');
+      }
       setSignupOtpNotice('');
       setPricingStep(5);
     } else {
       setSignupError('Incorrect verification code.');
     }
+  };
+
+  const handleGatewayUpgradeExistingCitizen = async (receipt: VerifiedGatewayReceipt) => {
+    setVerifiedPaymentReceipt(receipt);
+    if (!citizenAccount) return;
+    let verifiedOnServer = false;
+    try {
+      const checkRes = await fetch('/api/payments/verify-receipt', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ receipt }),
+      });
+      const checkData = await checkRes.json();
+      verifiedOnServer = Boolean(checkData?.ok && checkData?.valid);
+    } catch {
+      verifiedOnServer = false;
+    }
+    if (!verifiedOnServer) {
+      setSignupError('Could not verify cryptographic payment receipt on server.');
+      return;
+    }
+    const updated: CitizenAccount = {
+      ...citizenAccount,
+      premium: true,
+      wallet: receipt.walletOrPhone || citizenAccount.wallet,
+      paymentProvider: receipt.provider,
+      paymentReference: receipt.reference,
+      paymentChannel: receipt.channel,
+      paymentMode: receipt.mode,
+      paymentVerifiedAt: receipt.verifiedAt,
+      paymentSignature: receipt.receiptSignature,
+    };
+    setCitizenAccount(updated);
+    localStorage.setItem('citizen_account', JSON.stringify(updated));
+    try {
+      await setDoc(doc(db, 'citizens', citizenAccount.email), sanitizeForFirestore(updated));
+    } catch (err) {
+      console.error(err);
+    }
+    logAdminAction(
+      'update_citizen',
+      citizenAccount.email,
+      citizenAccount.name,
+      `Upgraded citizen to Premium via ${receipt.providerLabel} (${receipt.reference})`,
+      `${citizenAccount.name} (Citizen)`,
+      { constituency: '' }
+    );
+    showToast('💎 Gateway payment confirmed! Premium access activated immediately.', 'success');
   };
 
   const handleActivatePremium = async () => {
@@ -1435,6 +1581,7 @@ export default function App() {
     setSignupUsername('');
     setSignupPassword('');
     setSignupWallet('');
+    setVerifiedPaymentReceipt(null);
   };
 
   const handleSystemLogout = () => {
@@ -1587,6 +1734,7 @@ export default function App() {
             ...(newAnnTenderClosing.trim() ? { tenderClosingDate: newAnnTenderClosing.trim() } : {}),
             ...(newAnnTenderReqs.trim() ? { tenderRequirements: newAnnTenderReqs.trim() } : {}),
             ...(newAnnLinkedProjectId.trim() ? { linkedProjectId: newAnnLinkedProjectId.trim() } : {}),
+            ...(newAnnLinkedRequestId.trim() ? { linkedRequestId: newAnnLinkedRequestId.trim() } : {}),
             tenderStatus: 'Open',
           }
         : {}),
@@ -1602,6 +1750,7 @@ export default function App() {
       setNewAnnTenderBudget('');
       setNewAnnTenderClosing('');
       setNewAnnLinkedProjectId('');
+      setNewAnnLinkedRequestId('');
       setNewAnnAttachments([]);
       setAnnUploadError('');
       showToast(isTender ? `Tender ${resolvedTenderCode} published live — contractors can now reply with bids!` : 'Announcement published live!', 'success');
@@ -1818,15 +1967,23 @@ export default function App() {
   const handleSubmitRequest = async (e: React.FormEvent) => {
     e.preventDefault();
     setReqFeedback('');
+    setLastSubmittedRequest(null);
     if (!reqName.trim() || !reqDesc.trim() || reqDesc.trim().length < 20) {
       setReqFeedback('Provide project name and detailed reasons (min 20 chars).');
       return;
     }
 
     const targetConst = reqConst || dbConstituencies[0]?.name || 'Lusaka Central';
-    const id = generateNextSequentialId('REQ-', allRequests.map((r) => r.id));
+    const id = generateNextSequentialId('REQ-', [
+      ...allRequests.map((r) => r.id),
+      ...allProjects.flatMap((p) => [p.sourceRequestId || '', p.id.replace(/^PRJ-/, '')]),
+      ...dbIcdfmisAppraisals.map((a) => a.targetId),
+      ...dbIcdfmisWorkflows.map((w) => w.referenceId),
+      ...dbIcdfmisContracts.map((c) => c.projectId.replace(/^PRJ-/, '')),
+    ]);
     const today = new Date().toISOString().split('T')[0];
     const initialStage = PROJECT_PIPELINE_STAGES[0];
+    const reqRoute = getStageRouteDescriptor('request', initialStage);
     const newReq: ProjectRequest = sanitizeForFirestore({
       id,
       submitterName: reqSubName.trim() || 'Citizen',
@@ -1880,6 +2037,12 @@ export default function App() {
           savedAt: new Date().toISOString(),
         })
       );
+      setLastSubmittedRequest({
+        id: newReq.id,
+        name: newReq.name,
+        constituency: targetConst,
+        stage: initialStage,
+      });
       resetRequestForm();
       setReqFeedback('✅ Saved offline — your project request is queued and will sync automatically when signal returns.');
       return;
@@ -1898,8 +2061,16 @@ export default function App() {
           savedAt: new Date().toISOString(),
         })
       );
+      setLastSubmittedRequest({
+        id: newReq.id,
+        name: newReq.name,
+        constituency: targetConst,
+        stage: initialStage,
+      });
       logAdminAction('create_request', id, reqName, `Filed community project request "${reqName}" in ${targetConst} (Stage 1: ${initialStage})`, `${reqSubName || 'Citizen'} (Citizen)`, { constituency: targetConst });
-      setReqFeedback(`✅ Community request (${id}) filed into Stage 1 (${initialStage}) and synced across WDC Appraisals, Workflow & Tracker.`);
+      setReqFeedback(
+        `✅ Community request (${id}) landed in ${reqRoute.currentTab.label} at Stage 1 (${initialStage}). Next stage following: ${reqRoute.nextStage} — Admins of ${reqRoute.nextTab?.label || 'WDC & Appraisals'} have been notified until Funding & Treasury Release lands.`
+      );
       resetRequestForm();
     } catch (err: any) {
       if (isNetworkOfflineError(err)) {
@@ -1920,6 +2091,12 @@ export default function App() {
             savedAt: new Date().toISOString(),
           })
         );
+        setLastSubmittedRequest({
+          id: newReq.id,
+          name: newReq.name,
+          constituency: targetConst,
+          stage: initialStage,
+        });
         resetRequestForm();
         setReqFeedback('✅ Saved offline — your project request is queued and will sync automatically when signal returns.');
         return;
@@ -1968,6 +2145,7 @@ export default function App() {
   const handleSubmitApplication = async (e: React.FormEvent) => {
     e.preventDefault();
     setAppFeedback('');
+    setLastSubmittedApp(null);
 
     if (!appApplicantName.trim() || !appNrc.trim() || !appContact.trim()) {
       setAppFeedback('Please provide your full name, NRC number, and a contact number.');
@@ -1992,9 +2170,15 @@ export default function App() {
     }
 
     const targetConst = appConst || dbConstituencies[0]?.name || 'Lusaka Central';
-    const id = generateNextSequentialId('APP-', allApplications.map((a) => a.id));
+    const id = generateNextSequentialId('APP-', [
+      ...allApplications.map((a) => a.id),
+      ...dbIcdfmisAppraisals.map((a) => a.targetId),
+      ...dbIcdfmisSupportTrackers.map((t) => t.sourceId),
+      ...dbIcdfmisWorkflows.map((w) => w.referenceId),
+    ]);
     const today = new Date().toISOString().split('T')[0];
     const initialStage = SUPPORT_PIPELINE_STAGES[0];
+    const appRoute = getStageRouteDescriptor('application', initialStage, appCategory);
     const newApp: Application = sanitizeForFirestore({
       id,
       category: appCategory,
@@ -2037,8 +2221,17 @@ export default function App() {
           savedAt: new Date().toISOString(),
         })
       );
+      setLastSubmittedApp({
+        id: newApp.id,
+        applicantName: newApp.applicantName,
+        category: newApp.category,
+        constituency: targetConst,
+        stage: initialStage,
+      });
       logAdminAction('create_application', id, appApplicantName.trim(), `Submitted ${appCategory} application in ${targetConst} (Stage 1: ${initialStage})`, `${appApplicantName.trim() || 'Applicant'} (Applicant)`, { constituency: targetConst });
-      setAppFeedback(`✅ Application ${id} registered into Stage 1 (${initialStage}) and synced across Appraisal, Workflow & Fund Tracker.`);
+      setAppFeedback(
+        `✅ Application ${id} landed in ${appRoute.currentTab.label} at Stage 1 (${initialStage}). Next stage following: ${appRoute.nextStage} — Admins of ${appRoute.nextTab?.label || 'WDC & Appraisals'} have been notified until Funding Released lands.`
+      );
       
       // Clear inputs
       setAppApplicantName('');
@@ -2061,9 +2254,314 @@ export default function App() {
     }
   };
 
+  // Bi-directional helper: propagate an iCDFMIS module save back into its linked Application / Request / Tender Bid
+  const syncLinkedPipelineFromModule = async (
+    targetId: string,
+    targetKindHint: 'Application' | 'Request' | 'Tender' | 'Auto',
+    mappedApplicationStage: SupportPipelineStage | null,
+    mappedRequestStage: ProjectPipelineStage | null,
+    mappedTenderStage: TenderPipelineStage | null,
+    note: string,
+    overrides?: Partial<StageCascadeArtifacts> & {
+      tenderAppraisal?: AppraisalRecord;
+      tenderWorkflow?: IcdfmisProcessWorkflowRecord;
+      tenderRequisition?: IcdfmisRequisitionRecord;
+      tenderVoucher?: CashbookVoucherRecord;
+    }
+  ) => {
+    const cleanId = targetId.trim();
+    if (!cleanId) return;
+    const today = new Date().toISOString().split('T')[0];
+    const actor = currentUser?.name || currentUser?.username || 'CDF Admin';
+
+    const matchedApp =
+      targetKindHint === 'Application' || targetKindHint === 'Auto'
+        ? allApplications.find((a) => a.id === cleanId)
+        : undefined;
+    if (matchedApp && mappedApplicationStage) {
+      const curStage = resolveApplicationStage(matchedApp);
+      const seqCheck = canTransitionSequentially('application', curStage, mappedApplicationStage);
+      if (mappedApplicationStage !== curStage) {
+        if (!seqCheck.allowed) {
+          showToast(seqCheck.reason || 'Sequential departmental verification is required before advancing stages.', 'info');
+          return;
+        }
+        const nextStatus = mapApplicationStageToStatus(mappedApplicationStage);
+        const updatedApp: Application = sanitizeForFirestore({
+          ...matchedApp,
+          status: nextStatus,
+          pipelineStage: mappedApplicationStage,
+          stageUpdatedAt: today,
+          stageHistory: appendStageHistory(matchedApp.stageHistory, mappedApplicationStage, actor, note, today),
+        });
+        await setDoc(doc(db, 'applications', matchedApp.id), updatedApp, { merge: true });
+        const existingTracker = dbIcdfmisSupportTrackers.find(
+          (t) => t.sourceKind === 'Application' && t.sourceId === matchedApp.id
+        );
+        const cascade = buildApplicationStageCascade(updatedApp, dbConstituencies, existingTracker, actor, today);
+        if (overrides?.appraisal) cascade.appraisal = { ...cascade.appraisal, ...overrides.appraisal };
+        if (overrides?.workflow) cascade.workflow = { ...cascade.workflow, ...overrides.workflow };
+        if (overrides?.requisition && cascade.requisition) {
+          cascade.requisition = { ...cascade.requisition, ...overrides.requisition };
+        }
+        if (overrides?.bursary && cascade.bursary) {
+          cascade.bursary = { ...cascade.bursary, ...overrides.bursary };
+        }
+        if (overrides?.voucher) {
+          cascade.voucher = { ...(cascade.voucher || overrides.voucher), ...overrides.voucher };
+          if (overrides.voucher.status === 'Paid') {
+            cascade.tracker = {
+              ...cascade.tracker,
+              disbursedAmount: overrides.voucher.amount || cascade.tracker.disbursedAmount,
+              disbursementDate: overrides.voucher.date || cascade.tracker.disbursementDate || today,
+            };
+          }
+        }
+        await syncCascadeBatch(cascade);
+        const notice = buildStageNotificationSummary({
+          kind: 'application',
+          refId: matchedApp.id,
+          itemTitle: updatedApp.applicantName,
+          targetStage: mappedApplicationStage,
+          appCategory: updatedApp.category,
+        });
+        showToast(notice.toastMessage, 'success');
+        const toEmail = updatedApp.email?.trim();
+        if (toEmail) {
+          sendDecisionEmail({
+            toEmail,
+            toName: updatedApp.applicantName,
+            refId: matchedApp.id,
+            itemLabel: updatedApp.purpose || updatedApp.category || 'Application',
+            status: nextStatus,
+            kind: 'application',
+            category: updatedApp.category,
+            pipelineStage: notice.route.stage,
+            nextStage: notice.route.nextStage,
+            nextAdminTab: notice.route.nextTab?.label || null,
+            isFundingLanded: notice.route.isFundingReleasedExact || notice.route.isFundingLanded,
+          }).catch((e) => console.warn('Synced decision email error:', e));
+        }
+        const toPhone = updatedApp.contact?.trim();
+        if (toPhone) {
+          sendDecisionSms({
+            toPhone,
+            toName: updatedApp.applicantName,
+            refId: matchedApp.id,
+            itemLabel: updatedApp.purpose || updatedApp.category || 'Application',
+            status: nextStatus,
+            kind: 'application',
+            pipelineStage: notice.route.stage,
+            nextStage: notice.route.nextStage,
+            isFundingLanded: notice.route.isFundingReleasedExact || notice.route.isFundingLanded,
+          });
+        }
+      }
+      return;
+    }
+
+    const matchedReq =
+      targetKindHint === 'Request' || targetKindHint === 'Auto'
+        ? allRequests.find((r) => r.id === cleanId || r.linkedProjectId === cleanId)
+        : undefined;
+    if (matchedReq && mappedRequestStage) {
+      const curStage = resolveRequestStage(matchedReq);
+      const seqCheck = canTransitionSequentially('request', curStage, mappedRequestStage);
+      if (mappedRequestStage !== curStage) {
+        if (!seqCheck.allowed) {
+          showToast(seqCheck.reason || 'Sequential departmental verification is required before advancing stages.', 'info');
+          return;
+        }
+        const nextStatus = mapRequestStageToStatus(mappedRequestStage);
+        const linkedProjectId =
+          mappedRequestStage === 'Live in Public Registry'
+            ? matchedReq.linkedProjectId || buildPromotedProjectId(matchedReq.id)
+            : matchedReq.linkedProjectId;
+        const updatedReq: ProjectRequest = sanitizeForFirestore({
+          ...matchedReq,
+          status: nextStatus,
+          pipelineStage: mappedRequestStage,
+          stageUpdatedAt: today,
+          stageHistory: appendStageHistory(matchedReq.stageHistory, mappedRequestStage, actor, note, today),
+          ...(linkedProjectId ? { linkedProjectId } : {}),
+        });
+        await setDoc(doc(db, 'requests', matchedReq.id), updatedReq, { merge: true });
+        const existingTracker = dbIcdfmisSupportTrackers.find(
+          (t) => t.sourceKind === 'Request' && t.sourceId === matchedReq.id
+        );
+        const existingProj = allProjectsRef.current.find(
+          (p) => p.id === (linkedProjectId || buildPromotedProjectId(matchedReq.id)) || p.sourceRequestId === matchedReq.id
+        );
+        const cascade = buildRequestStageCascade(updatedReq, dbConstituencies, existingTracker, existingProj, actor, today);
+        if (overrides?.appraisal) cascade.appraisal = { ...cascade.appraisal, ...overrides.appraisal };
+        if (overrides?.workflow) cascade.workflow = { ...cascade.workflow, ...overrides.workflow };
+        if (overrides?.requisition && cascade.requisition) {
+          cascade.requisition = { ...cascade.requisition, ...overrides.requisition };
+        }
+        if (overrides?.voucher) {
+          cascade.voucher = { ...(cascade.voucher || overrides.voucher), ...overrides.voucher };
+          if (overrides.voucher.status === 'Paid') {
+            cascade.tracker = {
+              ...cascade.tracker,
+              disbursedAmount: overrides.voucher.amount || cascade.tracker.disbursedAmount,
+              disbursementDate: overrides.voucher.date || cascade.tracker.disbursementDate || today,
+            };
+          }
+        }
+        await syncCascadeBatch(cascade);
+        const notice = buildStageNotificationSummary({
+          kind: 'request',
+          refId: matchedReq.id,
+          itemTitle: matchedReq.name,
+          targetStage: mappedRequestStage,
+        });
+        showToast(notice.toastMessage, 'success');
+        const reqEmail = matchedReq.submitterEmail?.trim();
+        if (reqEmail) {
+          sendDecisionEmail({
+            toEmail: reqEmail,
+            toName: matchedReq.submitterName || 'Citizen Proposer',
+            refId: matchedReq.id,
+            itemLabel: matchedReq.name,
+            status: nextStatus,
+            kind: 'request',
+            pipelineStage: notice.route.stage,
+            nextStage: notice.route.nextStage,
+            nextAdminTab: notice.route.nextTab?.label || null,
+            isFundingLanded: notice.route.isFundingReleasedExact || notice.route.isFundingLanded,
+          }).catch((e) => console.warn('Synced request email error:', e));
+        }
+        const reqPhone = matchedReq.submitterContact?.trim();
+        if (reqPhone && reqPhone.toLowerCase() !== 'not provided') {
+          sendDecisionSms({
+            toPhone: reqPhone,
+            toName: matchedReq.submitterName || 'Citizen Proposer',
+            refId: matchedReq.id,
+            itemLabel: matchedReq.name,
+            status: nextStatus,
+            kind: 'request',
+            pipelineStage: notice.route.stage,
+            nextStage: notice.route.nextStage,
+            isFundingLanded: notice.route.isFundingReleasedExact || notice.route.isFundingLanded,
+          });
+        }
+      }
+      return;
+    }
+
+    const matchedBid =
+      targetKindHint === 'Tender' || targetKindHint === 'Auto'
+        ? allTenderBids.find((b) => b.id === cleanId)
+        : undefined;
+    if (matchedBid && mappedTenderStage) {
+      const curStage = resolveTenderStage(matchedBid);
+      const seqCheck = canTransitionSequentially('tender', curStage, mappedTenderStage);
+      if (mappedTenderStage !== curStage) {
+        if (!seqCheck.allowed) {
+          showToast(seqCheck.reason || 'Sequential procurement evaluation is required before advancing bid stages.', 'info');
+          return;
+        }
+        const nextStatus = mapTenderStageToStatus(mappedTenderStage);
+        const tenderAnn = announcements.find((a) => a.id === matchedBid.tenderId);
+        const provisionalBid: ContractorTenderApplication = {
+          ...matchedBid,
+          ...(tenderAnn?.linkedProjectId && !matchedBid.linkedProjectId ? { linkedProjectId: tenderAnn.linkedProjectId } : {}),
+          ...(tenderAnn?.linkedRequestId && !matchedBid.linkedRequestId ? { linkedRequestId: tenderAnn.linkedRequestId } : {}),
+          status: nextStatus,
+          pipelineStage: mappedTenderStage,
+          stageUpdatedAt: today,
+          stageHistory: appendStageHistory(matchedBid.stageHistory, mappedTenderStage, actor, note, today),
+        };
+        const cascade = buildTenderStageCascade(
+          provisionalBid,
+          tenderAnn,
+          dbConstituencies,
+          allProjectsRef.current,
+          actor,
+          today
+        );
+        if (overrides?.tenderAppraisal) cascade.appraisal = { ...cascade.appraisal, ...overrides.tenderAppraisal };
+        if (overrides?.tenderWorkflow) cascade.workflow = { ...cascade.workflow, ...overrides.tenderWorkflow };
+        if (overrides?.tenderRequisition && cascade.requisition) {
+          cascade.requisition = { ...cascade.requisition, ...overrides.tenderRequisition };
+        }
+        if (overrides?.tenderVoucher) {
+          cascade.voucher = { ...(cascade.voucher || overrides.tenderVoucher), ...overrides.tenderVoucher };
+        }
+        const updatedBid: ContractorTenderApplication = sanitizeForFirestore({
+          ...provisionalBid,
+          ...(cascade.updatedProject
+            ? { linkedProjectId: cascade.updatedProject.id }
+            : mappedTenderStage === 'Active Contract Delivery'
+              ? { linkedProjectId: buildTenderPromotedProjectId(provisionalBid) }
+              : {}),
+          ...(cascade.contract ? { linkedContractId: cascade.contract.id } : {}),
+          ...(cascade.supplier ? { linkedSupplierId: cascade.supplier.id } : {}),
+        });
+        await setDoc(doc(db, 'tender_applications', matchedBid.id), updatedBid, { merge: true });
+        await syncTenderCascadeBatch(cascade);
+        const notice = buildStageNotificationSummary({
+          kind: 'tender',
+          refId: matchedBid.id,
+          itemTitle: matchedBid.companyName,
+          targetStage: mappedTenderStage,
+        });
+        showToast(notice.toastMessage, 'success');
+        const decisionStatus: 'Approved' | 'Rejected' | 'Under Review' =
+          nextStatus === 'Awarded' ? 'Approved' : nextStatus === 'Rejected' ? 'Rejected' : 'Under Review';
+        if (updatedBid.email?.trim()) {
+          sendDecisionEmail({
+            toEmail: updatedBid.email.trim(),
+            toName: updatedBid.contactPerson || updatedBid.companyName,
+            refId: matchedBid.id,
+            itemLabel: `Tender Bid: ${updatedBid.tenderTitle}`,
+            status: decisionStatus,
+            kind: 'application',
+            category: 'Contractor Tender',
+            pipelineStage: notice.route.stage,
+            nextStage: notice.route.nextStage,
+            nextAdminTab: notice.route.nextTab?.label || null,
+            isFundingLanded: notice.route.isFundingReleasedExact || notice.route.isFundingLanded,
+          }).catch((e) => console.warn('Synced tender email error:', e));
+        }
+        if (updatedBid.phone?.trim()) {
+          sendDecisionSms({
+            toPhone: updatedBid.phone.trim(),
+            toName: updatedBid.contactPerson || updatedBid.companyName,
+            refId: matchedBid.id,
+            itemLabel: updatedBid.tenderTitle,
+            status: decisionStatus,
+            kind: 'application',
+            pipelineStage: notice.route.stage,
+            nextStage: notice.route.nextStage,
+            isFundingLanded: notice.route.isFundingReleasedExact || notice.route.isFundingLanded,
+          });
+        }
+      }
+    }
+  };
+
   // GRZ iCDFMIS Admin CRUD Handlers (WDC Committees, Appraisals, Contracts/IPCs, Cashbook Vouchers)
   const handleSaveIcdfmisAppraisal = async (record: AppraisalRecord) => {
     await setDoc(doc(db, 'icdfmis_appraisals', record.id), sanitizeForFirestore(record));
+    const linkedId = (record.targetId || '').trim() || record.id.replace(/^APR-/, '');
+    const hint: 'Application' | 'Request' | 'Tender' | 'Auto' =
+      record.id.startsWith('APR-TND-') || allTenderBids.some((b) => b.id === linkedId)
+        ? 'Tender'
+        : record.targetType === 'Request'
+          ? 'Request'
+          : record.targetType === 'Application'
+            ? 'Application'
+            : 'Auto';
+    await syncLinkedPipelineFromModule(
+      linkedId,
+      hint,
+      mapAppraisalStageToApplicationStage(record.stage),
+      mapAppraisalStageToRequestStage(record.stage),
+      mapAppraisalStageToTenderStage(record.stage),
+      `WDC/Appraisal Desk updated stage to ${record.stage}`,
+      { appraisal: record, tenderAppraisal: record }
+    );
     await logAdminAction(
       'icdfmis_appraisal',
       record.id,
@@ -2114,6 +2612,67 @@ export default function App() {
 
   const handleSaveIcdfmisContract = async (record: ContractIpcRecord) => {
     await setDoc(doc(db, 'icdfmis_contracts', record.id), sanitizeForFirestore(record));
+    const today = new Date().toISOString().split('T')[0];
+    const actor = currentUser?.name || currentUser?.username || 'CDF Finance & Engineering';
+    const existingProject = allProjectsRef.current.find((p) => p.id === record.projectId);
+    const linkedBid = allTenderBids.find(
+      (b) => b.linkedContractId === record.id || (b.linkedProjectId && b.linkedProjectId === record.projectId)
+    );
+    const ipcCascade = buildContractIpcCascade(
+      record,
+      existingProject,
+      linkedBid,
+      dbConstituencies,
+      actor,
+      today
+    );
+
+    if (ipcCascade.voucher) {
+      await setDoc(
+        doc(db, 'icdfmis_vouchers', ipcCascade.voucher.id),
+        sanitizeForFirestore(ipcCascade.voucher),
+        { merge: true }
+      );
+    }
+    const linkedReq = allRequests.find(
+      (r) =>
+        (existingProject?.sourceRequestId && r.id === existingProject.sourceRequestId) ||
+        buildPromotedProjectId(r.id) === record.projectId ||
+        r.linkedProjectId === record.projectId
+    );
+    const shouldPromoteLinkedRequest =
+      Boolean(linkedReq) &&
+      (record.ipcStatus === 'LA Verified' || record.ipcStatus === 'Paid') &&
+      resolveRequestStage(linkedReq!) !== 'Live in Public Registry';
+
+    if (ipcCascade.updatedProject && !shouldPromoteLinkedRequest) {
+      await setDoc(
+        doc(db, 'projects', ipcCascade.updatedProject.id),
+        sanitizeForFirestore(ipcCascade.updatedProject),
+        { merge: true }
+      );
+    }
+    if (ipcCascade.nextTenderStage && linkedBid) {
+      await syncLinkedPipelineFromModule(
+        linkedBid.id,
+        'Tender',
+        null,
+        null,
+        ipcCascade.nextTenderStage,
+        `Contract ${record.ipcNumber} updated to ${record.ipcStatus}`
+      );
+    }
+    if (linkedReq && shouldPromoteLinkedRequest) {
+      await syncLinkedPipelineFromModule(
+        linkedReq.id,
+        'Request',
+        null,
+        'Live in Public Registry',
+        null,
+        `Contract ${record.ipcNumber} verified (${record.ipcStatus}) — published live`
+      );
+    }
+
     await logAdminAction(
       'icdfmis_ipc',
       record.id,
@@ -2139,6 +2698,45 @@ export default function App() {
 
   const handleSaveIcdfmisVoucher = async (record: CashbookVoucherRecord) => {
     await setDoc(doc(db, 'icdfmis_vouchers', record.id), sanitizeForFirestore(record));
+
+    if (record.id.startsWith('PV-TND-')) {
+      const tenderStage = mapVoucherStatusToTenderStage(record.status);
+      if (tenderStage) {
+        await syncLinkedPipelineFromModule(
+          record.id.replace(/^PV-TND-/, ''),
+          'Tender',
+          null,
+          null,
+          tenderStage,
+          `Cashbook voucher ${record.voucherNo} updated to ${record.status}`,
+          { tenderVoucher: record }
+        );
+      }
+    } else if (record.id.startsWith('PV-IPC-')) {
+      const matchedContract = dbIcdfmisContracts.find((c) => {
+        const cleanIpc = (c.ipcNumber || 'IPC-01').replace(/[^a-zA-Z0-9_-]/g, '');
+        return `PV-IPC-${c.id}-${cleanIpc}` === record.id || `PV-IPC-${c.id}` === record.id;
+      });
+      if (matchedContract && record.status === 'Paid' && matchedContract.ipcStatus !== 'Paid') {
+        await handleSaveIcdfmisContract({
+          ...matchedContract,
+          ipcStatus: 'Paid',
+          updatedAt: record.date || new Date().toISOString().split('T')[0],
+        });
+      }
+    } else if (record.id.startsWith('PV-') && record.entryKind !== 'Cashbook Receipt') {
+      const linkedTargetId = record.id.replace(/^PV-/, '');
+      await syncLinkedPipelineFromModule(
+        linkedTargetId,
+        'Auto',
+        mapVoucherStatusToApplicationStage(record.status),
+        mapVoucherStatusToRequestStage(record.status),
+        null,
+        `Treasury Payment Voucher ${record.voucherNo} updated to ${record.status}`,
+        { voucher: record }
+      );
+    }
+
     await logAdminAction(
       record.entryKind === 'Payment Voucher' ? 'icdfmis_voucher' : 'icdfmis_cashbook',
       record.id,
@@ -2146,6 +2744,84 @@ export default function App() {
       `${record.entryKind} ${record.voucherNo} (${record.status}) — ${zmw(record.amount)} on ${record.accountType}`,
       undefined,
       { constituency: record.constituency }
+    );
+  };
+
+  const handleExecuteTreasuryGate = async (
+    updatedVoucher: CashbookVoucherRecord,
+    cashbookDebitEntry?: CashbookVoucherRecord
+  ) => {
+    const batch = writeBatch(db);
+    batch.set(
+      doc(db, 'icdfmis_vouchers', updatedVoucher.id),
+      sanitizeForFirestore(updatedVoucher),
+      { merge: true }
+    );
+    if (cashbookDebitEntry) {
+      batch.set(
+        doc(db, 'icdfmis_vouchers', cashbookDebitEntry.id),
+        sanitizeForFirestore(cashbookDebitEntry),
+        { merge: true }
+      );
+    }
+    await batch.commit();
+
+    if (updatedVoucher.status === 'Paid') {
+      if (updatedVoucher.id.startsWith('PV-TND-')) {
+        const tenderStage = mapVoucherStatusToTenderStage('Paid');
+        if (tenderStage) {
+          await syncLinkedPipelineFromModule(
+            updatedVoucher.id.replace(/^PV-TND-/, ''),
+            'Tender',
+            null,
+            null,
+            tenderStage,
+            `Treasury 3-Gate Cashbook Folio ${updatedVoucher.cashbookFolio || ''} (${updatedVoucher.treasuryRefNo || ''}) released mobilization funds`,
+            { tenderVoucher: updatedVoucher }
+          );
+        }
+      } else if (updatedVoucher.id.startsWith('PV-IPC-')) {
+        const matchedContract = dbIcdfmisContracts.find((c) => {
+          const cleanIpc = (c.ipcNumber || 'IPC-01').replace(/[^a-zA-Z0-9_-]/g, '');
+          return `PV-IPC-${c.id}-${cleanIpc}` === updatedVoucher.id || `PV-IPC-${c.id}` === updatedVoucher.id;
+        });
+        if (matchedContract && matchedContract.ipcStatus !== 'Paid') {
+          await handleSaveIcdfmisContract({
+            ...matchedContract,
+            ipcStatus: 'Paid',
+            updatedAt: updatedVoucher.date || new Date().toISOString().split('T')[0],
+          });
+        }
+      } else if (updatedVoucher.id.startsWith('PV-') && updatedVoucher.entryKind !== 'Cashbook Receipt') {
+        const linkedTargetId = updatedVoucher.id.replace(/^PV-/, '');
+        await syncLinkedPipelineFromModule(
+          linkedTargetId,
+          'Auto',
+          mapVoucherStatusToApplicationStage('Paid'),
+          mapVoucherStatusToRequestStage('Paid'),
+          null,
+          `Treasury 3-Gate Cashbook Folio ${updatedVoucher.cashbookFolio || ''} (${updatedVoucher.treasuryRefNo || ''}) released funds`,
+          { voucher: updatedVoucher }
+        );
+      }
+      showToast(
+        `Funds released & Cashbook Debit ${cashbookDebitEntry?.voucherNo || updatedVoucher.cashbookFolio || ''} posted (${zmw(updatedVoucher.amount)}).`,
+        'success'
+      );
+    } else {
+      showToast(
+        `Treasury verification recorded: ${updatedVoucher.voucherNo} → ${updatedVoucher.status}.`,
+        'success'
+      );
+    }
+
+    await logAdminAction(
+      updatedVoucher.status === 'Paid' ? 'icdfmis_cashbook' : 'icdfmis_voucher',
+      updatedVoucher.id,
+      updatedVoucher.voucherNo,
+      `Treasury Gate update on ${updatedVoucher.voucherNo} → ${updatedVoucher.status}${updatedVoucher.cashbookFolio ? ` (Folio ${updatedVoucher.cashbookFolio})` : ''} — ${zmw(updatedVoucher.amount)}`,
+      undefined,
+      { constituency: updatedVoucher.constituency }
     );
   };
 
@@ -2164,7 +2840,130 @@ export default function App() {
 
   // Support Fund Utilization & Loan Repayment Handlers
   const handleSaveSupportTracker = async (record: SupportFundTrackerRecord) => {
-    await setDoc(doc(db, 'icdfmis_support_trackers', record.id), sanitizeForFirestore(record));
+    const today = new Date().toISOString().split('T')[0];
+    const actor = currentUser?.name || currentUser?.username || 'CDF Fund Tracker';
+    const metrics = computeSupportTrackerMetrics(record);
+
+    if (record.sourceKind === 'Application') {
+      const matchedApp = allApplications.find((a) => a.id === record.sourceId);
+      const derivedStage = deriveSupportStageFromTracker(record, metrics);
+      const curStage = matchedApp
+        ? resolveApplicationStage(matchedApp)
+        : ((record.pipelineStage as SupportPipelineStage | undefined) || 'Funding Released');
+      const nextStage: SupportPipelineStage =
+        derivedStage && getSupportStageIndex(derivedStage) > getSupportStageIndex(curStage)
+          ? derivedStage
+          : record.pipelineStage &&
+              getSupportStageIndex(record.pipelineStage as SupportPipelineStage) > getSupportStageIndex(curStage)
+            ? (record.pipelineStage as SupportPipelineStage)
+            : curStage;
+      const syncedTracker: SupportFundTrackerRecord = sanitizeForFirestore({
+        ...record,
+        pipelineStage: nextStage,
+        sourceStatus: mapApplicationStageToStatus(nextStage),
+        stageUpdatedAt: nextStage !== curStage ? today : record.stageUpdatedAt || today,
+        updatedAt: record.updatedAt || today,
+      });
+
+      if (matchedApp) {
+        const updatedApp: Application = sanitizeForFirestore({
+          ...matchedApp,
+          applicantName: syncedTracker.beneficiaryName || matchedApp.applicantName,
+          nrc: syncedTracker.nrc || matchedApp.nrc,
+          contact: syncedTracker.phone || matchedApp.contact,
+          email: syncedTracker.email || matchedApp.email,
+          businessName: syncedTracker.businessName || matchedApp.businessName,
+          businessSector: syncedTracker.businessSector || matchedApp.businessSector,
+          loanCollateral: syncedTracker.loanCollateral || matchedApp.loanCollateral,
+          institution: syncedTracker.institution || matchedApp.institution,
+          levelOfStudy: syncedTracker.levelOfStudy || matchedApp.levelOfStudy,
+          guardianName: syncedTracker.guardianName || matchedApp.guardianName,
+          farmSize: syncedTracker.farmSize || matchedApp.farmSize,
+          farmingType: syncedTracker.farmingType || matchedApp.farmingType,
+          status: mapApplicationStageToStatus(nextStage),
+          pipelineStage: nextStage,
+          stageUpdatedAt: nextStage !== curStage ? today : matchedApp.stageUpdatedAt || today,
+          stageHistory:
+            nextStage !== curStage
+              ? appendStageHistory(
+                  matchedApp.stageHistory,
+                  nextStage,
+                  actor,
+                  metrics.repaymentStarted
+                    ? 'Loan repayment installment recorded — auto-advanced to Active Tracking'
+                    : `Fund utilization receipts updated (${metrics.utilizationPct}% accounted)`,
+                  today
+                )
+              : matchedApp.stageHistory,
+        });
+        await setDoc(doc(db, 'applications', matchedApp.id), updatedApp, { merge: true });
+        const cascade = buildApplicationStageCascade(updatedApp, dbConstituencies, syncedTracker, actor, today);
+        cascade.tracker = sanitizeForFirestore({ ...cascade.tracker, ...syncedTracker });
+        await syncCascadeBatch(cascade);
+      } else {
+        await setDoc(doc(db, 'icdfmis_support_trackers', syncedTracker.id), syncedTracker, { merge: true });
+      }
+    } else if (record.sourceKind === 'Request') {
+      const matchedReq = allRequests.find((r) => r.id === record.sourceId);
+      const derivedStage = deriveRequestStageFromTracker(record, metrics);
+      const curStage = matchedReq
+        ? resolveRequestStage(matchedReq)
+        : ((record.pipelineStage as ProjectPipelineStage | undefined) || 'Funding & Treasury Release');
+      const nextStage: ProjectPipelineStage =
+        derivedStage && getProjectStageIndex(derivedStage) > getProjectStageIndex(curStage)
+          ? derivedStage
+          : record.pipelineStage &&
+              getProjectStageIndex(record.pipelineStage as ProjectPipelineStage) > getProjectStageIndex(curStage)
+            ? (record.pipelineStage as ProjectPipelineStage)
+            : curStage;
+      const linkedProjectId =
+        nextStage === 'Live in Public Registry'
+          ? matchedReq?.linkedProjectId || record.linkedProjectId || buildPromotedProjectId(record.sourceId)
+          : matchedReq?.linkedProjectId || record.linkedProjectId;
+      const syncedTracker: SupportFundTrackerRecord = sanitizeForFirestore({
+        ...record,
+        pipelineStage: nextStage,
+        sourceStatus: mapRequestStageToStatus(nextStage),
+        ...(linkedProjectId ? { linkedProjectId } : {}),
+        stageUpdatedAt: nextStage !== curStage ? today : record.stageUpdatedAt || today,
+        updatedAt: record.updatedAt || today,
+      });
+
+      if (matchedReq) {
+        const updatedReq: ProjectRequest = sanitizeForFirestore({
+          ...matchedReq,
+          submitterName: syncedTracker.beneficiaryName || matchedReq.submitterName,
+          submitterContact: syncedTracker.phone || matchedReq.submitterContact,
+          submitterEmail: syncedTracker.email || matchedReq.submitterEmail,
+          status: mapRequestStageToStatus(nextStage),
+          pipelineStage: nextStage,
+          ...(linkedProjectId ? { linkedProjectId } : {}),
+          stageUpdatedAt: nextStage !== curStage ? today : matchedReq.stageUpdatedAt || today,
+          stageHistory:
+            nextStage !== curStage
+              ? appendStageHistory(
+                  matchedReq.stageHistory,
+                  nextStage,
+                  actor,
+                  `Site utilization & expenditure receipts verified (${metrics.utilizationPct}% accounted)`,
+                  today
+                )
+              : matchedReq.stageHistory,
+        });
+        await setDoc(doc(db, 'requests', matchedReq.id), updatedReq, { merge: true });
+        const existingProj = allProjectsRef.current.find(
+          (p) => p.id === (linkedProjectId || buildPromotedProjectId(matchedReq.id)) || p.sourceRequestId === matchedReq.id
+        );
+        const cascade = buildRequestStageCascade(updatedReq, dbConstituencies, syncedTracker, existingProj, actor, today);
+        cascade.tracker = sanitizeForFirestore({ ...cascade.tracker, ...syncedTracker });
+        await syncCascadeBatch(cascade);
+      } else {
+        await setDoc(doc(db, 'icdfmis_support_trackers', syncedTracker.id), syncedTracker, { merge: true });
+      }
+    } else {
+      await setDoc(doc(db, 'icdfmis_support_trackers', record.id), sanitizeForFirestore(record));
+    }
+
     await logAdminAction(
       'icdfmis_support_tracker',
       record.id,
@@ -2185,7 +2984,7 @@ export default function App() {
       loanRepayments: [...(tracker.loanRepayments || []), installment],
       updatedAt: installment.date,
     };
-    await setDoc(doc(db, 'icdfmis_support_trackers', updatedTracker.id), sanitizeForFirestore(updatedTracker));
+    await handleSaveSupportTracker(updatedTracker);
 
     // Mirror repayment into Constituency CDF Revolving Fund Cashbook
     const foundConst = dbConstituencies.find((c) => c.name === tracker.constituency);
@@ -2221,6 +3020,51 @@ export default function App() {
   // Extended GRZ iCDFMIS Handlers: Requisitions, Suppliers, Bursary Schedules, Governance Workflow
   const handleSaveIcdfmisRequisition = async (record: IcdfmisRequisitionRecord) => {
     await setDoc(doc(db, 'icdfmis_requisitions', record.id), sanitizeForFirestore(record));
+    if (record.id.startsWith('REQ-SEP-')) {
+      const appStage = mapRequisitionStatusToApplicationStage(record.status);
+      if (appStage) {
+        await syncLinkedPipelineFromModule(
+          record.id.replace(/^REQ-SEP-/, ''),
+          'Application',
+          appStage,
+          null,
+          null,
+          `Requisition ${record.reqNo} updated to ${record.status}`,
+          { requisition: record }
+        );
+      }
+    } else if (record.id.startsWith('REQ-PRJ-')) {
+      const reqStage = mapRequisitionStatusToRequestStage(record.status);
+      if (reqStage) {
+        await syncLinkedPipelineFromModule(
+          record.id.replace(/^REQ-PRJ-/, ''),
+          'Request',
+          null,
+          reqStage,
+          null,
+          `Project requisition ${record.reqNo} updated to ${record.status}`,
+          { requisition: record }
+        );
+      }
+    } else if (record.id.startsWith('REQ-TND-')) {
+      const tenderStage: TenderPipelineStage | null =
+        record.status === 'Paid'
+          ? 'Mobilization & IPC Tracking'
+          : record.status === 'CDFC Approved' || record.status === 'LA Payment'
+            ? 'PLGO Approval & Contract Award'
+            : null;
+      if (tenderStage) {
+        await syncLinkedPipelineFromModule(
+          record.id.replace(/^REQ-TND-/, ''),
+          'Tender',
+          null,
+          null,
+          tenderStage,
+          `Tender requisition ${record.reqNo} updated to ${record.status}`,
+          { tenderRequisition: record }
+        );
+      }
+    }
     await logAdminAction(
       'icdfmis_requisition',
       record.id,
@@ -2271,6 +3115,16 @@ export default function App() {
 
   const handleSaveIcdfmisBursary = async (record: IcdfmisBursaryScheduleRecord) => {
     await setDoc(doc(db, 'icdfmis_bursary_schedules', record.id), sanitizeForFirestore(record));
+    const linkedAppId = record.id.replace(/^BUR-/, '');
+    await syncLinkedPipelineFromModule(
+      linkedAppId,
+      'Application',
+      mapBursaryStatusToApplicationStage(record.status),
+      null,
+      null,
+      `Bursary schedule updated to ${record.status} (${record.academicTerm})`,
+      { bursary: record }
+    );
     await logAdminAction(
       'icdfmis_bursary',
       record.id,
@@ -2296,6 +3150,16 @@ export default function App() {
 
   const handleSaveIcdfmisWorkflow = async (record: IcdfmisProcessWorkflowRecord) => {
     await setDoc(doc(db, 'icdfmis_process_workflows', record.id), sanitizeForFirestore(record));
+    const linkedId = (record.referenceId || '').trim() || record.id.replace(/^WFL-/, '');
+    await syncLinkedPipelineFromModule(
+      linkedId,
+      'Auto',
+      mapWorkflowTierToApplicationStage(record.currentTier, record.progressPct),
+      mapWorkflowTierToRequestStage(record.currentTier, record.progressPct),
+      mapWorkflowTierToTenderStage(record.currentTier, record.progressPct),
+      `Governance workflow moved to ${record.currentTier} (${record.progressPct}%)`,
+      { workflow: record, tenderWorkflow: record }
+    );
     await logAdminAction(
       'icdfmis_workflow',
       record.id,
@@ -2376,11 +3240,20 @@ export default function App() {
   const handleSubmitTenderBid = async (
     draft: ContractorBidDraft
   ): Promise<{ ok: boolean; bidId?: string; message: string }> => {
-    const id = generateNextSequentialId('BID-', allTenderBids.map((b) => b.id));
+    const id = generateNextSequentialId('BID-', [
+      ...allTenderBids.map((b) => b.id),
+      ...allProjects.map((p) => p.id.replace(/^PRJ-TND-/, '')),
+      ...dbIcdfmisContracts.map((c) => c.id.replace(/^CTR-/, '')),
+      ...dbIcdfmisAppraisals.map((a) => a.targetId),
+      ...dbIcdfmisWorkflows.map((w) => w.referenceId),
+    ]);
     const today = new Date().toISOString().split('T')[0];
     const initialStage = TENDER_PIPELINE_STAGES[0];
+    const tenderAnn = announcements.find((a) => a.id === draft.tenderId);
     const newBid: ContractorTenderApplication = sanitizeForFirestore({
       ...draft,
+      ...(tenderAnn?.linkedProjectId && !draft.linkedProjectId ? { linkedProjectId: tenderAnn.linkedProjectId } : {}),
+      ...(tenderAnn?.linkedRequestId && !draft.linkedRequestId ? { linkedRequestId: tenderAnn.linkedRequestId } : {}),
       id,
       submittedDate: today,
       status: 'Pending',
@@ -2398,7 +3271,6 @@ export default function App() {
 
     try {
       await setDoc(doc(db, 'tender_applications', id), newBid);
-      const tenderAnn = announcements.find((a) => a.id === draft.tenderId);
       const cascade = buildTenderStageCascade(
         newBid,
         tenderAnn,
@@ -2425,10 +3297,11 @@ export default function App() {
         `${draft.companyName} (Contractor)`,
         { constituency: draft.constituency }
       );
+      const bidRoute = getStageRouteDescriptor('tender', initialStage);
       return {
         ok: true,
         bidId: id,
-        message: `Contractor bid ${id} entered Stage 1 (${initialStage}) and synced with iCDFMIS Procurement Appraisals & Workflow.`,
+        message: `Contractor bid ${id} landed in ${bidRoute.currentTab.label} at Stage 1 (${initialStage}). Next stage following: ${bidRoute.nextStage} (${bidRoute.nextTab?.label} Admins notified).`,
       };
     } catch (err: any) {
       console.error('Failed to submit contractor tender bid:', err);
@@ -2442,7 +3315,8 @@ export default function App() {
   const handleTransitionTenderStage = async (
     id: string,
     targetStage: TenderPipelineStage,
-    note?: string
+    note?: string,
+    reviewEntry?: DepartmentalReviewEntry
   ) => {
     try {
       const snap = await getDoc(doc(db, 'tender_applications', id));
@@ -2451,24 +3325,37 @@ export default function App() {
         : allTenderBids.find((b) => b.id === id) || null;
       if (!baseBid) return;
 
+      const curStage = resolveTenderStage(baseBid);
+      const seqCheck = canTransitionSequentially('tender', curStage, targetStage);
+      if (!seqCheck.allowed) {
+        showToast(seqCheck.reason || 'Sequential procurement evaluation is required.', 'error');
+        return;
+      }
+
       const today = new Date().toISOString().split('T')[0];
-      const actor = currentUser?.name || currentUser?.username || 'CDF Procurement Admin';
+      const actor = reviewEntry?.reviewedBy || currentUser?.name || currentUser?.username || 'CDF Procurement Admin';
       const tenderAnn = announcements.find((a) => a.id === baseBid.tenderId);
       const nextStatus = mapTenderStageToStatus(targetStage);
       const nextHistory = appendStageHistory(
         baseBid.stageHistory,
         targetStage,
         actor,
-        note || `Moved contractor bid to ${targetStage}`,
+        reviewEntry?.remarks || note || `Moved contractor bid to ${targetStage}`,
         today
       );
+      const nextReviews = reviewEntry
+        ? appendDepartmentalReview(baseBid.departmentalReviews, reviewEntry)
+        : baseBid.departmentalReviews;
 
       const provisionalBid: ContractorTenderApplication = {
         ...baseBid,
+        ...(tenderAnn?.linkedProjectId && !baseBid.linkedProjectId ? { linkedProjectId: tenderAnn.linkedProjectId } : {}),
+        ...(tenderAnn?.linkedRequestId && !baseBid.linkedRequestId ? { linkedRequestId: tenderAnn.linkedRequestId } : {}),
         status: nextStatus,
         pipelineStage: targetStage,
         stageUpdatedAt: today,
         stageHistory: nextHistory,
+        ...(nextReviews ? { departmentalReviews: nextReviews } : {}),
       };
       const cascade = buildTenderStageCascade(
         provisionalBid,
@@ -2493,46 +3380,99 @@ export default function App() {
       await setDoc(doc(db, 'tender_applications', id), updatedBid, { merge: true });
       await syncTenderCascadeBatch(cascade);
 
+      // If tender was linked to a citizen Community Request and reaches Award / Mobilization / Delivery, auto-promote that request to Live in Public Registry
+      const linkedReqId = updatedBid.linkedRequestId || tenderAnn?.linkedRequestId;
+      if (
+        linkedReqId &&
+        (targetStage === 'PLGO Approval & Contract Award' ||
+          targetStage === 'Mobilization & IPC Tracking' ||
+          targetStage === 'Active Contract Delivery')
+      ) {
+        const linkedReq = allRequests.find((r) => r.id === linkedReqId);
+        if (linkedReq && resolveRequestStage(linkedReq) !== 'Live in Public Registry') {
+          const promotedProjId =
+            updatedBid.linkedProjectId ||
+            cascade.updatedProject?.id ||
+            linkedReq.linkedProjectId ||
+            buildPromotedProjectId(linkedReq.id);
+          const updatedReq: ProjectRequest = sanitizeForFirestore({
+            ...linkedReq,
+            status: 'Approved',
+            pipelineStage: 'Live in Public Registry',
+            linkedProjectId: promotedProjId,
+            stageUpdatedAt: today,
+            stageHistory: appendStageHistory(
+              linkedReq.stageHistory,
+              'Live in Public Registry',
+              actor,
+              `Linked tender awarded to ${updatedBid.companyName} (${updatedBid.id}) — auto-published to Projects & Constituencies`,
+              today
+            ),
+          });
+          await setDoc(doc(db, 'requests', linkedReq.id), updatedReq, { merge: true });
+          const reqCascade = buildRequestStageCascade(
+            updatedReq,
+            dbConstituencies,
+            undefined,
+            cascade.updatedProject || allProjectsRef.current.find((p) => p.id === promotedProjId),
+            actor,
+            today
+          );
+          await syncCascadeBatch(reqCascade);
+        }
+      }
+
+      const notice = buildStageNotificationSummary({
+        kind: 'tender',
+        refId: id,
+        itemTitle: updatedBid.companyName,
+        targetStage,
+      });
+
       await logAdminAction(
         'update_tender_bid',
         id,
         updatedBid.companyName,
-        targetStage === 'Active Contract Delivery'
-          ? `Activated contract delivery for ${updatedBid.companyName} (${id}) — synced Supplier, Contract/IPC, Voucher & Projects registry`
-          : `Moved contractor bid ${id} (${updatedBid.companyName}) to stage "${targetStage}"`,
+        notice.auditDescription,
         undefined,
         { constituency: updatedBid.constituency }
       );
-      showToast(
-        targetStage === 'Active Contract Delivery'
-          ? `${updatedBid.companyName} contract activated across Projects, Contracts & Scorecards!`
-          : `${updatedBid.companyName} moved to Stage: ${targetStage}`,
-        'success'
-      );
+      showToast(notice.toastMessage, 'success');
 
-      if (baseBid.status !== nextStatus && (nextStatus === 'Awarded' || nextStatus === 'Rejected')) {
-        const decisionStatus = nextStatus === 'Awarded' ? 'Approved' : 'Rejected';
-        if (updatedBid.email?.trim()) {
-          sendDecisionEmail({
-            toEmail: updatedBid.email.trim(),
-            toName: updatedBid.contactPerson || updatedBid.companyName,
-            refId: id,
-            itemLabel: `Tender Bid: ${updatedBid.tenderTitle}`,
-            status: decisionStatus,
-            kind: 'application',
-            category: 'Contractor Tender',
-          }).catch((e) => console.warn('Tender email notice error:', e));
-        }
-        if (updatedBid.phone?.trim()) {
-          sendDecisionSms({
-            toPhone: updatedBid.phone.trim(),
-            toName: updatedBid.contactPerson || updatedBid.companyName,
-            refId: id,
-            itemLabel: updatedBid.tenderTitle,
-            status: decisionStatus,
-            kind: 'application',
-          });
-        }
+      const decisionStatus: 'Approved' | 'Rejected' | 'Under Review' =
+        nextStatus === 'Awarded'
+          ? 'Approved'
+          : nextStatus === 'Rejected'
+            ? 'Rejected'
+            : 'Under Review';
+
+      if (updatedBid.email?.trim()) {
+        sendDecisionEmail({
+          toEmail: updatedBid.email.trim(),
+          toName: updatedBid.contactPerson || updatedBid.companyName,
+          refId: id,
+          itemLabel: `Tender Bid: ${updatedBid.tenderTitle}`,
+          status: decisionStatus,
+          kind: 'application',
+          category: 'Contractor Tender',
+          pipelineStage: notice.route.stage,
+          nextStage: notice.route.nextStage,
+          nextAdminTab: notice.route.nextTab?.label || null,
+          isFundingLanded: notice.route.isFundingReleasedExact || notice.route.isFundingLanded,
+        }).catch((e) => console.warn('Tender email notice error:', e));
+      }
+      if (updatedBid.phone?.trim()) {
+        sendDecisionSms({
+          toPhone: updatedBid.phone.trim(),
+          toName: updatedBid.contactPerson || updatedBid.companyName,
+          refId: id,
+          itemLabel: updatedBid.tenderTitle,
+          status: decisionStatus,
+          kind: 'application',
+          pipelineStage: notice.route.stage,
+          nextStage: notice.route.nextStage,
+          isFundingLanded: notice.route.isFundingReleasedExact || notice.route.isFundingLanded,
+        });
       }
     } catch (err) {
       console.error(err);
@@ -2543,7 +3483,13 @@ export default function App() {
   const handleDeleteTenderBid = async (id: string) => {
     try {
       const existing = allTenderBids.find((b) => b.id === id);
-      await deleteDoc(doc(db, 'tender_applications', id));
+      const batch = writeBatch(db);
+      batch.delete(doc(db, 'tender_applications', id));
+      batch.delete(doc(db, 'icdfmis_appraisals', `APR-${id}`));
+      batch.delete(doc(db, 'icdfmis_process_workflows', `WFL-${id}`));
+      batch.delete(doc(db, 'icdfmis_requisitions', `REQ-TND-${id}`));
+      batch.delete(doc(db, 'icdfmis_vouchers', `PV-TND-${id}`));
+      await batch.commit();
       await logAdminAction(
         'delete_tender_bid',
         id,
@@ -2563,7 +3509,8 @@ export default function App() {
   const handleTransitionApplicationStage = async (
     id: string,
     targetStage: SupportPipelineStage,
-    note?: string
+    note?: string,
+    reviewEntry?: DepartmentalReviewEntry
   ) => {
     try {
       const snap = await getDoc(doc(db, 'applications', id));
@@ -2572,22 +3519,33 @@ export default function App() {
         : allApplications.find((a) => a.id === id) || null;
       if (!baseApp) return;
 
+      const curStage = resolveApplicationStage(baseApp);
+      const seqCheck = canTransitionSequentially('application', curStage, targetStage);
+      if (!seqCheck.allowed) {
+        showToast(seqCheck.reason || 'Sequential departmental verification is required.', 'error');
+        return;
+      }
+
       const today = new Date().toISOString().split('T')[0];
-      const actor = currentUser?.name || currentUser?.username || 'CDF Admin';
+      const actor = reviewEntry?.reviewedBy || currentUser?.name || currentUser?.username || 'CDF Admin';
       const nextStatus = mapApplicationStageToStatus(targetStage);
       const nextHistory = appendStageHistory(
         baseApp.stageHistory,
         targetStage,
         actor,
-        note || `Transitioned to ${targetStage}`,
+        reviewEntry?.remarks || note || `Transitioned to ${targetStage}`,
         today
       );
+      const nextReviews = reviewEntry
+        ? appendDepartmentalReview(baseApp.departmentalReviews, reviewEntry)
+        : baseApp.departmentalReviews;
       const updatedApp: Application = sanitizeForFirestore({
         ...baseApp,
         status: nextStatus,
         pipelineStage: targetStage,
         stageUpdatedAt: today,
         stageHistory: nextHistory,
+        ...(nextReviews ? { departmentalReviews: nextReviews } : {}),
       });
 
       await setDoc(doc(db, 'applications', id), updatedApp, { merge: true });
@@ -2601,40 +3559,53 @@ export default function App() {
         setSelectedApplication(updatedApp);
       }
 
+      const notice = buildStageNotificationSummary({
+        kind: 'application',
+        refId: id,
+        itemTitle: updatedApp.applicantName,
+        targetStage,
+        appCategory: updatedApp.category,
+      });
+
       await logAdminAction(
         'update_application',
         id,
         updatedApp.applicantName,
-        `Moved ${updatedApp.category} (${id}) to stage "${targetStage}" (${nextStatus})`,
+        notice.auditDescription,
         undefined,
         { constituency: updatedApp.constituency }
       );
-      showToast(`${updatedApp.applicantName} moved to Stage: ${targetStage}`, 'success');
+      showToast(notice.toastMessage, 'success');
 
-      if (baseApp.status !== nextStatus && (nextStatus === 'Approved' || nextStatus === 'Rejected' || nextStatus === 'Under Review')) {
-        const toEmail = updatedApp.email?.trim();
-        if (toEmail) {
-          sendDecisionEmail({
-            toEmail,
-            toName: updatedApp.applicantName,
-            refId: id,
-            itemLabel: updatedApp.purpose || updatedApp.category || 'Application',
-            status: nextStatus,
-            kind: 'application',
-            category: updatedApp.category,
-          }).catch((e) => console.warn('Decision email error:', e));
-        }
-        const toPhone = updatedApp.contact?.trim();
-        if (toPhone) {
-          sendDecisionSms({
-            toPhone,
-            toName: updatedApp.applicantName,
-            refId: id,
-            itemLabel: updatedApp.purpose || updatedApp.category || 'Application',
-            status: nextStatus,
-            kind: 'application',
-          });
-        }
+      const toEmail = updatedApp.email?.trim();
+      if (toEmail) {
+        sendDecisionEmail({
+          toEmail,
+          toName: updatedApp.applicantName,
+          refId: id,
+          itemLabel: updatedApp.purpose || updatedApp.category || 'Application',
+          status: nextStatus,
+          kind: 'application',
+          category: updatedApp.category,
+          pipelineStage: notice.route.stage,
+          nextStage: notice.route.nextStage,
+          nextAdminTab: notice.route.nextTab?.label || null,
+          isFundingLanded: notice.route.isFundingReleasedExact || notice.route.isFundingLanded,
+        }).catch((e) => console.warn('Decision email error:', e));
+      }
+      const toPhone = updatedApp.contact?.trim();
+      if (toPhone) {
+        sendDecisionSms({
+          toPhone,
+          toName: updatedApp.applicantName,
+          refId: id,
+          itemLabel: updatedApp.purpose || updatedApp.category || 'Application',
+          status: nextStatus,
+          kind: 'application',
+          pipelineStage: notice.route.stage,
+          nextStage: notice.route.nextStage,
+          isFundingLanded: notice.route.isFundingReleasedExact || notice.route.isFundingLanded,
+        });
       }
     } catch (err) {
       console.error(err);
@@ -2642,17 +3613,201 @@ export default function App() {
     }
   };
 
-  // Admin Actions for Applications (legacy status buttons routed cleanly through the systematic pipeline)
-  const handleUpdateApplicationStatus = async (id: string, nextStatus: 'Pending' | 'Approved' | 'Rejected' | 'Under Review') => {
-    const targetStage: SupportPipelineStage =
-      nextStatus === 'Rejected'
-        ? 'Rejected / Deferred'
-        : nextStatus === 'Approved'
-          ? 'Funding Released'
-          : nextStatus === 'Under Review'
+  // Intake Email Decision for Empowerment / Bursary / Agricultural Support Applications
+  // Approved applications start at Stage 2 in their designated department (never skipping straight to Funding Released).
+  const handleUpdateApplicationStatus = async (
+    id: string,
+    nextStatus: 'Pending' | 'Approved' | 'Rejected' | 'Under Review',
+    adminNote?: string
+  ) => {
+    setAppEmailBusyId(id);
+    try {
+      const snap = await getDoc(doc(db, 'applications', id));
+      const baseApp = snap.exists()
+        ? (snap.data() as Application)
+        : allApplications.find((a) => a.id === id) || null;
+      if (!baseApp) return;
+
+      const today = new Date().toISOString().split('T')[0];
+      const actor = currentUser?.name || currentUser?.username || 'CDF Intake Desk';
+      const trimmedNote = adminNote?.trim();
+      const targetStage: SupportPipelineStage =
+        nextStatus === 'Rejected'
+          ? 'Rejected / Deferred'
+          : nextStatus === 'Approved' || nextStatus === 'Under Review'
             ? 'CDFC & PLGO Approval'
             : 'Intake & WDC Screening';
-    await handleTransitionApplicationStage(id, targetStage);
+
+      const notice = buildStageNotificationSummary({
+        kind: 'application',
+        refId: id,
+        itemTitle: baseApp.applicantName,
+        targetStage,
+        appCategory: baseApp.category,
+      });
+
+      const historyNote =
+        nextStatus === 'Approved'
+          ? `Intake decision: Approved & routed to ${notice.route.currentTab.label}${trimmedNote ? ` — Note: ${trimmedNote}` : ''}`
+          : nextStatus === 'Rejected'
+            ? `Intake decision: Rejected${trimmedNote ? ` — Note: ${trimmedNote}` : ''}`
+            : `Intake status updated to ${nextStatus}${trimmedNote ? ` — Note: ${trimmedNote}` : ''}`;
+
+      const updatedApp: Application = sanitizeForFirestore({
+        ...baseApp,
+        status: nextStatus,
+        pipelineStage: targetStage,
+        stageUpdatedAt: today,
+        stageHistory: appendStageHistory(baseApp.stageHistory, targetStage, actor, historyNote, today),
+        ...(trimmedNote ? { adminDecisionNote: trimmedNote } : {}),
+      });
+
+      await setDoc(doc(db, 'applications', id), updatedApp, { merge: true });
+      const existingTracker = dbIcdfmisSupportTrackers.find(
+        (t) => t.sourceKind === 'Application' && t.sourceId === id
+      );
+      const cascade = buildApplicationStageCascade(updatedApp, dbConstituencies, existingTracker, actor, today);
+      await syncCascadeBatch(cascade);
+
+      const toEmail = updatedApp.email?.trim();
+      let emailStatus: Application['decisionEmailStatus'] = 'No Email';
+      if (toEmail) {
+        const sent = await sendDecisionEmail({
+          toEmail,
+          toName: updatedApp.applicantName,
+          refId: id,
+          itemLabel: updatedApp.purpose || updatedApp.category || 'Application',
+          status: nextStatus,
+          kind: 'application',
+          category: updatedApp.category,
+          pipelineStage: notice.route.stage,
+          nextStage: notice.route.nextStage,
+          nextAdminTab: nextStatus === 'Rejected' ? null : notice.route.currentTab.label,
+          isFundingLanded: false,
+          adminNote: trimmedNote || updatedApp.adminDecisionNote,
+          isIntakeDecision: true,
+        });
+        emailStatus = sent ? 'Sent' : 'Failed';
+      }
+
+      const emailSentAt = new Date().toISOString();
+      const finalApp: Application = sanitizeForFirestore({
+        ...updatedApp,
+        decisionEmailStatus: emailStatus,
+        decisionEmailSentAt: emailSentAt,
+      });
+      await setDoc(
+        doc(db, 'applications', id),
+        { decisionEmailStatus: emailStatus, decisionEmailSentAt: emailSentAt },
+        { merge: true }
+      );
+
+      if (selectedApplication?.id === id) {
+        setSelectedApplication(finalApp);
+      }
+
+      const toPhone = updatedApp.contact?.trim();
+      if (toPhone) {
+        sendDecisionSms({
+          toPhone,
+          toName: updatedApp.applicantName,
+          refId: id,
+          itemLabel: updatedApp.purpose || updatedApp.category || 'Application',
+          status: nextStatus,
+          kind: 'application',
+          pipelineStage: notice.route.stage,
+          nextStage: notice.route.nextStage,
+          isFundingLanded: false,
+        });
+      }
+
+      await logAdminAction(
+        'update_application',
+        id,
+        updatedApp.applicantName,
+        `Intake decision "${nextStatus}" emailed (${emailStatus})${nextStatus === 'Approved' ? ` and forwarded to ${notice.route.currentTab.label}` : ''}`,
+        undefined,
+        { constituency: updatedApp.constituency }
+      );
+
+      if (emailStatus === 'Sent') {
+        showToast(
+          nextStatus === 'Rejected'
+            ? `Rejection email sent to ${toEmail}.`
+            : `Approved & emailed ${toEmail} — forwarded to ${notice.route.currentTab.label} (${targetStage}).`,
+          'success'
+        );
+      } else if (emailStatus === 'Failed') {
+        showToast(
+          `Saved ${nextStatus} & routed to ${notice.route.currentTab.label}, but EmailJS delivery to ${toEmail} failed.`,
+          'error'
+        );
+      } else {
+        showToast(
+          `Saved ${nextStatus} (no email on file) — ${nextStatus === 'Rejected' ? 'closed at intake' : `forwarded to ${notice.route.currentTab.label}`}.`,
+          'info'
+        );
+      }
+    } catch (err) {
+      console.error(err);
+      handleFirestoreError(err, OperationType.UPDATE, `applications/${id}`);
+    } finally {
+      setAppEmailBusyId(null);
+    }
+  };
+
+  const handleResendApplicationEmail = async (app: Application, overrideNote?: string) => {
+    const toEmail = app.email?.trim();
+    if (!toEmail) {
+      showToast('This applicant has no email address on file.', 'error');
+      return;
+    }
+    setAppEmailBusyId(app.id);
+    try {
+      const stage = resolveApplicationStage(app);
+      const route = getStageRouteDescriptor('application', stage, app.category);
+      const note = overrideNote?.trim() || app.adminDecisionNote;
+      const sent = await sendDecisionEmail({
+        toEmail,
+        toName: app.applicantName,
+        refId: app.id,
+        itemLabel: app.purpose || app.category || 'Application',
+        status: app.status,
+        kind: 'application',
+        category: app.category,
+        pipelineStage: route.stage,
+        nextStage: route.nextStage,
+        nextAdminTab: app.status === 'Rejected' ? null : route.currentTab.label,
+        isFundingLanded: false,
+        adminNote: note,
+        isIntakeDecision: true,
+      });
+      const emailStatus: Application['decisionEmailStatus'] = sent ? 'Sent' : 'Failed';
+      const emailSentAt = new Date().toISOString();
+      await setDoc(
+        doc(db, 'applications', app.id),
+        sanitizeForFirestore({
+          decisionEmailStatus: emailStatus,
+          decisionEmailSentAt: emailSentAt,
+          ...(note ? { adminDecisionNote: note } : {}),
+        }),
+        { merge: true }
+      );
+      if (selectedApplication?.id === app.id) {
+        setSelectedApplication({
+          ...selectedApplication,
+          decisionEmailStatus: emailStatus,
+          decisionEmailSentAt: emailSentAt,
+          ...(note ? { adminDecisionNote: note } : {}),
+        });
+      }
+      showToast(
+        sent ? `Decision email re-sent to ${toEmail}.` : `Email delivery to ${toEmail} failed.`,
+        sent ? 'success' : 'error'
+      );
+    } finally {
+      setAppEmailBusyId(null);
+    }
   };
 
   // AI assistant multi-turn grounded Chat trigger
@@ -2677,6 +3832,12 @@ export default function App() {
     };
 
     try {
+      if (!(await checkGeminiConfigured(API_BASE_URL))) {
+        setChatApiNotice('Gemini API key not configured on server. Answered directly from verified live registry.');
+        const verifiedReply = answerChatDeterministically(userMsg.text, activeScope);
+        setChatMessages((prev) => [...prev, { role: 'assistant', text: verifiedReply }]);
+        return;
+      }
       const compactContext = buildCompactAiContext(activeScope);
       const analyticsSnapshot = buildGroundedAiAnalyticsPayload(activeScope);
       const response = await fetch(`${API_BASE_URL}/api/gemini/chat`, {
@@ -2733,6 +3894,11 @@ export default function App() {
       ) || null;
 
     try {
+      if (!(await checkGeminiConfigured(API_BASE_URL))) {
+        setAiAppNotice('Gemini API key not configured on server; showing verified deterministic registry appraisal.');
+        setAiAppAnalysis(evaluateApplicationDeterministic(app, applications, scopedConstituencies));
+        return;
+      }
       const response = await fetch(`${API_BASE_URL}/api/gemini/app-analysis`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -2784,6 +3950,11 @@ export default function App() {
       ) || null;
 
     try {
+      if (!(await checkGeminiConfigured(API_BASE_URL))) {
+        setAiReqNotice('Gemini API key not configured on server; showing deterministic CDF Act appraisal.');
+        setAiReqAnalysis(evaluateRequestDeterministic(reqItem, projects, scopedConstituencies));
+        return;
+      }
       const response = await fetch(`${API_BASE_URL}/api/gemini/request-analysis`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -2828,6 +3999,16 @@ export default function App() {
     const deterministicFindings = runDeterministicAnomalyScan(activeScope);
 
     try {
+      if (!(await checkGeminiConfigured(API_BASE_URL))) {
+        setAiAnomaliesNotice('Gemini API key not configured on server; showing verified deterministic forensic scan results.');
+        setAiAnomalyItems(deterministicFindings);
+        setAiAnomalies(
+          deterministicFindings.length > 0
+            ? `Verified registry forensic scan detected ${deterministicFindings.length} priority flag(s) across ${dashboardSummary.projectsCount} projects, ${dashboardSummary.reportsCount} reports, and ${dashboardSummary.applicationsCount} applications.`
+            : 'Verified registry forensic scan completed with 0 high-risk anomalies.'
+        );
+        return;
+      }
       const compact = buildCompactAiContext(activeScope);
       const response = await fetch(`${API_BASE_URL}/api/gemini/anomaly-detection`, {
         method: 'POST',
@@ -2875,16 +4056,9 @@ export default function App() {
   const handleUpdateProjectStatus = async (id: string, nextStatus: 'planned' | 'ongoing' | 'stalled' | 'complete', _nextPct: number) => {
     const proj = allProjects.find(p => p.id === id) || projects.find(p => p.id === id);
     if (!proj) return;
-    const synced = buildSyncedProjectPayload({ ...proj, status: nextStatus });
+    const synced = sanitizeForFirestore(buildSyncedProjectPayload({ ...proj, status: nextStatus }));
     try {
-      await updateDoc(doc(db, 'projects', id), {
-        status: synced.status,
-        pct: synced.pct,
-        spent: synced.spent,
-        remaining: synced.remaining,
-        transparencyPct: synced.transparencyPct,
-        lastUpdated: synced.lastUpdated,
-      });
+      await setDoc(doc(db, 'projects', id), synced, { merge: true });
       delete dirtyProjIdsRef.current[id];
       await logAdminAction(
         'update_project',
@@ -3239,7 +4413,8 @@ export default function App() {
   const handleTransitionRequestStage = async (
     id: string,
     targetStage: ProjectPipelineStage,
-    note?: string
+    note?: string,
+    reviewEntry?: DepartmentalReviewEntry
   ) => {
     try {
       const snap = await getDoc(doc(db, 'requests', id));
@@ -3248,16 +4423,26 @@ export default function App() {
         : allRequests.find((r) => r.id === id) || null;
       if (!baseReq) return;
 
+      const curStage = resolveRequestStage(baseReq);
+      const seqCheck = canTransitionSequentially('request', curStage, targetStage);
+      if (!seqCheck.allowed) {
+        showToast(seqCheck.reason || 'Sequential departmental verification is required.', 'error');
+        return;
+      }
+
       const today = new Date().toISOString().split('T')[0];
-      const actor = currentUser?.name || currentUser?.username || 'CDF Admin';
+      const actor = reviewEntry?.reviewedBy || currentUser?.name || currentUser?.username || 'CDF Admin';
       const nextStatus = mapRequestStageToStatus(targetStage);
       const nextHistory = appendStageHistory(
         baseReq.stageHistory,
         targetStage,
         actor,
-        note || `Transitioned to ${targetStage}`,
+        reviewEntry?.remarks || note || `Transitioned to ${targetStage}`,
         today
       );
+      const nextReviews = reviewEntry
+        ? appendDepartmentalReview(baseReq.departmentalReviews, reviewEntry)
+        : baseReq.departmentalReviews;
       const linkedProjectId =
         targetStage === 'Live in Public Registry'
           ? baseReq.linkedProjectId || buildPromotedProjectId(baseReq.id)
@@ -3269,6 +4454,7 @@ export default function App() {
         pipelineStage: targetStage,
         stageUpdatedAt: today,
         stageHistory: nextHistory,
+        ...(nextReviews ? { departmentalReviews: nextReviews } : {}),
         ...(linkedProjectId ? { linkedProjectId } : {}),
       });
 
@@ -3294,47 +4480,52 @@ export default function App() {
         setSelectedRequest(updatedReq);
       }
 
+      const notice = buildStageNotificationSummary({
+        kind: 'request',
+        refId: id,
+        itemTitle: updatedReq.name,
+        targetStage,
+      });
+
       await logAdminAction(
         'update_request',
         id,
         updatedReq.name,
-        targetStage === 'Live in Public Registry'
-          ? `Passed all stages for "${updatedReq.name}" — auto-published to Projects & ${updatedReq.constituency} Constituency tabs (${cascade.promotedProject?.id || linkedProjectId})`
-          : `Moved project request "${updatedReq.name}" to stage "${targetStage}"`,
+        notice.auditDescription,
         undefined,
         { constituency: updatedReq.constituency }
       );
 
-      showToast(
-        targetStage === 'Live in Public Registry'
-          ? `"${updatedReq.name}" passed all stages and landed live in Projects & ${updatedReq.constituency} Constituency tabs!`
-          : `"${updatedReq.name}" moved to Stage: ${targetStage}`,
-        'success'
-      );
+      showToast(notice.toastMessage, 'success');
 
-      if (baseReq.status !== nextStatus && (nextStatus === 'Approved' || nextStatus === 'Rejected' || nextStatus === 'Under Review')) {
-        const toEmail = updatedReq.submitterEmail?.trim();
-        if (toEmail) {
-          sendDecisionEmail({
-            toEmail,
-            toName: updatedReq.submitterName || 'Citizen',
-            refId: id,
-            itemLabel: updatedReq.name,
-            status: nextStatus,
-            kind: 'request',
-          }).catch((e) => console.warn('Request decision email error:', e));
-        }
-        const toPhone = updatedReq.submitterContact?.trim();
-        if (toPhone && toPhone.toLowerCase() !== 'not provided') {
-          sendDecisionSms({
-            toPhone,
-            toName: updatedReq.submitterName || 'Citizen',
-            refId: id,
-            itemLabel: updatedReq.name,
-            status: nextStatus,
-            kind: 'request',
-          });
-        }
+      const toEmail = updatedReq.submitterEmail?.trim();
+      if (toEmail) {
+        sendDecisionEmail({
+          toEmail,
+          toName: updatedReq.submitterName || 'Citizen',
+          refId: id,
+          itemLabel: updatedReq.name,
+          status: nextStatus,
+          kind: 'request',
+          pipelineStage: notice.route.stage,
+          nextStage: notice.route.nextStage,
+          nextAdminTab: notice.route.nextTab?.label || null,
+          isFundingLanded: notice.route.isFundingReleasedExact || notice.route.isFundingLanded,
+        }).catch((e) => console.warn('Request decision email error:', e));
+      }
+      const toPhone = updatedReq.submitterContact?.trim();
+      if (toPhone && toPhone.toLowerCase() !== 'not provided') {
+        sendDecisionSms({
+          toPhone,
+          toName: updatedReq.submitterName || 'Citizen',
+          refId: id,
+          itemLabel: updatedReq.name,
+          status: nextStatus,
+          kind: 'request',
+          pipelineStage: notice.route.stage,
+          nextStage: notice.route.nextStage,
+          isFundingLanded: notice.route.isFundingReleasedExact || notice.route.isFundingLanded,
+        });
       }
     } catch (err) {
       console.error(err);
@@ -3342,14 +4533,205 @@ export default function App() {
     }
   };
 
-  const handleUpdateReqStatus = async (id: string, status: 'Approved' | 'Rejected' | 'Under Review') => {
-    const targetStage: ProjectPipelineStage =
-      status === 'Rejected'
-        ? 'Rejected / Deferred'
-        : status === 'Approved'
-          ? 'PLGO Ratification & Procurement'
-          : 'CDFC & Field Approval';
-    await handleTransitionRequestStage(id, targetStage);
+  // Intake Email Decision for Citizen Project Requests:
+  // Requests tab communicates Approved / Under Review / Rejected via email; approved requests start in WDC & Appraisals (Stage 2).
+  const handleUpdateReqStatus = async (
+    id: string,
+    status: 'Approved' | 'Rejected' | 'Under Review',
+    adminNote?: string
+  ) => {
+    setReqEmailBusyId(id);
+    try {
+      const snap = await getDoc(doc(db, 'requests', id));
+      const baseReq = snap.exists()
+        ? (snap.data() as ProjectRequest)
+        : allRequests.find((r) => r.id === id) || null;
+      if (!baseReq) return;
+
+      const today = new Date().toISOString().split('T')[0];
+      const actor = currentUser?.name || currentUser?.username || 'CDF Requests Desk';
+      const trimmedNote = adminNote?.trim();
+      const targetStage: ProjectPipelineStage =
+        status === 'Rejected' ? 'Rejected / Deferred' : 'CDFC & Field Approval';
+
+      const notice = buildStageNotificationSummary({
+        kind: 'request',
+        refId: id,
+        itemTitle: baseReq.name,
+        targetStage,
+      });
+
+      const historyNote =
+        status === 'Approved'
+          ? `Intake email decision: Approved — forwarded to ${notice.route.currentTab.label}${trimmedNote ? ` (${trimmedNote})` : ''}`
+          : status === 'Rejected'
+            ? `Intake email decision: Rejected${trimmedNote ? ` (${trimmedNote})` : ''}`
+            : `Intake email decision: Under Review — queued in ${notice.route.currentTab.label}${trimmedNote ? ` (${trimmedNote})` : ''}`;
+
+      const updatedReq: ProjectRequest = sanitizeForFirestore({
+        ...baseReq,
+        status,
+        pipelineStage: targetStage,
+        stageUpdatedAt: today,
+        stageHistory: appendStageHistory(baseReq.stageHistory, targetStage, actor, historyNote, today),
+        ...(trimmedNote ? { adminDecisionNote: trimmedNote } : {}),
+      });
+
+      await setDoc(doc(db, 'requests', id), updatedReq, { merge: true });
+
+      const existingTracker = dbIcdfmisSupportTrackers.find(
+        (t) => t.sourceKind === 'Request' && t.sourceId === id
+      );
+      const existingProj = allProjectsRef.current.find(
+        (p) => p.id === buildPromotedProjectId(id) || p.sourceRequestId === id
+      );
+      const cascade = buildRequestStageCascade(
+        updatedReq,
+        dbConstituencies,
+        existingTracker,
+        existingProj,
+        actor,
+        today
+      );
+      await syncCascadeBatch(cascade);
+
+      const toEmail = updatedReq.submitterEmail?.trim();
+      let emailStatus: ProjectRequest['decisionEmailStatus'] = 'No Email';
+      if (toEmail) {
+        const sent = await sendDecisionEmail({
+          toEmail,
+          toName: updatedReq.submitterName || 'Citizen',
+          refId: id,
+          itemLabel: updatedReq.name,
+          status,
+          kind: 'request',
+          pipelineStage: notice.route.stage,
+          nextStage: notice.route.nextStage,
+          nextAdminTab: status === 'Rejected' ? null : notice.route.currentTab.label,
+          isFundingLanded: false,
+          adminNote: trimmedNote || updatedReq.adminDecisionNote,
+          isIntakeDecision: true,
+        });
+        emailStatus = sent ? 'Sent' : 'Failed';
+      }
+
+      const emailSentAt = new Date().toISOString();
+      const finalReq: ProjectRequest = sanitizeForFirestore({
+        ...updatedReq,
+        decisionEmailStatus: emailStatus,
+        decisionEmailSentAt: emailSentAt,
+      });
+      await setDoc(
+        doc(db, 'requests', id),
+        { decisionEmailStatus: emailStatus, decisionEmailSentAt: emailSentAt },
+        { merge: true }
+      );
+
+      if (selectedRequest?.id === id) {
+        setSelectedRequest(finalReq);
+      }
+
+      const toPhone = updatedReq.submitterContact?.trim();
+      if (toPhone && toPhone.toLowerCase() !== 'not provided') {
+        sendDecisionSms({
+          toPhone,
+          toName: updatedReq.submitterName || 'Citizen',
+          refId: id,
+          itemLabel: updatedReq.name,
+          status,
+          kind: 'request',
+          pipelineStage: notice.route.stage,
+          nextStage: notice.route.nextStage,
+          isFundingLanded: false,
+        });
+      }
+
+      await logAdminAction(
+        'update_request',
+        id,
+        updatedReq.name,
+        `Request decision "${status}" emailed (${emailStatus})${status === 'Rejected' ? '' : ` & handed off to ${notice.route.currentTab.label}`}`,
+        undefined,
+        { constituency: updatedReq.constituency }
+      );
+
+      if (emailStatus === 'Sent') {
+        showToast(
+          status === 'Rejected'
+            ? `Rejection email sent to ${toEmail}.`
+            : `${status} email sent to ${toEmail} — handed off to ${notice.route.currentTab.label}.`,
+          'success'
+        );
+      } else if (emailStatus === 'Failed') {
+        showToast(
+          `Saved "${status}" & queued in ${notice.route.currentTab.label}, but EmailJS delivery to ${toEmail} failed.`,
+          'error'
+        );
+      } else {
+        showToast(
+          `Saved "${status}" (no email on file) — ${status === 'Rejected' ? 'closed at intake' : `handed off to ${notice.route.currentTab.label}`}.`,
+          'info'
+        );
+      }
+    } catch (err) {
+      console.error(err);
+      handleFirestoreError(err, OperationType.UPDATE, `requests/${id}`);
+    } finally {
+      setReqEmailBusyId(null);
+    }
+  };
+
+  const handleResendRequestEmail = async (req: ProjectRequest, overrideNote?: string) => {
+    const toEmail = req.submitterEmail?.trim();
+    if (!toEmail) {
+      showToast('This submitter did not provide an email address.', 'error');
+      return;
+    }
+    setReqEmailBusyId(req.id);
+    try {
+      const stage = resolveRequestStage(req);
+      const route = getStageRouteDescriptor('request', stage);
+      const note = overrideNote?.trim() || req.adminDecisionNote;
+      const sent = await sendDecisionEmail({
+        toEmail,
+        toName: req.submitterName || 'Citizen',
+        refId: req.id,
+        itemLabel: req.name,
+        status: req.status,
+        kind: 'request',
+        pipelineStage: route.stage,
+        nextStage: route.nextStage,
+        nextAdminTab: req.status === 'Rejected' ? null : route.currentTab.label,
+        isFundingLanded: false,
+        adminNote: note,
+        isIntakeDecision: true,
+      });
+      const emailStatus: ProjectRequest['decisionEmailStatus'] = sent ? 'Sent' : 'Failed';
+      const emailSentAt = new Date().toISOString();
+      await setDoc(
+        doc(db, 'requests', req.id),
+        sanitizeForFirestore({
+          decisionEmailStatus: emailStatus,
+          decisionEmailSentAt: emailSentAt,
+          ...(note ? { adminDecisionNote: note } : {}),
+        }),
+        { merge: true }
+      );
+      if (selectedRequest?.id === req.id) {
+        setSelectedRequest({
+          ...selectedRequest,
+          decisionEmailStatus: emailStatus,
+          decisionEmailSentAt: emailSentAt,
+          ...(note ? { adminDecisionNote: note } : {}),
+        });
+      }
+      showToast(
+        sent ? `Decision email re-sent to ${toEmail}.` : `Email delivery to ${toEmail} failed.`,
+        sent ? 'success' : 'error'
+      );
+    } finally {
+      setReqEmailBusyId(null);
+    }
   };
 
   const handleUpdateReportStatus = async (id: string, status: Report['status']) => {
@@ -3391,8 +4773,16 @@ export default function App() {
 
   const handleDeleteRequest = async (id: string) => {
     try {
-      await deleteDoc(doc(db, 'requests', id));
-      logAdminAction('delete_request', id, id, `Deleted community request ${id}`, undefined, { constituency: allRequests.find(r => r.id === id)?.constituency || '' });
+      const existingReq = allRequests.find((r) => r.id === id);
+      const batch = writeBatch(db);
+      batch.delete(doc(db, 'requests', id));
+      batch.delete(doc(db, 'icdfmis_appraisals', `APR-${id}`));
+      batch.delete(doc(db, 'icdfmis_process_workflows', `WFL-${id}`));
+      batch.delete(doc(db, 'icdfmis_support_trackers', `TRK-${id}`));
+      batch.delete(doc(db, 'icdfmis_requisitions', `REQ-PRJ-${id}`));
+      batch.delete(doc(db, 'icdfmis_vouchers', `PV-${id}`));
+      await batch.commit();
+      logAdminAction('delete_request', id, id, `Deleted community request ${id}`, undefined, { constituency: existingReq?.constituency || '' });
       if (selectedRequest?.id === id) { setSelectedRequest(null); setReqReviewOpen(false); }
     } catch (err) {
       console.error(err);
@@ -3402,8 +4792,17 @@ export default function App() {
 
   const handleDeleteApplication = async (id: string) => {
     try {
-      await deleteDoc(doc(db, 'applications', id));
-      logAdminAction('delete_application', id, id, `Deleted application ${id}`, undefined, { constituency: allApplications.find(a => a.id === id)?.constituency || '' });
+      const existingApp = allApplications.find((a) => a.id === id);
+      const batch = writeBatch(db);
+      batch.delete(doc(db, 'applications', id));
+      batch.delete(doc(db, 'icdfmis_appraisals', `APR-${id}`));
+      batch.delete(doc(db, 'icdfmis_process_workflows', `WFL-${id}`));
+      batch.delete(doc(db, 'icdfmis_support_trackers', `TRK-${id}`));
+      batch.delete(doc(db, 'icdfmis_requisitions', `REQ-SEP-${id}`));
+      batch.delete(doc(db, 'icdfmis_bursary_schedules', `BUR-${id}`));
+      batch.delete(doc(db, 'icdfmis_vouchers', `PV-${id}`));
+      await batch.commit();
+      logAdminAction('delete_application', id, id, `Deleted application ${id}`, undefined, { constituency: existingApp?.constituency || '' });
       if (selectedApplication?.id === id) setSelectedApplication(null);
     } catch (err) {
       console.error(err);
@@ -3488,6 +4887,217 @@ export default function App() {
     () => compileFlaggedProjectsAudit(projects, flaggedProjectIds, dbConstituencies, reports),
     [projects, flaggedProjectIds, dbConstituencies, reports]
   );
+
+  // Per-Admin-Tab incoming stage queues & stage handoff dispatcher
+  const adminTabIncoming = useMemo(
+    () =>
+      computeAdminTabIncomingQueues({
+        applications: allApplications,
+        requests: allRequests,
+        tenderBids: allTenderBids,
+        constScope,
+      }),
+    [allApplications, allRequests, allTenderBids, constScope]
+  );
+
+  const openDepartmentReviewById = (
+    targetId: string,
+    preferredKind?: 'Application' | 'Request' | 'Tender'
+  ) => {
+    const cleanId = targetId.trim();
+    const matchedApp = allApplications.find((a) => a.id === cleanId);
+    const matchedReq = allRequests.find(
+      (r) => r.id === cleanId || r.linkedProjectId === cleanId
+    );
+    const matchedBid = allTenderBids.find((b) => b.id === cleanId);
+
+    if (preferredKind === 'Tender' && matchedBid) {
+      setReviewModalRecord({ kind: 'tender', data: matchedBid });
+      return;
+    }
+    if (preferredKind === 'Request' && matchedReq) {
+      setReviewModalRecord({ kind: 'request', data: matchedReq });
+      return;
+    }
+    if (preferredKind === 'Application' && matchedApp) {
+      setReviewModalRecord({ kind: 'application', data: matchedApp });
+      return;
+    }
+
+    if (matchedApp) {
+      setReviewModalRecord({ kind: 'application', data: matchedApp });
+    } else if (matchedReq) {
+      setReviewModalRecord({ kind: 'request', data: matchedReq });
+    } else if (matchedBid) {
+      setReviewModalRecord({ kind: 'tender', data: matchedBid });
+    } else {
+      showToast(`Submission dossier "${cleanId}" was not found in active queue.`, 'info');
+    }
+  };
+
+  const handleReviewIncomingItem = (item: AdminTabIncomingItem) => {
+    if (!item.route.nextStage) {
+      showToast(`${item.title} has already completed all sequential stages.`, 'info');
+      return;
+    }
+    openDepartmentReviewById(
+      item.id,
+      item.kind === 'request'
+        ? 'Request'
+        : item.kind === 'application'
+          ? 'Application'
+          : 'Tender'
+    );
+  };
+
+  const handleProcurementHandoffToTreasury = async (
+    record: ReviewableWorkflowRecord,
+    reviewEntry: DepartmentalReviewEntry
+  ) => {
+    const today = new Date().toISOString().split('T')[0];
+    const actor = reviewEntry.reviewedBy || currentUser?.name || currentUser?.username || 'CDF Procurement Admin';
+    const note = `${reviewEntry.meetingOrRefNo} — ${reviewEntry.remarks}`;
+
+    if (record.kind === 'application') {
+      const app = record.data;
+      const updatedApp: Application = sanitizeForFirestore({
+        ...app,
+        departmentalReviews: appendDepartmentalReview(app.departmentalReviews, reviewEntry),
+        stageUpdatedAt: today,
+        stageHistory: appendStageHistory(
+          app.stageHistory,
+          resolveApplicationStage(app),
+          actor,
+          `Procurement dossier verified (${note}) — queued in Treasury 3-Gate Cashbook Release`,
+          today
+        ),
+      });
+      await setDoc(doc(db, 'applications', app.id), updatedApp, { merge: true });
+      const existingTracker = dbIcdfmisSupportTrackers.find(
+        (t) => t.sourceKind === 'Application' && t.sourceId === app.id
+      );
+      const cascade = buildApplicationStageCascade(updatedApp, dbConstituencies, existingTracker, actor, today);
+      if (cascade.requisition) {
+        cascade.requisition = {
+          ...cascade.requisition,
+          status: 'LA Payment',
+          createdBy: actor,
+        };
+      }
+      if (cascade.voucher && cascade.voucher.status === 'Paid') {
+        cascade.voucher = { ...cascade.voucher, status: 'Pending CDFC' };
+      }
+      await syncCascadeBatch(cascade);
+      const voucherId = cascade.voucher?.id || `PV-${app.id}`;
+      setFocusedVoucherId(voucherId);
+      setAdminSubTab('cashbook_vouchers');
+      await logAdminAction(
+        'update_application',
+        app.id,
+        app.applicantName,
+        `Verified procurement (${reviewEntry.meetingOrRefNo}) & routed ${voucherId} to 3-Gate Treasury Cashbook Desk`,
+        undefined,
+        { constituency: app.constituency }
+      );
+      showToast(`Procurement verified for ${app.applicantName}. Complete Gates 1–3 & Cashbook Entry below to release funds.`, 'success');
+      return;
+    }
+
+    if (record.kind === 'request') {
+      const req = record.data;
+      const updatedReq: ProjectRequest = sanitizeForFirestore({
+        ...req,
+        departmentalReviews: appendDepartmentalReview(req.departmentalReviews, reviewEntry),
+        stageUpdatedAt: today,
+        stageHistory: appendStageHistory(
+          req.stageHistory,
+          resolveRequestStage(req),
+          actor,
+          `PLGO & Procurement dossier verified (${note}) — queued in Treasury 3-Gate Cashbook Release`,
+          today
+        ),
+      });
+      await setDoc(doc(db, 'requests', req.id), updatedReq, { merge: true });
+      const existingTracker = dbIcdfmisSupportTrackers.find(
+        (t) => t.sourceKind === 'Request' && t.sourceId === req.id
+      );
+      const existingProj = allProjectsRef.current.find(
+        (p) => p.id === (req.linkedProjectId || buildPromotedProjectId(req.id)) || p.sourceRequestId === req.id
+      );
+      const cascade = buildRequestStageCascade(updatedReq, dbConstituencies, existingTracker, existingProj, actor, today);
+      if (cascade.requisition) {
+        cascade.requisition = {
+          ...cascade.requisition,
+          status: 'LA Payment',
+          createdBy: actor,
+        };
+      }
+      if (cascade.voucher && cascade.voucher.status === 'Paid') {
+        cascade.voucher = { ...cascade.voucher, status: 'Pending CDFC' };
+      }
+      await syncCascadeBatch(cascade);
+      const voucherId = cascade.voucher?.id || `PV-${req.id}`;
+      setFocusedVoucherId(voucherId);
+      setAdminSubTab('cashbook_vouchers');
+      await logAdminAction(
+        'update_request',
+        req.id,
+        req.name,
+        `Verified PLGO & Procurement (${reviewEntry.meetingOrRefNo}) & routed ${voucherId} to 3-Gate Treasury Cashbook Desk`,
+        undefined,
+        { constituency: req.constituency }
+      );
+      showToast(`PLGO & Procurement verified for ${req.name}. Complete Gates 1–3 & Cashbook Entry below to release funds.`, 'success');
+      return;
+    }
+
+    const bid = record.data;
+    const tenderAnn = announcements.find((a) => a.id === bid.tenderId);
+    const updatedBid: ContractorTenderApplication = sanitizeForFirestore({
+      ...bid,
+      departmentalReviews: appendDepartmentalReview(bid.departmentalReviews, reviewEntry),
+      stageUpdatedAt: today,
+      stageHistory: appendStageHistory(
+        bid.stageHistory,
+        resolveTenderStage(bid),
+        actor,
+        `PLGO Award & Procurement verified (${note}) — queued 20% mobilization voucher in Treasury 3-Gate Cashbook`,
+        today
+      ),
+    });
+    await setDoc(doc(db, 'tender_applications', bid.id), updatedBid, { merge: true });
+    const cascade = buildTenderStageCascade(
+      updatedBid,
+      tenderAnn,
+      dbConstituencies,
+      allProjectsRef.current,
+      actor,
+      today
+    );
+    if (cascade.requisition) {
+      cascade.requisition = {
+        ...cascade.requisition,
+        status: 'LA Payment',
+        createdBy: actor,
+      };
+    }
+    if (cascade.voucher && cascade.voucher.status === 'Paid') {
+      cascade.voucher = { ...cascade.voucher, status: 'Pending CDFC' };
+    }
+    await syncTenderCascadeBatch(cascade);
+    const voucherId = cascade.voucher?.id || `PV-TND-${bid.id}`;
+    setFocusedVoucherId(voucherId);
+    setAdminSubTab('cashbook_vouchers');
+    await logAdminAction(
+      'update_tender_bid',
+      bid.id,
+      bid.companyName,
+      `Verified PLGO contract award (${reviewEntry.meetingOrRefNo}) & routed ${voucherId} to 3-Gate Treasury Cashbook Desk`,
+      undefined,
+      { constituency: bid.constituency }
+    );
+    showToast(`Contract award verified for ${bid.companyName}. Complete Gates 1–3 & Cashbook Entry below to release mobilization funds.`, 'success');
+  };
 
   // Flag system (persisted in localStorage AND synchronized with Firestore `projects/{id}.flagged`)
   const toggleFlag = async (id: string) => {
@@ -3712,6 +5322,10 @@ export default function App() {
     setTranslatingProjects(true);
     setTranslateError(null);
     try {
+      if (!(await checkGeminiConfigured(API_BASE_URL))) {
+        setTranslateError('Live language translation requires a server Gemini API key.');
+        return;
+      }
       const resp = await fetch(`${API_BASE_URL}/api/gemini/translate`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -5069,6 +6683,7 @@ export default function App() {
             <ContractorScorecardPanel
               projects={projects}
               announcements={announcements}
+              tenderBids={tenderBids}
               initialSearch={contractorFilterSearch}
               onSelectProject={(proj) => setSelectedProject(proj)}
               onPreviewAttachment={(att) => setPreviewAttachment(att)}
@@ -5183,12 +6798,17 @@ export default function App() {
             ) : (
               <div className="grid grid-cols-1 md:grid-cols-12 gap-6 items-start">
                 <div className="md:col-span-8 bg-white border border-bo rounded-xl p-6 space-y-4">
-                  <div className="border-b border-bo pb-3.5">
+                  <div className="border-b border-bo pb-3.5 space-y-2">
                     <h3 className="font-serif font-bold text-lg text-ink flex items-center gap-2">
                       <Lightbulb className="w-5 h-5 text-forest" />
                       <span>Request Community Project</span>
                     </h3>
-                    <p className="text-xs text-mu mt-1">Submit school block, borehole, local road rehabilitation suggestions directly to the Constituency Development Fund Committee.</p>
+                    <p className="text-xs text-mu">
+                      Submit public infrastructure proposals (school blocks, boreholes, clinics, bridges, markets). The Intake Desk notifies you by email whether your request is Approved or Rejected; approved projects then move through WDC &amp; Appraisals, Requisitions, Cashbook Release, and Contracts before appearing live in Projects &amp; Constituency pages.
+                    </p>
+                    <p className="text-[11px] text-slate-600 bg-slate-50 border border-bo/70 rounded-lg px-3 py-1.5">
+                      Looking for personal financial aid (Grants, Loans, Bursaries, or Farm Inputs)? Use the <strong>Support</strong> tab. Contractors bid on published tenders inside <strong>Announcements</strong>.
+                    </p>
                   </div>
 
                   <form onSubmit={handleSubmitRequest} className="space-y-4">
@@ -5316,6 +6936,15 @@ export default function App() {
                       <div className={`p-4 rounded-xl text-xs font-medium ${reqFeedback.startsWith('✅') ? 'bg-green-50 text-green-800' : 'bg-red-50 text-red-800'}`}>
                         {reqFeedback}
                       </div>
+                    )}
+                    {lastSubmittedRequest && (
+                      <CitizenSubmissionNextStageCard
+                        kind="request"
+                        refId={lastSubmittedRequest.id}
+                        title={lastSubmittedRequest.name}
+                        constituency={lastSubmittedRequest.constituency}
+                        stage={lastSubmittedRequest.stage}
+                      />
                     )}
                   </form>
                 </div>
@@ -5776,55 +7405,58 @@ export default function App() {
             )}
 
             {pricingStep === 2 && (
-              <div className="bg-white border border-bo rounded-2xl p-6 shadow-sm space-y-6 max-w-md mx-auto">
-                <div className="border-b border-bo pb-3">
-                  <h3 className="font-serif font-bold text-lg">💰 Send Payment</h3>
-                  <p className="text-xs text-mu mt-0.5">Please settle {selectedPlan === 'monthly' ? 'K50' : 'K500'} ZMW using any mobile money / banking network below.</p>
-                </div>
-
-                <div className="grid grid-cols-2 gap-2">
-                  {paymentMethods.map((pm) => (
-                    <button
-                      key={pm.id}
-                      onClick={() => setSelectedPaymentMethodId(pm.id)}
-                      className={`p-3 rounded-xl border text-left flex items-center gap-2 transition-all cursor-pointer ${
-                        selectedPaymentMethodId === pm.id ? 'border-amber-500 bg-amber-50/10' : 'border-bo hover:bg-bg/30'
-                      }`}
-                    >
-                      <span className="text-lg">{pm.icon}</span>
-                      <span className="text-xs font-semibold truncate">{pm.name}</span>
-                    </button>
-                  ))}
-                </div>
+              <div className="space-y-4">
+                <FreePaymentCheckoutCard
+                  plan={selectedPlan}
+                  defaultEmail={signupEmail}
+                  defaultName={signupName}
+                  onBack={() => setPricingStep(1)}
+                  onManualFallback={() => {
+                    setVerifiedPaymentReceipt(null);
+                    setPricingStep(3);
+                  }}
+                  onPaymentVerified={(receipt) => {
+                    setVerifiedPaymentReceipt(receipt);
+                    setSignupWallet(`${receipt.channel}: ${receipt.walletOrPhone} (${receipt.reference})`);
+                    setPricingStep(3);
+                  }}
+                />
 
                 {paymentMethods.length > 0 && (
-                  <div className="bg-bg/50 rounded-xl p-4 border border-bo space-y-2">
-                    <span className="text-[10px] text-mu uppercase font-bold">
-                      {paymentMethods.find((pm) => pm.id === selectedPaymentMethodId)?.detailLabel}
-                    </span>
-                    <div className="font-mono text-sm font-bold text-forest">
-                      {paymentMethods.find((pm) => pm.id === selectedPaymentMethodId)?.detail}
+                  <details className="max-w-lg mx-auto bg-white border border-bo rounded-xl p-4 text-xs">
+                    <summary className="font-semibold text-mu cursor-pointer select-none">
+                      Or view manual transfer accounts ({paymentMethods.length} ZMW channels)
+                    </summary>
+                    <div className="mt-3 space-y-3">
+                      <div className="grid grid-cols-2 gap-2">
+                        {paymentMethods.map((pm) => (
+                          <button
+                            key={pm.id}
+                            type="button"
+                            onClick={() => setSelectedPaymentMethodId(pm.id)}
+                            className={`p-2.5 rounded-xl border text-left flex items-center gap-2 transition-all cursor-pointer ${
+                              selectedPaymentMethodId === pm.id ? 'border-amber-500 bg-amber-50/20' : 'border-bo hover:bg-bg/30'
+                            }`}
+                          >
+                            <span className="text-base">{pm.icon}</span>
+                            <span className="text-xs font-semibold truncate">{pm.name}</span>
+                          </button>
+                        ))}
+                      </div>
+                      <div className="bg-bg/50 rounded-xl p-3 border border-bo space-y-1">
+                        <span className="text-[10px] text-mu uppercase font-bold">
+                          {paymentMethods.find((pm) => pm.id === selectedPaymentMethodId)?.detailLabel}
+                        </span>
+                        <div className="font-mono text-sm font-bold text-forest">
+                          {paymentMethods.find((pm) => pm.id === selectedPaymentMethodId)?.detail}
+                        </div>
+                        <p className="text-[10px] text-mu leading-relaxed">
+                          {paymentMethods.find((pm) => pm.id === selectedPaymentMethodId)?.note} Use your name as reference.
+                        </p>
+                      </div>
                     </div>
-                    <p className="text-[10px] text-mu leading-relaxed">
-                      {paymentMethods.find((pm) => pm.id === selectedPaymentMethodId)?.note} Use your name as the reference.
-                    </p>
-                  </div>
+                  </details>
                 )}
-
-                <div className="flex gap-2 pt-2">
-                  <button
-                    onClick={() => setPricingStep(1)}
-                    className="flex-1 bg-white border border-bo text-ink rounded-xl py-2.5 text-xs font-semibold cursor-pointer"
-                  >
-                    Back
-                  </button>
-                  <button
-                    onClick={() => setPricingStep(3)}
-                    className="flex-1 bg-amber-600 hover:bg-amber-500 text-white rounded-xl py-2.5 text-xs font-semibold cursor-pointer"
-                  >
-                    I Have Settled Payment
-                  </button>
-                </div>
               </div>
             )}
 
@@ -5834,6 +7466,17 @@ export default function App() {
                   <h3 className="font-serif font-bold text-lg">👤 Create Premium Account</h3>
                   <p className="text-xs text-mu mt-0.5">Define your account credentials. All session data utilizes encrypted tokens.</p>
                 </div>
+
+                {verifiedPaymentReceipt && (
+                  <div className="bg-emerald-50 border border-emerald-200 rounded-xl p-3 text-xs text-emerald-950 space-y-0.5">
+                    <div className="font-bold text-emerald-900">
+                      ✅ Payment Verified: {verifiedPaymentReceipt.currency} {verifiedPaymentReceipt.amount} via {verifiedPaymentReceipt.providerLabel}
+                    </div>
+                    <div className="text-[11px] font-mono text-emerald-800">
+                      Ref: {verifiedPaymentReceipt.reference} · Auto-activates after email OTP
+                    </div>
+                  </div>
+                )}
 
                 <div className="space-y-3">
                   <div className="space-y-1">
@@ -5972,26 +7615,48 @@ export default function App() {
                   </div>
                 </div>
 
+                {citizenAccount.paymentReference && (
+                  <div className="bg-emerald-50/70 border border-emerald-200 rounded-xl p-3 text-xs text-emerald-950 space-y-1">
+                    <div className="font-bold text-emerald-900">Gateway Settlement Receipt</div>
+                    <div className="flex justify-between text-[11px]">
+                      <span className="text-emerald-700">Provider</span>
+                      <strong>{citizenAccount.paymentProvider || 'Gateway'} ({citizenAccount.paymentMode || 'sandbox'})</strong>
+                    </div>
+                    <div className="flex justify-between text-[11px]">
+                      <span className="text-emerald-700">Reference</span>
+                      <strong className="font-mono">{citizenAccount.paymentReference}</strong>
+                    </div>
+                  </div>
+                )}
+
                 {!citizenAccount.premium && (
-                  <div className="bg-amber-50/40 border border-amber-200 rounded-xl p-4 space-y-3">
-                    <h4 className="text-xs font-semibold text-amber-900 flex items-center gap-1.5">
-                      <Key className="w-3.5 h-3.5" /> Enter Activated Access Code
-                    </h4>
-                    <p className="text-[10px] text-mu leading-relaxed">Admin will verify your matching wallet transfer and dispatch your token key. For tests, enter: <strong className="font-mono">CDF-PREMIUM-2026</strong></p>
-                    <div className="flex gap-2">
-                      <input
-                        type="text"
-                        placeholder="CDF-XXXX-XXXX"
-                        value={accessCodeInput}
-                        onChange={(e) => setAccessCodeInput(e.target.value)}
-                        className="flex-grow px-3 py-1.5 border border-bo rounded-xl text-xs focus:outline-none focus:border-amber-500"
-                      />
-                      <button
-                        onClick={handleActivatePremium}
-                        className="bg-amber-600 hover:bg-amber-500 text-white rounded-xl px-4 py-1.5 text-xs font-semibold cursor-pointer"
-                      >
-                        Submit
-                      </button>
+                  <div className="space-y-4">
+                    <FreePaymentCheckoutCard
+                      plan={citizenAccount.plan}
+                      defaultEmail={citizenAccount.email}
+                      defaultName={citizenAccount.name}
+                      onPaymentVerified={handleGatewayUpgradeExistingCitizen}
+                    />
+                    <div className="bg-amber-50/40 border border-amber-200 rounded-xl p-4 space-y-3">
+                      <h4 className="text-xs font-semibold text-amber-900 flex items-center gap-1.5">
+                        <Key className="w-3.5 h-3.5" /> Or Enter Activated Access Code
+                      </h4>
+                      <p className="text-[10px] text-mu leading-relaxed">Admin will verify your matching wallet transfer and dispatch your token key. For tests, enter: <strong className="font-mono">CDF-PREMIUM-2026</strong></p>
+                      <div className="flex gap-2">
+                        <input
+                          type="text"
+                          placeholder="CDF-XXXX-XXXX"
+                          value={accessCodeInput}
+                          onChange={(e) => setAccessCodeInput(e.target.value)}
+                          className="flex-grow px-3 py-1.5 border border-bo rounded-xl text-xs focus:outline-none focus:border-amber-500"
+                        />
+                        <button
+                          onClick={handleActivatePremium}
+                          className="bg-amber-600 hover:bg-amber-500 text-white rounded-xl px-4 py-1.5 text-xs font-semibold cursor-pointer"
+                        >
+                          Submit
+                        </button>
+                      </div>
                     </div>
                   </div>
                 )}
@@ -6082,10 +7747,13 @@ export default function App() {
             />
 
             <div className="bg-white border border-bo rounded-2xl p-6 shadow-sm">
-              <div className="border-b border-bo pb-4 mb-6">
+              <div className="border-b border-bo pb-4 mb-6 space-y-2">
                 <h3 className="font-serif font-extrabold text-xl text-ink">🤝 Apply for CDF Support & Empowerment</h3>
-                <p className="text-xs text-mu mt-1">
-                  Apply for Constituency Development Fund (CDF) Grants, Secondary School/Skills Bursaries, or Agricultural support packages directly.
+                <p className="text-xs text-mu">
+                  For personal, cooperative, or student financing: Empowerment Grants, Empowerment Loans (with 3-month statutory grace period), Education Bursaries, and Farm Inputs Support. Intake administration notifies you by email (Approved or Rejected); approved applications advance through Bursary Schedules or WDC &amp; Appraisals, Requisitions, and Treasury Cashbook Release.
+                </p>
+                <p className="text-[11px] text-slate-600 bg-slate-50 border border-bo/70 rounded-lg px-3 py-1.5">
+                  Proposing a public facility (clinic, borehole, classroom)? Use <strong>Citizen Requests</strong>. Contractors replying to published Tenders should apply inside <strong>Announcements</strong>.
                 </p>
               </div>
 
@@ -6437,6 +8105,16 @@ export default function App() {
                       {appFeedback}
                     </div>
                   )}
+                  {lastSubmittedApp && (
+                    <CitizenSubmissionNextStageCard
+                      kind="application"
+                      refId={lastSubmittedApp.id}
+                      title={`${lastSubmittedApp.applicantName} (${lastSubmittedApp.category})`}
+                      constituency={lastSubmittedApp.constituency}
+                      stage={lastSubmittedApp.stage}
+                      appCategory={lastSubmittedApp.category}
+                    />
+                  )}
                 </div>
               </form>
             </div>
@@ -6527,6 +8205,13 @@ export default function App() {
                       <div><span className="text-mu">Constituency:</span> <strong className="text-ink">{selectedApplication.constituency}</strong></div>
                       <div><span className="text-mu">Amount requested:</span> <strong className="text-ink">{selectedApplication.amount ? zmw(Number(selectedApplication.amount)) : 'N/A'}</strong></div>
                     </div>
+
+                    <PipelineStageStepper
+                      kind="application"
+                      currentStage={resolveApplicationStage(selectedApplication)}
+                      appCategory={selectedApplication.category}
+                      compact
+                    />
 
                     {(() => {
                       const lookupCoords = resolveApplicationCoordinates(selectedApplication);
@@ -6654,12 +8339,12 @@ export default function App() {
                 <span>🗣️ Citizen Requests</span>
                 <span
                   className={`text-[10px] font-bold px-1.5 py-0.5 rounded-full tabular-nums ${
-                    requests.some((r) => r.status === 'Pending')
+                    adminTabIncoming.counts.requests > 0
                       ? 'bg-amber-600 text-white'
                       : 'bg-slate-100 text-mu'
                   }`}
                 >
-                  {requests.length}
+                  {adminTabIncoming.counts.requests > 0 ? adminTabIncoming.counts.requests : requests.length}
                 </span>
               </button>
               <button
@@ -6700,63 +8385,97 @@ export default function App() {
               </button>
               <button
                 onClick={() => setAdminSubTab('support')}
-                className={`px-3.5 py-2.5 text-xs font-semibold border-b-2 -mb-px whitespace-nowrap transition-all cursor-pointer shrink-0 ${
+                className={`px-3.5 py-2.5 text-xs font-semibold border-b-2 -mb-px whitespace-nowrap transition-all cursor-pointer flex items-center gap-1.5 shrink-0 ${
                   adminSubTab === 'support'
                     ? 'border-forest text-forest bg-forest/5'
                     : 'border-transparent text-mu hover:text-ink hover:bg-bg/40'
                 }`}
               >
-                🤝 Support Apps ({applications.length})
+                <span>🤝 Support Apps</span>
+                <span
+                  className={`text-[10px] font-bold px-1.5 py-0.5 rounded-full tabular-nums ${
+                    adminTabIncoming.counts.support > 0
+                      ? 'bg-emerald-600 text-white'
+                      : 'bg-slate-100 text-mu'
+                  }`}
+                >
+                  {adminTabIncoming.counts.support > 0 ? adminTabIncoming.counts.support : applications.length}
+                </span>
               </button>
               <button
                 onClick={() => setAdminSubTab('fund_loan_tracker')}
-                className={`px-3.5 py-2.5 text-xs font-semibold border-b-2 -mb-px whitespace-nowrap transition-all cursor-pointer shrink-0 ${
+                className={`px-3.5 py-2.5 text-xs font-semibold border-b-2 -mb-px whitespace-nowrap transition-all cursor-pointer flex items-center gap-1.5 shrink-0 ${
                   adminSubTab === 'fund_loan_tracker'
                     ? 'border-forest text-forest bg-forest/5'
                     : 'border-transparent text-mu hover:text-ink hover:bg-bg/40'
                 }`}
               >
-                💰 Fund &amp; Loan Tracking
+                <span>💰 Fund &amp; Loan Tracking</span>
+                {adminTabIncoming.counts.fund_loan_tracker > 0 && (
+                  <span className="text-[10px] font-bold px-1.5 py-0.5 rounded-full tabular-nums bg-emerald-600 text-white">
+                    {adminTabIncoming.counts.fund_loan_tracker}
+                  </span>
+                )}
               </button>
               <button
                 onClick={() => setAdminSubTab('wdc_appraisals')}
-                className={`px-3.5 py-2.5 text-xs font-semibold border-b-2 -mb-px whitespace-nowrap transition-all cursor-pointer shrink-0 ${
+                className={`px-3.5 py-2.5 text-xs font-semibold border-b-2 -mb-px whitespace-nowrap transition-all cursor-pointer flex items-center gap-1.5 shrink-0 ${
                   adminSubTab === 'wdc_appraisals'
                     ? 'border-forest text-forest bg-forest/5'
                     : 'border-transparent text-mu hover:text-ink hover:bg-bg/40'
                 }`}
               >
-                🏛️ WDC &amp; Appraisals
+                <span>🏛️ WDC &amp; Appraisals</span>
+                {adminTabIncoming.counts.wdc_appraisals > 0 && (
+                  <span className="text-[10px] font-bold px-1.5 py-0.5 rounded-full tabular-nums bg-indigo-600 text-white">
+                    {adminTabIncoming.counts.wdc_appraisals}
+                  </span>
+                )}
               </button>
               <button
                 onClick={() => setAdminSubTab('contracts_ipc')}
-                className={`px-3.5 py-2.5 text-xs font-semibold border-b-2 -mb-px whitespace-nowrap transition-all cursor-pointer shrink-0 ${
+                className={`px-3.5 py-2.5 text-xs font-semibold border-b-2 -mb-px whitespace-nowrap transition-all cursor-pointer flex items-center gap-1.5 shrink-0 ${
                   adminSubTab === 'contracts_ipc'
                     ? 'border-forest text-forest bg-forest/5'
                     : 'border-transparent text-mu hover:text-ink hover:bg-bg/40'
                 }`}
               >
-                📑 Contracts &amp; IPCs
+                <span>📑 Contracts &amp; IPCs</span>
+                {adminTabIncoming.counts.contracts_ipc > 0 && (
+                  <span className="text-[10px] font-bold px-1.5 py-0.5 rounded-full tabular-nums bg-indigo-600 text-white">
+                    {adminTabIncoming.counts.contracts_ipc}
+                  </span>
+                )}
               </button>
               <button
                 onClick={() => setAdminSubTab('tender_bids')}
-                className={`px-3.5 py-2.5 text-xs font-semibold border-b-2 -mb-px whitespace-nowrap transition-all cursor-pointer shrink-0 ${
+                className={`px-3.5 py-2.5 text-xs font-semibold border-b-2 -mb-px whitespace-nowrap transition-all cursor-pointer flex items-center gap-1.5 shrink-0 ${
                   adminSubTab === 'tender_bids'
                     ? 'border-forest text-forest bg-forest/5'
                     : 'border-transparent text-mu hover:text-ink hover:bg-bg/40'
                 }`}
               >
-                🔨 Tender Bids ({tenderBids.length})
+                <span>🔨 Tender Bids ({tenderBids.length})</span>
+                {adminTabIncoming.counts.tender_bids > 0 && (
+                  <span className="text-[10px] font-bold px-1.5 py-0.5 rounded-full tabular-nums bg-indigo-600 text-white">
+                    {adminTabIncoming.counts.tender_bids}
+                  </span>
+                )}
               </button>
               <button
                 onClick={() => setAdminSubTab('cashbook_vouchers')}
-                className={`px-3.5 py-2.5 text-xs font-semibold border-b-2 -mb-px whitespace-nowrap transition-all cursor-pointer shrink-0 ${
+                className={`px-3.5 py-2.5 text-xs font-semibold border-b-2 -mb-px whitespace-nowrap transition-all cursor-pointer flex items-center gap-1.5 shrink-0 ${
                   adminSubTab === 'cashbook_vouchers'
                     ? 'border-forest text-forest bg-forest/5'
                     : 'border-transparent text-mu hover:text-ink hover:bg-bg/40'
                 }`}
               >
-                📒 CDF Cashbook &amp; Vouchers
+                <span>📒 CDF Cashbook &amp; Vouchers</span>
+                {adminTabIncoming.counts.cashbook_vouchers > 0 && (
+                  <span className="text-[10px] font-bold px-1.5 py-0.5 rounded-full tabular-nums bg-emerald-700 text-white">
+                    {adminTabIncoming.counts.cashbook_vouchers}
+                  </span>
+                )}
               </button>
               <button
                 onClick={() => setAdminSubTab('sep_queries')}
@@ -6770,33 +8489,33 @@ export default function App() {
               </button>
               <button
                 onClick={() => setAdminSubTab('requisitions_suppliers')}
-                className={`px-3.5 py-2.5 text-xs font-semibold border-b-2 -mb-px whitespace-nowrap transition-all cursor-pointer shrink-0 ${
+                className={`px-3.5 py-2.5 text-xs font-semibold border-b-2 -mb-px whitespace-nowrap transition-all cursor-pointer flex items-center gap-1.5 shrink-0 ${
                   adminSubTab === 'requisitions_suppliers'
                     ? 'border-forest text-forest bg-forest/5'
                     : 'border-transparent text-mu hover:text-ink hover:bg-bg/40'
                 }`}
               >
-                🧾 Requisitions &amp; Suppliers
+                <span>🧾 Requisitions &amp; Suppliers</span>
+                {adminTabIncoming.counts.requisitions_suppliers > 0 && (
+                  <span className="text-[10px] font-bold px-1.5 py-0.5 rounded-full tabular-nums bg-indigo-600 text-white">
+                    {adminTabIncoming.counts.requisitions_suppliers}
+                  </span>
+                )}
               </button>
               <button
                 onClick={() => setAdminSubTab('bursary_schedules')}
-                className={`px-3.5 py-2.5 text-xs font-semibold border-b-2 -mb-px whitespace-nowrap transition-all cursor-pointer shrink-0 ${
+                className={`px-3.5 py-2.5 text-xs font-semibold border-b-2 -mb-px whitespace-nowrap transition-all cursor-pointer flex items-center gap-1.5 shrink-0 ${
                   adminSubTab === 'bursary_schedules'
                     ? 'border-forest text-forest bg-forest/5'
                     : 'border-transparent text-mu hover:text-ink hover:bg-bg/40'
                 }`}
               >
-                🎓 Bursary Schedules
-              </button>
-              <button
-                onClick={() => setAdminSubTab('process_workflow')}
-                className={`px-3.5 py-2.5 text-xs font-semibold border-b-2 -mb-px whitespace-nowrap transition-all cursor-pointer shrink-0 ${
-                  adminSubTab === 'process_workflow'
-                    ? 'border-forest text-forest bg-forest/5'
-                    : 'border-transparent text-mu hover:text-ink hover:bg-bg/40'
-                }`}
-              >
-                🔄 CDF Process &amp; Workflow
+                <span>🎓 Bursary Schedules</span>
+                {adminTabIncoming.counts.bursary_schedules > 0 && (
+                  <span className="text-[10px] font-bold px-1.5 py-0.5 rounded-full tabular-nums bg-indigo-600 text-white">
+                    {adminTabIncoming.counts.bursary_schedules}
+                  </span>
+                )}
               </button>
               <button
                 onClick={() => setAdminSubTab('announcements')}
@@ -6842,214 +8561,288 @@ export default function App() {
 
             {/* TAB CONTENT: GRZ iCDFMIS SUPPORT FUND UTILIZATION & LOAN RECOVERY */}
             {adminSubTab === 'fund_loan_tracker' && (
-              <SupportFundTrackerPanel
-                mode="admin"
-                constScope={constScope}
-                records={filterIcdfmisByScope(
-                  buildMergedSupportTrackers(applications, requests, dbIcdfmisSupportTrackers, true),
-                  constScope
-                )}
-                focusedTrackerId={focusedTrackerId}
-                currentUserName={currentUser.name}
-                zmw={zmw}
-                onSaveTracker={handleSaveSupportTracker}
-                onRecordLoanRepayment={handleRecordLoanRepayment}
-                onChangePipelineStage={async (tracker, stage) => {
-                  if (tracker.sourceKind === 'Request' && allRequests.some((r) => r.id === tracker.sourceId)) {
-                    await handleTransitionRequestStage(tracker.sourceId, stage as ProjectPipelineStage);
-                  } else if (tracker.sourceKind === 'Application' && allApplications.some((a) => a.id === tracker.sourceId)) {
-                    await handleTransitionApplicationStage(tracker.sourceId, stage as SupportPipelineStage);
-                  } else {
-                    await handleSaveSupportTracker({
-                      ...tracker,
-                      pipelineStage: stage,
-                      stageUpdatedAt: new Date().toISOString().split('T')[0],
-                    });
+              <div className="space-y-5">
+                <AdminTabHandoffBanner
+                  tabId="fund_loan_tracker"
+                  items={adminTabIncoming.byTab.fund_loan_tracker}
+                  onReviewItem={handleReviewIncomingItem}
+                  onNavigateTab={(t) => setAdminSubTab(t)}
+                />
+                <SupportFundTrackerPanel
+                  mode="admin"
+                  constScope={constScope}
+                  records={filterIcdfmisByScope(
+                    buildMergedSupportTrackers(applications, requests, dbIcdfmisSupportTrackers, true),
+                    constScope
+                  )}
+                  focusedTrackerId={focusedTrackerId}
+                  currentUserName={currentUser.name}
+                  zmw={zmw}
+                  onSaveTracker={handleSaveSupportTracker}
+                  onRecordLoanRepayment={handleRecordLoanRepayment}
+                  onOpenReviewModal={(tracker) =>
+                    openDepartmentReviewById(
+                      tracker.sourceId,
+                      tracker.sourceKind === 'Request' ? 'Request' : 'Application'
+                    )
                   }
-                }}
-                onViewInProjects={() => setActiveTab('projects')}
-                onViewInConstituency={(c) => {
-                  setSelectedConstName(c);
-                  setActiveTab('constituencies');
-                }}
-              />
+                  onViewInProjects={() => setActiveTab('projects')}
+                  onViewInConstituency={(c) => {
+                    setSelectedConstName(c);
+                    setActiveTab('constituencies');
+                  }}
+                />
+              </div>
             )}
 
             {/* TAB CONTENT: CONTRACTOR TENDER BIDS & PROCUREMENT DESK */}
             {adminSubTab === 'tender_bids' && (
-              <AdminTenderBidsPanel
-                bids={tenderBids}
-                announcements={announcements}
-                constScope={constScope}
-                onTransitionStage={handleTransitionTenderStage}
-                onDeleteBid={handleDeleteTenderBid}
-                onViewInProjects={() => setActiveTab('projects')}
-                onViewInConstituency={(c) => {
-                  setSelectedConstName(c);
-                  setActiveTab('constituencies');
-                }}
-                onJumpToContracts={() => setAdminSubTab('contracts_ipc')}
-                onJumpToSuppliers={() => setAdminSubTab('requisitions_suppliers')}
-                onOpenAnnouncementsTab={() => {
-                  setNewAnnType('Tender');
-                  setAdminSubTab('announcements');
-                }}
-              />
+              <div className="space-y-5">
+                <AdminTabHandoffBanner
+                  tabId="tender_bids"
+                  items={adminTabIncoming.byTab.tender_bids}
+                  onReviewItem={handleReviewIncomingItem}
+                  onNavigateTab={(t) => setAdminSubTab(t)}
+                />
+                <AdminTenderBidsPanel
+                  bids={tenderBids}
+                  announcements={announcements}
+                  constScope={constScope}
+                  onOpenReviewModal={(bid) => setReviewModalRecord({ kind: 'tender', data: bid })}
+                  onDeleteBid={handleDeleteTenderBid}
+                  onNavigateAdminTab={(t) => setAdminSubTab(t)}
+                  onViewInProjects={() => setActiveTab('projects')}
+                  onViewInConstituency={(c) => {
+                    setSelectedConstName(c);
+                    setActiveTab('constituencies');
+                  }}
+                  onJumpToContracts={() => setAdminSubTab('contracts_ipc')}
+                  onJumpToSuppliers={() => setAdminSubTab('requisitions_suppliers')}
+                  onOpenAnnouncementsTab={() => {
+                    setNewAnnType('Tender');
+                    setAdminSubTab('announcements');
+                  }}
+                />
+              </div>
             )}
 
             {/* TAB CONTENT: GRZ iCDFMIS REQUISITIONS & SUPPLIERS */}
             {adminSubTab === 'requisitions_suppliers' && (
-              <IcdfmisRequisitionsSuppliersPanel
-                constScope={constScope}
-                constituencies={constScope ? dbConstituencies.filter((c) => normalizeConstituencyKey(c.name) === normalizeConstituencyKey(constScope)) : dbConstituencies}
-                requisitions={filterIcdfmisByScope(
-                  mergeTenderRequisitions(
-                    mergeSystematicRequisitions(
-                      dbIcdfmisRequisitions,
-                      buildDefaultRequisitions(projects, applications),
-                      applications,
-                      requests,
+              <div className="space-y-5">
+                <AdminTabHandoffBanner
+                  tabId="requisitions_suppliers"
+                  items={adminTabIncoming.byTab.requisitions_suppliers}
+                  onReviewItem={handleReviewIncomingItem}
+                  onNavigateTab={(t) => setAdminSubTab(t)}
+                />
+                <IcdfmisRequisitionsSuppliersPanel
+                  constScope={constScope}
+                  constituencies={constScope ? dbConstituencies.filter((c) => normalizeConstituencyKey(c.name) === normalizeConstituencyKey(constScope)) : dbConstituencies}
+                  requisitions={filterIcdfmisByScope(
+                    mergeTenderRequisitions(
+                      mergeSystematicRequisitions(
+                        dbIcdfmisRequisitions,
+                        buildDefaultRequisitions(projects, applications),
+                        applications,
+                        requests,
+                        dbConstituencies
+                      ),
+                      tenderBids,
+                      announcements,
                       dbConstituencies
                     ),
-                    tenderBids,
-                    announcements,
-                    dbConstituencies
-                  ),
-                  constScope
-                )}
-                suppliers={filterIcdfmisByScope(
-                  mergeTenderSuppliers(
-                    dbIcdfmisSuppliers.length > 0 ? dbIcdfmisSuppliers : buildDefaultSuppliers(projects),
-                    tenderBids,
-                    announcements,
-                    dbConstituencies
-                  ),
-                  constScope
-                )}
-                currentUserName={currentUser.name}
-                zmw={zmw}
-                onSaveRequisition={handleSaveIcdfmisRequisition}
-                onDeleteRequisition={handleDeleteIcdfmisRequisition}
-                onSaveSupplier={handleSaveIcdfmisSupplier}
-                onDeleteSupplier={handleDeleteIcdfmisSupplier}
-              />
+                    constScope
+                  )}
+                  suppliers={filterIcdfmisByScope(
+                    mergeTenderSuppliers(
+                      dbIcdfmisSuppliers.length > 0 ? dbIcdfmisSuppliers : buildDefaultSuppliers(projects),
+                      tenderBids,
+                      announcements,
+                      dbConstituencies
+                    ),
+                    constScope
+                  )}
+                  currentUserName={currentUser.name}
+                  zmw={zmw}
+                  onSaveRequisition={handleSaveIcdfmisRequisition}
+                  onDeleteRequisition={handleDeleteIcdfmisRequisition}
+                  onSaveSupplier={handleSaveIcdfmisSupplier}
+                  onDeleteSupplier={handleDeleteIcdfmisSupplier}
+                  onOpenCashbook={(targetVoucherId) => {
+                    if (targetVoucherId) setFocusedVoucherId(targetVoucherId);
+                    setAdminSubTab('cashbook_vouchers');
+                  }}
+                  onReviewLinkedItem={openDepartmentReviewById}
+                />
+              </div>
             )}
 
             {/* TAB CONTENT: GRZ iCDFMIS PRIMARY, SECONDARY & SKILLS BURSARY SCHEDULES */}
             {adminSubTab === 'bursary_schedules' && (
-              <IcdfmisBursarySchedulesPanel
-                constScope={constScope}
-                constituencies={constScope ? dbConstituencies.filter((c) => normalizeConstituencyKey(c.name) === normalizeConstituencyKey(constScope)) : dbConstituencies}
-                schedules={filterIcdfmisByScope(
-                  mergeSystematicBursaries(
-                    dbIcdfmisBursaries,
-                    buildDefaultBursarySchedules(applications),
-                    applications,
-                    dbConstituencies
-                  ),
-                  constScope
-                )}
-                zmw={zmw}
-                onSaveSchedule={handleSaveIcdfmisBursary}
-                onDeleteSchedule={handleDeleteIcdfmisBursary}
-              />
-            )}
-
-            {/* TAB CONTENT: GRZ iCDFMIS GOVERNANCE WORKFLOW (WDC -> CDFC -> LA -> PLGO -> FINANCE) */}
-            {adminSubTab === 'process_workflow' && (
-              <IcdfmisProcessWorkflowPanel
-                constScope={constScope}
-                constituencies={constScope ? dbConstituencies.filter((c) => normalizeConstituencyKey(c.name) === normalizeConstituencyKey(constScope)) : dbConstituencies}
-                workflows={filterIcdfmisByScope(
-                  mergeTenderWorkflows(
-                    mergeSystematicWorkflows(
-                      dbIcdfmisWorkflows,
-                      buildDefaultProcessWorkflows(projects, applications),
+              <div className="space-y-5">
+                <AdminTabHandoffBanner
+                  tabId="bursary_schedules"
+                  items={adminTabIncoming.byTab.bursary_schedules}
+                  onReviewItem={handleReviewIncomingItem}
+                  onNavigateTab={(t) => setAdminSubTab(t)}
+                />
+                <IcdfmisBursarySchedulesPanel
+                  constScope={constScope}
+                  constituencies={constScope ? dbConstituencies.filter((c) => normalizeConstituencyKey(c.name) === normalizeConstituencyKey(constScope)) : dbConstituencies}
+                  schedules={filterIcdfmisByScope(
+                    mergeSystematicBursaries(
+                      dbIcdfmisBursaries,
+                      buildDefaultBursarySchedules(applications),
                       applications,
-                      requests,
                       dbConstituencies
                     ),
-                    tenderBids,
-                    announcements,
-                    dbConstituencies
-                  ),
-                  constScope
-                )}
-                currentUserName={currentUser.name}
-                onSaveWorkflow={handleSaveIcdfmisWorkflow}
-                onDeleteWorkflow={handleDeleteIcdfmisWorkflow}
-              />
+                    constScope
+                  )}
+                  zmw={zmw}
+                  onSaveSchedule={handleSaveIcdfmisBursary}
+                  onDeleteSchedule={handleDeleteIcdfmisBursary}
+                  onReviewLinkedItem={openDepartmentReviewById}
+                />
+              </div>
             )}
 
             {/* TAB CONTENT: GRZ iCDFMIS WDC & APPRAISALS */}
             {adminSubTab === 'wdc_appraisals' && (
-              <IcdfmisWdcAppraisalsPanel
+              <div className="space-y-5">
+                <AdminTabHandoffBanner
+                  tabId="wdc_appraisals"
+                  items={adminTabIncoming.byTab.wdc_appraisals}
+                  onReviewItem={handleReviewIncomingItem}
+                  onNavigateTab={(t) => setAdminSubTab(t)}
+                />
+                <IcdfmisWdcAppraisalsPanel
+                  constScope={constScope}
+                  constituencies={constScope ? dbConstituencies.filter((c) => normalizeConstituencyKey(c.name) === normalizeConstituencyKey(constScope)) : dbConstituencies}
+                  projects={projects}
+                  applications={applications}
+                  requests={requests}
+                  tenderBids={tenderBids}
+                  appraisals={filterIcdfmisByScope(
+                    mergeTenderAppraisals(
+                      mergeSystematicAppraisals(
+                        dbIcdfmisAppraisals,
+                        buildDefaultAppraisals(projects, applications, requests),
+                        applications,
+                        requests,
+                        dbConstituencies
+                      ),
+                      tenderBids,
+                      announcements,
+                      dbConstituencies
+                    ),
+                    constScope
+                  )}
+                  committees={filterIcdfmisByScope(
+                    dbIcdfmisCommittees.length > 0 ? dbIcdfmisCommittees : buildDefaultWdcCommittees(dbConstituencies),
+                    constScope
+                  )}
+                  currentUserName={currentUser.name}
+                  zmw={zmw}
+                  onSaveAppraisal={handleSaveIcdfmisAppraisal}
+                  onDeleteAppraisal={handleDeleteIcdfmisAppraisal}
+                  onSaveCommittee={handleSaveIcdfmisCommittee}
+                  onDeleteCommittee={handleDeleteIcdfmisCommittee}
+                  onReviewLinkedItem={openDepartmentReviewById}
+                />
+              </div>
+            )}
+
+            {/* TAB CONTENT: GRZ iCDFMIS CONTRACTS & IPC TRACKING */}
+            {adminSubTab === 'contracts_ipc' && (
+              <div className="space-y-5">
+                <AdminTabHandoffBanner
+                  tabId="contracts_ipc"
+                  items={adminTabIncoming.byTab.contracts_ipc}
+                  onReviewItem={handleReviewIncomingItem}
+                  onNavigateTab={(t) => setAdminSubTab(t)}
+                />
+                <IcdfmisContractsIpcPanel
+                  constScope={constScope}
+                  projects={projects}
+                  requests={requests}
+                  tenderBids={tenderBids}
+                  contracts={filterIcdfmisByScope(
+                    mergeTenderContracts(
+                      mergeSystematicContracts(
+                        dbIcdfmisContracts,
+                        buildDefaultContractsFromProjects(projects),
+                        requests,
+                        dbConstituencies
+                      ),
+                      tenderBids,
+                      announcements,
+                      dbConstituencies,
+                      projects
+                    ),
+                    constScope
+                  )}
+                  zmw={zmw}
+                  onSaveContract={handleSaveIcdfmisContract}
+                  onDeleteContract={handleDeleteIcdfmisContract}
+                  onReviewLinkedItem={openDepartmentReviewById}
+                />
+              </div>
+            )}
+
+            {/* TAB CONTENT: GRZ iCDFMIS CDF CASHBOOK & PAYMENT VOUCHERS */}
+            {adminSubTab === 'cashbook_vouchers' && (
+              <div className="space-y-5">
+                <AdminTabHandoffBanner
+                  tabId="cashbook_vouchers"
+                  items={adminTabIncoming.byTab.cashbook_vouchers}
+                  onReviewItem={handleReviewIncomingItem}
+                  onNavigateTab={(t) => setAdminSubTab(t)}
+                />
+                <IcdfmisCashbookVouchersPanel
+                  constScope={constScope}
+                  constituencies={constScope ? dbConstituencies.filter((c) => normalizeConstituencyKey(c.name) === normalizeConstituencyKey(constScope)) : dbConstituencies}
+                  projects={projects}
+                  applications={applications}
+                  requests={requests}
+                  tenderBids={tenderBids}
+                  focusedVoucherId={focusedVoucherId}
+                  onClearFocusedVoucher={() => setFocusedVoucherId(null)}
+                  vouchers={filterIcdfmisByScope(
+                    mergeTenderVouchers(
+                      mergeSystematicVouchers(
+                        dbIcdfmisVouchers,
+                        applications,
+                        requests,
+                        dbConstituencies
+                      ),
+                      tenderBids,
+                      announcements,
+                      dbConstituencies
+                    ),
+                    constScope
+                  )}
+                  currentUserName={currentUser.name}
+                  zmw={zmw}
+                  onSaveVoucher={handleSaveIcdfmisVoucher}
+                  onExecuteTreasuryGate={handleExecuteTreasuryGate}
+                  onDeleteVoucher={handleDeleteIcdfmisVoucher}
+                />
+              </div>
+            )}
+
+            {/* TAB CONTENT: GRZ iCDFMIS MONITORING SEP & DATA QUERIES */}
+            {adminSubTab === 'sep_queries' && (
+              <IcdfmisSepDataQueriesPanel
                 constScope={constScope}
                 constituencies={constScope ? dbConstituencies.filter((c) => normalizeConstituencyKey(c.name) === normalizeConstituencyKey(constScope)) : dbConstituencies}
                 projects={projects}
                 applications={applications}
                 requests={requests}
-                appraisals={filterIcdfmisByScope(
-                  mergeTenderAppraisals(
-                    mergeSystematicAppraisals(
-                      dbIcdfmisAppraisals,
-                      buildDefaultAppraisals(projects, applications, requests),
-                      applications,
-                      requests,
-                      dbConstituencies
-                    ),
-                    tenderBids,
-                    announcements,
-                    dbConstituencies
-                  ),
-                  constScope
-                )}
+                tenderBids={tenderBids}
                 committees={filterIcdfmisByScope(
                   dbIcdfmisCommittees.length > 0 ? dbIcdfmisCommittees : buildDefaultWdcCommittees(dbConstituencies),
                   constScope
                 )}
-                currentUserName={currentUser.name}
-                zmw={zmw}
-                onSaveAppraisal={handleSaveIcdfmisAppraisal}
-                onDeleteAppraisal={handleDeleteIcdfmisAppraisal}
-                onSaveCommittee={handleSaveIcdfmisCommittee}
-                onDeleteCommittee={handleDeleteIcdfmisCommittee}
-              />
-            )}
-
-            {/* TAB CONTENT: GRZ iCDFMIS CONTRACTS & IPC TRACKING */}
-            {adminSubTab === 'contracts_ipc' && (
-              <IcdfmisContractsIpcPanel
-                constScope={constScope}
-                projects={projects}
-                contracts={filterIcdfmisByScope(
-                  mergeTenderContracts(
-                    mergeSystematicContracts(
-                      dbIcdfmisContracts,
-                      buildDefaultContractsFromProjects(projects),
-                      requests,
-                      dbConstituencies
-                    ),
-                    tenderBids,
-                    announcements,
-                    dbConstituencies,
-                    projects
-                  ),
-                  constScope
-                )}
-                zmw={zmw}
-                onSaveContract={handleSaveIcdfmisContract}
-                onDeleteContract={handleDeleteIcdfmisContract}
-              />
-            )}
-
-            {/* TAB CONTENT: GRZ iCDFMIS CDF CASHBOOK & PAYMENT VOUCHERS */}
-            {adminSubTab === 'cashbook_vouchers' && (
-              <IcdfmisCashbookVouchersPanel
-                constScope={constScope}
-                constituencies={constScope ? dbConstituencies.filter((c) => normalizeConstituencyKey(c.name) === normalizeConstituencyKey(constScope)) : dbConstituencies}
-                projects={projects}
-                applications={applications}
                 vouchers={filterIcdfmisByScope(
                   mergeTenderVouchers(
                     mergeSystematicVouchers(
@@ -7064,25 +8857,6 @@ export default function App() {
                   ),
                   constScope
                 )}
-                currentUserName={currentUser.name}
-                zmw={zmw}
-                onSaveVoucher={handleSaveIcdfmisVoucher}
-                onDeleteVoucher={handleDeleteIcdfmisVoucher}
-              />
-            )}
-
-            {/* TAB CONTENT: GRZ iCDFMIS MONITORING SEP & DATA QUERIES */}
-            {adminSubTab === 'sep_queries' && (
-              <IcdfmisSepDataQueriesPanel
-                constScope={constScope}
-                constituencies={constScope ? dbConstituencies.filter((c) => normalizeConstituencyKey(c.name) === normalizeConstituencyKey(constScope)) : dbConstituencies}
-                projects={projects}
-                applications={applications}
-                committees={filterIcdfmisByScope(
-                  dbIcdfmisCommittees.length > 0 ? dbIcdfmisCommittees : buildDefaultWdcCommittees(dbConstituencies),
-                  constScope
-                )}
-                vouchers={filterIcdfmisByScope(dbIcdfmisVouchers, constScope)}
                 zmw={zmw}
               />
             )}
@@ -7569,6 +9343,27 @@ export default function App() {
 
               return (
                 <div className="space-y-5">
+                  <div className="bg-amber-50/70 border border-amber-200 rounded-2xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                    <div className="space-y-1">
+                      <div className="flex items-center gap-2 text-xs font-bold text-amber-950">
+                        <span>✉️ Intake &amp; Email Decision Desk (No Stage Processing Here)</span>
+                        <span className="bg-white border border-amber-200 text-amber-900 text-[10px] font-mono px-2 py-0.5 rounded-full tabular-nums">
+                          {adminTabIncoming.counts.requests} awaiting screening
+                        </span>
+                      </div>
+                      <p className="text-[11px] text-amber-900 leading-relaxed">
+                        Use this tab only to review citizen infrastructure proposals and email an <strong>Approved</strong>, <strong>Under Review</strong>, or <strong>Rejected</strong> decision to the applicant. Approved requests automatically enter <strong>WDC &amp; Appraisals</strong> and proceed through <strong>Requisitions → Cashbook Release → Contracts &amp; IPCs → Live Projects</strong>.
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setAdminSubTab('wdc_appraisals')}
+                      className="bg-amber-900 hover:bg-amber-800 text-white text-[11px] font-bold px-3.5 py-2 rounded-xl cursor-pointer whitespace-nowrap shrink-0"
+                    >
+                      Open WDC &amp; Appraisals →
+                    </button>
+                  </div>
+
                   <div className="bg-white border border-bo rounded-2xl p-5 shadow-sm space-y-4">
                     <div className="flex flex-wrap items-center justify-between gap-3 border-b border-bo pb-3">
                       <div>
@@ -7581,7 +9376,7 @@ export default function App() {
                           )}
                         </h3>
                         <p className="text-xs text-mu mt-0.5">
-                          Review community project suggestions, inspect citizen votes and comments, evaluate viability with AI, or update approval status.
+                          Communicate Approved or Rejected intake decisions via Email with an optional note; departmental tabs execute appraisal, procurement, and Treasury payment.
                         </p>
                       </div>
                       <div className="inline-flex bg-bg border border-bo rounded-xl p-1 text-xs">
@@ -7652,7 +9447,12 @@ export default function App() {
 
                   {filteredAdminRequests.length > 0 ? (
                     <div className="grid grid-cols-1 xl:grid-cols-2 gap-4">
-                      {filteredAdminRequests.map((r) => (
+                      {filteredAdminRequests.map((r) => {
+                        const reqStage = resolveRequestStage(r);
+                        const reqRoute = getStageRouteDescriptor('request', reqStage);
+                        const isBusy = reqEmailBusyId === r.id;
+                        const noteValue = reqEmailNotes[r.id] ?? '';
+                        return (
                         <div key={r.id} className="bg-white border border-bo rounded-2xl p-5 shadow-sm space-y-3 flex flex-col justify-between">
                           <div className="space-y-3">
                             <div className="flex justify-between items-start gap-3">
@@ -7679,6 +9479,23 @@ export default function App() {
                                     {r.beneficiaries ? ` · ${Number(r.beneficiaries).toLocaleString()} beneficiaries` : ''}
                                   </p>
                                 )}
+                                <div className="flex flex-wrap items-center gap-2 mt-1.5 text-[11px]">
+                                  <span className="text-mu">
+                                    ✉️ <strong className="text-ink">{r.submitterEmail?.trim() || 'No email on file'}</strong>
+                                  </span>
+                                  {r.decisionEmailStatus && (
+                                    <span className={`text-[10px] font-bold px-2 py-0.5 rounded-full border ${
+                                      r.decisionEmailStatus === 'Sent'
+                                        ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                                        : r.decisionEmailStatus === 'Failed'
+                                          ? 'bg-red-50 text-red-700 border-red-200'
+                                          : 'bg-slate-100 text-slate-600 border-slate-200'
+                                    }`}>
+                                      Email: {r.decisionEmailStatus}
+                                      {r.decisionEmailSentAt ? ` (${r.decisionEmailSentAt.slice(0, 10)})` : ''}
+                                    </span>
+                                  )}
+                                </div>
                               </div>
                               <div className="flex flex-col items-end gap-1 shrink-0">
                                 <span className={`text-[10px] uppercase font-bold px-2.5 py-0.5 rounded-full ${
@@ -7698,24 +9515,34 @@ export default function App() {
                               {r.desc}
                             </p>
 
-                            {(() => {
-                              const stage = resolveRequestStage(r);
-                              return (
-                                <PipelineStageStepper
-                                  kind="request"
-                                  currentStage={stage}
-                                  compact
-                                  linkedProjectId={r.linkedProjectId || (stage === 'Live in Public Registry' ? buildPromotedProjectId(r.id) : undefined)}
-                                  constituency={r.constituency}
-                                  onSelectStage={(targetStage) => handleTransitionRequestStage(r.id, targetStage as ProjectPipelineStage)}
-                                  onViewInProjects={() => setActiveTab('projects')}
-                                  onViewInConstituency={(c) => {
-                                    setSelectedConstName(c);
-                                    setActiveTab('constituencies');
-                                  }}
-                                />
-                              );
-                            })()}
+                            {r.adminDecisionNote && (
+                              <div className="bg-indigo-50/60 border border-indigo-200 rounded-xl px-3 py-2 text-[11px] text-indigo-950">
+                                <strong className="font-semibold">Last Emailed Note:</strong> {r.adminDecisionNote}
+                              </div>
+                            )}
+
+                            <div className="flex flex-wrap items-center justify-between gap-2 bg-slate-50 border border-bo rounded-xl px-3 py-2 text-[11px]">
+                              <span className="text-mu">
+                                {r.status === 'Rejected' ? (
+                                  <>
+                                    Intake Outcome: <strong className="text-red-700">Rejected (Applicant Notified)</strong>
+                                  </>
+                                ) : reqRoute.currentTab.tabId === 'requests' ? (
+                                  <>
+                                    Intake Status: <strong className="text-amber-800">Awaiting Intake Email Decision</strong>
+                                  </>
+                                ) : (
+                                  <>
+                                    Notified Department: <strong className="text-forest">{reqRoute.currentTab.label}</strong>
+                                  </>
+                                )}
+                              </span>
+                              {r.decisionEmailSentAt && (
+                                <span className="text-[10px] font-mono text-mu">
+                                  Email {r.decisionEmailStatus || 'Logged'} · {r.decisionEmailSentAt.slice(0, 10)}
+                                </span>
+                              )}
+                            </div>
 
                             {r.comments && r.comments.length > 0 && (
                               <div className="bg-bg/60 border border-bo/60 rounded-xl p-3 space-y-1">
@@ -7731,54 +9558,76 @@ export default function App() {
                             )}
                           </div>
 
-                          <div className="space-y-2 pt-2 border-t border-bo/60">
+                          <div className="space-y-2.5 pt-2 border-t border-bo/60">
+                            <input
+                              type="text"
+                              value={noteValue}
+                              onChange={(e) => setReqEmailNotes((prev) => ({ ...prev, [r.id]: e.target.value }))}
+                              placeholder="Optional email note to citizen (e.g. reason for approval/rejection or missing BOQ details)..."
+                              className="w-full px-3 py-1.5 border border-bo rounded-lg text-[11px] bg-slate-50 focus:bg-white focus:outline-none focus:border-forest"
+                            />
                             <div className="flex flex-wrap gap-1.5">
                               <button
                                 type="button"
                                 onClick={() => { setSelectedRequest(r); setReqReviewOpen(true); }}
-                                className="flex items-center gap-1 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 text-[11px] font-bold px-3 py-1.5 rounded-lg cursor-pointer transition-colors"
+                                className="flex items-center gap-1 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 text-[11px] font-bold px-3 py-1.5 rounded-lg cursor-pointer transition-colors whitespace-nowrap shrink-0"
                               >
                                 <Eye className="w-3.5 h-3.5" /> Full Review
                               </button>
                               <button
                                 type="button"
-                                onClick={() => handleUpdateReqStatus(r.id, 'Approved')}
-                                className="bg-emerald-100 hover:bg-emerald-200 text-emerald-800 text-[11px] font-bold px-3 py-1.5 rounded-lg cursor-pointer transition-colors"
+                                disabled={isBusy}
+                                onClick={() => handleUpdateReqStatus(r.id, 'Approved', noteValue)}
+                                className="bg-emerald-100 hover:bg-emerald-200 disabled:opacity-50 text-emerald-800 text-[11px] font-bold px-3 py-1.5 rounded-lg cursor-pointer transition-colors whitespace-nowrap shrink-0"
                               >
-                                ✅ Approve
+                                {isBusy ? 'Sending...' : '✉️ Approve & Email'}
                               </button>
                               <button
                                 type="button"
-                                onClick={() => handleUpdateReqStatus(r.id, 'Under Review')}
-                                className="bg-blue-50 hover:bg-blue-100 text-blue-700 text-[11px] font-bold px-3 py-1.5 rounded-lg cursor-pointer transition-colors"
+                                disabled={isBusy}
+                                onClick={() => handleUpdateReqStatus(r.id, 'Under Review', noteValue)}
+                                className="bg-blue-50 hover:bg-blue-100 disabled:opacity-50 text-blue-700 text-[11px] font-bold px-3 py-1.5 rounded-lg cursor-pointer transition-colors whitespace-nowrap shrink-0"
                               >
-                                🔍 Under Review
+                                🔍 Under Review &amp; Email
                               </button>
                               <button
                                 type="button"
-                                onClick={() => handleUpdateReqStatus(r.id, 'Rejected')}
-                                className="bg-red-100 hover:bg-red-200 text-red-800 text-[11px] font-bold px-3 py-1.5 rounded-lg cursor-pointer transition-colors"
+                                disabled={isBusy}
+                                onClick={() => handleUpdateReqStatus(r.id, 'Rejected', noteValue)}
+                                className="bg-red-100 hover:bg-red-200 disabled:opacity-50 text-red-800 text-[11px] font-bold px-3 py-1.5 rounded-lg cursor-pointer transition-colors whitespace-nowrap shrink-0"
                               >
-                                ❌ Reject
+                                ❌ Reject &amp; Email
                               </button>
+                              {r.submitterEmail?.trim() && (
+                                <button
+                                  type="button"
+                                  disabled={isBusy}
+                                  onClick={() => handleResendRequestEmail(r, noteValue)}
+                                  className="bg-slate-100 hover:bg-slate-200 disabled:opacity-50 text-slate-800 text-[11px] font-bold px-2.5 py-1.5 rounded-lg cursor-pointer transition-colors whitespace-nowrap shrink-0"
+                                >
+                                  ↻ Resend Email
+                                </button>
+                              )}
                               <button
                                 type="button"
                                 onClick={() => { setSelectedRequest(r); handleAnalyzeRequest(r); }}
-                                className="bg-purple-50 hover:bg-purple-100 text-purple-700 text-[11px] font-bold px-3 py-1.5 rounded-lg cursor-pointer transition-colors"
+                                className="bg-purple-50 hover:bg-purple-100 text-purple-700 text-[11px] font-bold px-3 py-1.5 rounded-lg cursor-pointer transition-colors whitespace-nowrap shrink-0"
                               >
                                 🤖 AI Evaluate
                               </button>
-                              <button
-                                type="button"
-                                onClick={() => { setFocusedTrackerId(r.id); setAdminSubTab('fund_loan_tracker'); }}
-                                className="bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-200 text-[11px] font-bold px-3 py-1.5 rounded-lg cursor-pointer transition-colors"
-                              >
-                                💰 Track Funds
-                              </button>
+                              {r.status === 'Approved' && reqRoute.currentTab.tabId !== 'requests' && (
+                                <button
+                                  type="button"
+                                  onClick={() => setAdminSubTab(reqRoute.currentTab.tabId)}
+                                  className="bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-200 text-[11px] font-bold px-3 py-1.5 rounded-lg cursor-pointer transition-colors whitespace-nowrap shrink-0"
+                                >
+                                  Open {reqRoute.currentTab.label} →
+                                </button>
+                              )}
                               <button
                                 type="button"
                                 onClick={() => handleDeleteRequest(r.id)}
-                                className="flex items-center gap-1 bg-red-50 hover:bg-red-100 text-red-600 text-[11px] font-bold px-3 py-1.5 rounded-lg cursor-pointer transition-colors ml-auto"
+                                className="flex items-center gap-1 bg-red-50 hover:bg-red-100 text-red-600 text-[11px] font-bold px-3 py-1.5 rounded-lg cursor-pointer transition-colors ml-auto whitespace-nowrap shrink-0"
                               >
                                 <Trash2 className="w-3.5 h-3.5" /> Delete
                               </button>
@@ -7813,7 +9662,8 @@ export default function App() {
                             )}
                           </div>
                         </div>
-                      ))}
+                        );
+                      })}
                     </div>
                   ) : (
                     <div className="bg-white border border-bo rounded-2xl p-10 text-center text-xs text-mu">
@@ -7822,6 +9672,27 @@ export default function App() {
                         : 'No citizen requests match the current search or status filter.'}
                     </div>
                   )}
+
+                  <StageMovementTable
+                    requests={requests}
+                    applications={applications}
+                    vouchers={filterIcdfmisByScope(
+                      mergeTenderVouchers(
+                        mergeSystematicVouchers(
+                          dbIcdfmisVouchers,
+                          applications,
+                          requests,
+                          dbConstituencies
+                        ),
+                        tenderBids,
+                        announcements,
+                        dbConstituencies
+                      ),
+                      constScope
+                    )}
+                    zmw={zmw}
+                    onNavigateDepartment={(t) => setAdminSubTab(t)}
+                  />
                 </div>
               );
             })()}
@@ -8244,7 +10115,9 @@ export default function App() {
 
             {/* TAB CONTENT: PAYMENTS */}
             {adminSubTab === 'payments' && (
-              <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+              <div className="space-y-6">
+                <AdminPaymentGatewaysPanel />
+                <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
                 {/* Active Gateways Table */}
                 <div className="lg:col-span-8 bg-white border border-bo rounded-2xl p-5 shadow-sm space-y-4">
                   <div className="border-b border-bo pb-2 flex justify-between items-center">
@@ -8425,11 +10298,57 @@ export default function App() {
                   </form>
                 </div>
               </div>
+              </div>
             )}
 
             {/* TAB CONTENT: SUPPORT APPLICATIONS & ANOMALY DETECTION */}
             {adminSubTab === 'support' && (
               <div className="space-y-6">
+                <div className="bg-emerald-50/70 border border-emerald-200 rounded-2xl p-4 space-y-2.5">
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                    <div className="space-y-0.5">
+                      <div className="flex items-center gap-2 text-xs font-bold text-emerald-950">
+                        <span>✉️ Application Intake &amp; Email Decision Desk</span>
+                        <span className="bg-white border border-emerald-200 text-emerald-900 text-[10px] font-mono px-2 py-0.5 rounded-full tabular-nums">
+                          {adminTabIncoming.counts.support} awaiting intake screening
+                        </span>
+                      </div>
+                      <p className="text-[11px] text-emerald-900 leading-relaxed">
+                        Send <strong>Approved</strong> or <strong>Rejected</strong> intake decisions via Email here. Departmental approvals, requisitions, and fund releases happen in downstream departments—not here.
+                      </p>
+                    </div>
+                    <div className="flex flex-wrap gap-1.5 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => setAdminSubTab('bursary_schedules')}
+                        className="bg-white hover:bg-emerald-100 text-emerald-900 border border-emerald-300 text-[11px] font-bold px-3 py-1.5 rounded-lg cursor-pointer whitespace-nowrap"
+                      >
+                        Bursary Schedules →
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setAdminSubTab('wdc_appraisals')}
+                        className="bg-emerald-800 hover:bg-emerald-900 text-white text-[11px] font-bold px-3 py-1.5 rounded-lg cursor-pointer whitespace-nowrap"
+                      >
+                        WDC &amp; Appraisals →
+                      </button>
+                    </div>
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 text-[11px]">
+                    <div className="bg-white/90 border border-emerald-200/80 rounded-xl p-2.5">
+                      <strong className="text-emerald-950 block">🎓 Bursary Applications</strong>
+                      <span className="text-mu">Approved here → <strong>Bursary Schedules</strong> → Requisitions → Cashbook Release</span>
+                    </div>
+                    <div className="bg-white/90 border border-emerald-200/80 rounded-xl p-2.5">
+                      <strong className="text-emerald-950 block">💼 Grants, Loans &amp; Farm Support</strong>
+                      <span className="text-mu">Approved here → <strong>WDC &amp; Appraisals</strong> → Requisitions → Cashbook Release → Fund Tracking</span>
+                    </div>
+                    <div className="bg-white/90 border border-emerald-200/80 rounded-xl p-2.5">
+                      <strong className="text-emerald-950 block">🏗️ Community Requests &amp; Tenders</strong>
+                      <span className="text-mu">Handled separately under <strong>Citizen Requests</strong> and <strong>Tender Bids</strong>.</span>
+                    </div>
+                  </div>
+                </div>
                 {/* AI Anomaly Detection Controller */}
                 <div className="bg-slate-900 border border-slate-800 rounded-2xl p-5 text-white shadow-xl flex flex-col md:flex-row items-center justify-between gap-4">
                   <div className="space-y-1">
@@ -8580,125 +10499,176 @@ export default function App() {
                   </div>
 
                   {applications.length > 0 ? (
-                    <div className="overflow-x-auto">
-                      <table className="w-full text-left text-xs border-collapse">
-                        <thead>
-                          <tr className="border-b border-bo bg-slate-50 text-mu font-semibold">
-                            <th className="p-3">Applicant (NRC)</th>
-                            <th className="p-3">Category</th>
-                            <th className="p-3">Constituency</th>
-                            <th className="p-3">Requested</th>
-                            <th className="p-3">GPS Coordinate Pin</th>
-                            <th className="p-3">Status</th>
-                            <th className="p-3 text-right">Actions</th>
-                          </tr>
-                        </thead>
-                        <tbody className="divide-y divide-bo/60">
-                          {applications.map((app) => (
-                            <tr key={app.id} className="hover:bg-slate-50/50 transition-colors">
-                              <td className="p-3">
-                                <div className="font-bold text-ink">{app.applicantName}</div>
-                                <div className="text-[10px] text-mu font-mono">
-                                  {app.nrc}{app.contact ? ` · ${app.contact}` : ''}
+                    <div className="space-y-4">
+                      {applications.map((app) => {
+                        const appStage = resolveApplicationStage(app);
+                        const appRoute = getStageRouteDescriptor('application', appStage, app.category);
+                        const isAppBusy = appEmailBusyId === app.id;
+                        const appNoteVal = appEmailNotes[app.id] ?? '';
+                        return (
+                          <article
+                            key={app.id}
+                            className="border border-bo rounded-2xl p-4 sm:p-5 bg-white space-y-3 hover:border-forest/40 transition-colors"
+                          >
+                            <div className="flex flex-wrap items-start justify-between gap-3">
+                              <div className="space-y-1 min-w-0">
+                                <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-mu">
+                                  <span className="font-mono font-bold text-ink">{app.id}</span>
+                                  <span aria-hidden="true">·</span>
+                                  <span className="font-semibold text-forest">{app.constituency}</span>
+                                  <span aria-hidden="true">·</span>
+                                  <span className="font-semibold text-slate-700">{app.category}</span>
+                                  <span aria-hidden="true">·</span>
+                                  <span className="font-mono">{app.date}</span>
                                 </div>
-                                {app.email && (
-                                  <div className="text-[10px] text-mu truncate max-w-[180px]">{app.email}</div>
-                                )}
-                              </td>
-                              <td className="p-3 font-semibold text-slate-700">{app.category}</td>
-                              <td className="p-3 text-mu font-medium">{app.constituency}</td>
-                              <td className="p-3 font-bold text-slate-800">
-                                {app.amount ? zmw(Number(app.amount)) : 'N/A'}
-                              </td>
-                              <td className="p-3">
-                                {app.lat != null && app.lng != null ? (
-                                  <span className="text-[10px] font-mono bg-green-50 text-green-700 border border-green-100 px-2 py-0.5 rounded">
-                                    📍 {app.lat.toFixed(4)}, {app.lng.toFixed(4)}
-                                  </span>
-                                ) : (
-                                  <span className="text-[10px] text-amber-700 font-medium">No Coordinates</span>
-                                )}
-                              </td>
-                              <td className="p-3">
-                                {(() => {
-                                  const appStage = resolveApplicationStage(app);
-                                  return (
-                                    <div className="space-y-1">
-                                      <span className={`px-2 py-0.5 rounded text-[10px] font-bold uppercase ${
-                                        app.status === 'Approved' ? 'bg-green-100 text-green-800' :
-                                        app.status === 'Rejected' ? 'bg-red-100 text-red-800' :
-                                        app.status === 'Under Review' ? 'bg-sky-100 text-sky-800' :
-                                        'bg-yellow-100 text-yellow-800'
-                                      }`}>
-                                        {app.status}
-                                      </span>
-                                      <div className="text-[10px] font-medium text-ink max-w-[160px] leading-tight">
-                                        {appStage}
-                                      </div>
-                                    </div>
-                                  );
-                                })()}
-                              </td>
-                              <td className="p-3 text-right space-x-1 whitespace-nowrap">
-                                {(() => {
-                                  const nextAppStage = getNextApplicationStage(resolveApplicationStage(app));
-                                  return nextAppStage ? (
-                                    <button
-                                      type="button"
-                                      onClick={() => handleTransitionApplicationStage(app.id, nextAppStage)}
-                                      title={`Advance to Stage: ${nextAppStage}`}
-                                      className="bg-forest hover:bg-leaf text-white text-[10px] font-bold px-2.5 py-1 rounded-lg cursor-pointer transition-colors"
-                                    >
-                                      Advance →
-                                    </button>
-                                  ) : null;
-                                })()}
+                                <h4 className="font-serif font-bold text-base text-ink">
+                                  {app.applicantName}
+                                </h4>
+                                <div className="text-[11px] text-mu font-mono flex flex-wrap items-center gap-2">
+                                  <span>NRC: {app.nrc}</span>
+                                  {app.contact && <span>· {app.contact}</span>}
+                                  <span className="font-sans">· ✉️ <strong className="text-ink">{app.email?.trim() || 'No email on file'}</strong></span>
+                                  {app.decisionEmailStatus && (
+                                    <span className={`font-sans text-[10px] font-bold px-2 py-0.5 rounded-full border ${
+                                      app.decisionEmailStatus === 'Sent'
+                                        ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                                        : app.decisionEmailStatus === 'Failed'
+                                          ? 'bg-red-50 text-red-700 border-red-200'
+                                          : 'bg-slate-100 text-slate-600 border-slate-200'
+                                    }`}>
+                                      Email: {app.decisionEmailStatus}
+                                    </span>
+                                  )}
+                                  {app.lat != null && app.lng != null ? (
+                                    <span className="bg-green-50 text-green-700 border border-green-100 px-2 py-0.5 rounded">
+                                      📍 {app.lat.toFixed(4)}, {app.lng.toFixed(4)}
+                                    </span>
+                                  ) : (
+                                    <span className="text-amber-700 font-sans font-medium">No Coordinates</span>
+                                  )}
+                                </div>
+                              </div>
+
+                              <div className="text-right space-y-1 shrink-0">
+                                <div className="font-mono font-bold text-base text-ink tabular-nums">
+                                  {app.amount ? zmw(Number(app.amount)) : 'N/A'}
+                                </div>
+                                <span
+                                  className={`inline-block px-2 py-0.5 rounded text-[10px] font-bold uppercase ${
+                                    app.status === 'Approved'
+                                      ? 'bg-green-100 text-green-800'
+                                      : app.status === 'Rejected'
+                                        ? 'bg-red-100 text-red-800'
+                                        : app.status === 'Under Review'
+                                          ? 'bg-sky-100 text-sky-800'
+                                          : 'bg-yellow-100 text-yellow-800'
+                                  }`}
+                                >
+                                  {app.status}
+                                </span>
+                              </div>
+                            </div>
+
+                            {app.purpose && (
+                              <p className="text-xs text-slate-700 bg-slate-50/70 border border-bo/60 rounded-xl px-3 py-2 leading-relaxed">
+                                {app.purpose}
+                              </p>
+                            )}
+
+                            {app.adminDecisionNote && (
+                              <div className="bg-indigo-50/60 border border-indigo-200 rounded-xl px-3 py-2 text-[11px] text-indigo-950">
+                                <strong className="font-semibold">Last Emailed Note:</strong> {app.adminDecisionNote}
+                              </div>
+                            )}
+
+                            <PipelineStageStepper
+                              kind="application"
+                              currentStage={appStage}
+                              appCategory={app.category}
+                              compact
+                              onNavigateAdminTab={(t) => setAdminSubTab(t)}
+                            />
+
+                            <div className="space-y-2 pt-2 border-t border-bo/60">
+                              <input
+                                type="text"
+                                value={appNoteVal}
+                                onChange={(e) => setAppEmailNotes((prev) => ({ ...prev, [app.id]: e.target.value }))}
+                                placeholder="Optional email note to applicant (e.g. WDC/Bursary next step or reason for rejection)..."
+                                className="w-full px-3 py-1.5 border border-bo rounded-lg text-[11px] bg-slate-50 focus:bg-white focus:outline-none focus:border-forest"
+                              />
+                              <div className="flex flex-wrap items-center gap-1.5">
                                 <button
                                   type="button"
-                                  onClick={() => handleUpdateApplicationStatus(app.id, 'Approved')}
-                                  className="bg-green-50 hover:bg-green-100 text-green-700 text-[10px] font-bold px-2 py-1 rounded-lg cursor-pointer"
+                                  disabled={isAppBusy}
+                                  onClick={() => handleUpdateApplicationStatus(app.id, 'Approved', appNoteVal)}
+                                  className="bg-green-50 hover:bg-green-100 disabled:opacity-50 text-green-800 border border-green-200 text-[11px] font-bold px-2.5 py-1.5 rounded-lg cursor-pointer whitespace-nowrap shrink-0"
                                 >
-                                  Approve
+                                  {isAppBusy ? 'Sending...' : '✉️ Approve & Email'}
                                 </button>
                                 <button
                                   type="button"
-                                  onClick={() => handleUpdateApplicationStatus(app.id, 'Rejected')}
-                                  className="bg-red-50 hover:bg-red-100 text-red-700 text-[10px] font-bold px-2 py-1 rounded-lg cursor-pointer"
+                                  disabled={isAppBusy}
+                                  onClick={() => handleUpdateApplicationStatus(app.id, 'Rejected', appNoteVal)}
+                                  className="bg-red-50 hover:bg-red-100 disabled:opacity-50 text-red-700 border border-red-200 text-[11px] font-bold px-2.5 py-1.5 rounded-lg cursor-pointer whitespace-nowrap shrink-0"
                                 >
-                                  Reject
+                                  ❌ Reject &amp; Email
                                 </button>
+                                {app.email?.trim() && (
+                                  <button
+                                    type="button"
+                                    disabled={isAppBusy}
+                                    onClick={() => handleResendApplicationEmail(app, appNoteVal)}
+                                    className="bg-slate-100 hover:bg-slate-200 disabled:opacity-50 text-slate-800 text-[11px] font-bold px-2.5 py-1.5 rounded-lg cursor-pointer whitespace-nowrap shrink-0"
+                                  >
+                                    ↻ Resend Email
+                                  </button>
+                                )}
                                 <button
                                   type="button"
                                   onClick={() => {
                                     setSelectedApplication(app);
                                     handleAnalyzeApplication(app);
                                   }}
-                                  className="bg-indigo-600 hover:bg-indigo-700 text-white text-[10px] font-bold px-2.5 py-1 rounded-lg cursor-pointer transition-colors"
+                                  className="bg-indigo-600 hover:bg-indigo-700 text-white text-[11px] font-bold px-3 py-1.5 rounded-lg cursor-pointer transition-colors whitespace-nowrap shrink-0"
                                 >
-                                  🤖 Review
+                                  🤖 AI Review
                                 </button>
-                                <button
-                                  type="button"
-                                  onClick={() => {
-                                    setFocusedTrackerId(app.id);
-                                    setAdminSubTab('fund_loan_tracker');
-                                  }}
-                                  className="bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-200 text-[10px] font-bold px-2 py-1 rounded-lg cursor-pointer transition-colors"
-                                >
-                                  💰 Track
-                                </button>
+                                {appRoute.isFundingLanded ? (
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setFocusedTrackerId(app.id);
+                                      setAdminSubTab('fund_loan_tracker');
+                                    }}
+                                    className="bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-200 text-[11px] font-bold px-2.5 py-1.5 rounded-lg cursor-pointer transition-colors whitespace-nowrap shrink-0"
+                                  >
+                                    💰 Track Funds
+                                  </button>
+                                ) : (
+                                  app.status === 'Approved' &&
+                                  appRoute.currentTab.tabId !== 'support' && (
+                                    <button
+                                      type="button"
+                                      onClick={() => setAdminSubTab(appRoute.currentTab.tabId)}
+                                      className="bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-200 text-[11px] font-bold px-2.5 py-1.5 rounded-lg cursor-pointer transition-colors whitespace-nowrap shrink-0"
+                                    >
+                                      Open {appRoute.currentTab.label} →
+                                    </button>
+                                  )
+                                )}
                                 <button
                                   type="button"
                                   onClick={() => handleDeleteApplication(app.id)}
-                                  className="bg-red-50 hover:bg-red-100 text-red-600 text-[10px] font-bold px-2 py-1 rounded-lg cursor-pointer transition-colors inline-flex items-center gap-0.5"
+                                  className="bg-red-50 hover:bg-red-100 text-red-600 text-[11px] font-bold px-2.5 py-1.5 rounded-lg cursor-pointer transition-colors inline-flex items-center gap-1 ml-auto whitespace-nowrap shrink-0"
                                 >
                                   <Trash2 className="w-3 h-3" /> Delete
                                 </button>
-                              </td>
-                            </tr>
-                          ))}
-                        </tbody>
-                      </table>
+                              </div>
+                            </div>
+                          </article>
+                        );
+                      })}
                     </div>
                   ) : (
                     <p className="text-xs text-mu italic py-4 text-center">No applications logged in the system yet.</p>
@@ -8724,9 +10694,8 @@ export default function App() {
                     <PipelineStageStepper
                       kind="application"
                       currentStage={resolveApplicationStage(selectedApplication)}
-                      onSelectStage={(stage) =>
-                        handleTransitionApplicationStage(selectedApplication.id, stage as SupportPipelineStage)
-                      }
+                      appCategory={selectedApplication.category}
+                      onNavigateAdminTab={(t) => setAdminSubTab(t)}
                     />
 
                     <div className="grid grid-cols-1 md:grid-cols-3 gap-6 text-xs">
@@ -8944,21 +10913,42 @@ export default function App() {
                           className="w-full px-3 py-1.5 bg-white border border-bo rounded-lg text-xs focus:outline-none focus:border-indigo-500"
                         />
                       </div>
-                      <div className="space-y-1">
-                        <label className="text-[11px] text-mu font-semibold block">Link to Existing Project (optional)</label>
-                        <select
-                          aria-label="Link to Existing Project"
-                          value={newAnnLinkedProjectId}
-                          onChange={(e) => setNewAnnLinkedProjectId(e.target.value)}
-                          className="w-full px-3 py-1.5 bg-white border border-bo rounded-lg text-xs focus:outline-none focus:border-indigo-500"
-                        >
-                          <option value="">Auto-create live project on Contract Activation</option>
-                          {projects.slice(0, 60).map((p) => (
-                            <option key={p.id} value={p.id}>
-                              {p.id} · {p.name} ({p.constituency})
-                            </option>
-                          ))}
-                        </select>
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                        <div className="space-y-1">
+                          <label className="text-[11px] text-mu font-semibold block">Link to Existing Project (optional)</label>
+                          <select
+                            aria-label="Link to Existing Project"
+                            value={newAnnLinkedProjectId}
+                            onChange={(e) => setNewAnnLinkedProjectId(e.target.value)}
+                            className="w-full px-3 py-1.5 bg-white border border-bo rounded-lg text-xs focus:outline-none focus:border-indigo-500"
+                          >
+                            <option value="">Auto-create live project on Contract Activation</option>
+                            {projects.slice(0, 60).map((p) => (
+                              <option key={p.id} value={p.id}>
+                                {p.id} · {p.name} ({p.constituency})
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+                        <div className="space-y-1">
+                          <label className="text-[11px] text-mu font-semibold block">Link to Community Request (optional)</label>
+                          <select
+                            aria-label="Link to Community Request"
+                            value={newAnnLinkedRequestId}
+                            onChange={(e) => setNewAnnLinkedRequestId(e.target.value)}
+                            className="w-full px-3 py-1.5 bg-white border border-bo rounded-lg text-xs focus:outline-none focus:border-indigo-500"
+                          >
+                            <option value="">Standalone tender (no citizen request linked)</option>
+                            {requests
+                              .filter((r) => resolveRequestStage(r) !== 'Rejected / Deferred')
+                              .slice(0, 40)
+                              .map((r) => (
+                                <option key={r.id} value={r.id}>
+                                  {r.id} · {r.name} ({r.constituency})
+                                </option>
+                              ))}
+                          </select>
+                        </div>
                       </div>
                     </div>
                   )}
@@ -9526,46 +11516,39 @@ export default function App() {
             {/* Body — scrollable */}
             <div className="overflow-y-auto flex-1 p-5 space-y-5">
 
-              {/* Status badge */}
-              <div className="flex items-center justify-between">
-                <span className="text-[10px] font-bold text-mu uppercase tracking-wider">Current status</span>
-                <span className={`text-[10px] uppercase font-bold px-3 py-1 rounded-full ${
-                  selectedRequest.status === 'Approved' ? 'bg-emerald-100 text-emerald-700' :
-                  selectedRequest.status === 'Rejected' ? 'bg-red-100 text-red-700' :
-                  selectedRequest.status === 'Under Review' ? 'bg-blue-100 text-blue-700' :
-                  'bg-amber-100 text-amber-700'
-                }`}>{selectedRequest.status}</span>
+              {/* Status & email delivery badge */}
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-[10px] font-bold text-mu uppercase tracking-wider">Intake decision &amp; email status</span>
+                <div className="flex items-center gap-1.5">
+                  {selectedRequest.decisionEmailStatus && (
+                    <span className={`text-[10px] font-bold px-2.5 py-1 rounded-full border ${
+                      selectedRequest.decisionEmailStatus === 'Sent'
+                        ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                        : selectedRequest.decisionEmailStatus === 'Failed'
+                          ? 'bg-red-50 text-red-700 border-red-200'
+                          : 'bg-slate-100 text-slate-600 border-slate-200'
+                    }`}>
+                      Email: {selectedRequest.decisionEmailStatus}
+                    </span>
+                  )}
+                  <span className={`text-[10px] uppercase font-bold px-3 py-1 rounded-full ${
+                    selectedRequest.status === 'Approved' ? 'bg-emerald-100 text-emerald-700' :
+                    selectedRequest.status === 'Rejected' ? 'bg-red-100 text-red-700' :
+                    selectedRequest.status === 'Under Review' ? 'bg-blue-100 text-blue-700' :
+                    'bg-amber-100 text-amber-700'
+                  }`}>{selectedRequest.status}</span>
+                </div>
               </div>
 
-              {(() => {
-                const modalStage = resolveRequestStage(selectedRequest);
-                return (
-                  <PipelineStageStepper
-                    kind="request"
-                    currentStage={modalStage}
-                    compact
-                    linkedProjectId={
-                      selectedRequest.linkedProjectId ||
-                      (modalStage === 'Live in Public Registry' ? buildPromotedProjectId(selectedRequest.id) : undefined)
-                    }
-                    constituency={selectedRequest.constituency}
-                    onSelectStage={(stage) =>
-                      handleTransitionRequestStage(selectedRequest.id, stage as ProjectPipelineStage)
-                    }
-                    onViewInProjects={() => {
-                      setReqReviewOpen(false);
-                      setSelectedRequest(null);
-                      setActiveTab('projects');
-                    }}
-                    onViewInConstituency={(c) => {
-                      setReqReviewOpen(false);
-                      setSelectedRequest(null);
-                      setSelectedConstName(c);
-                      setActiveTab('constituencies');
-                    }}
-                  />
-                );
-              })()}
+              <div className="bg-amber-50/70 border border-amber-200 rounded-xl px-3.5 py-2.5 text-xs text-amber-950 flex flex-wrap items-center justify-between gap-2">
+                <span>
+                  {selectedRequest.status === 'Rejected'
+                    ? 'Closed at intake — applicant notified.'
+                    : selectedRequest.status === 'Approved'
+                      ? 'Approved proposals route to WDC & Appraisals; monitor sequential stages in the Stage Movement Table.'
+                      : 'Requests tab performs intake communication only; email Approved or Rejected to proceed.'}
+                </span>
+              </div>
 
               {/* Info grid */}
               <div className="grid grid-cols-2 gap-3">
@@ -9597,10 +11580,30 @@ export default function App() {
 
               {/* Full description — no truncation */}
               <div className="space-y-1.5">
-                <span className="text-[10px] font-bold text-mu uppercase tracking-wider">Full description & reasons</span>
+                <span className="text-[10px] font-bold text-mu uppercase tracking-wider">Full description &amp; reasons</span>
                 <div className="bg-slate-50 border border-bo rounded-xl p-4 text-xs text-ink leading-relaxed whitespace-pre-wrap">
                   {selectedRequest.desc}
                 </div>
+              </div>
+
+              {selectedRequest.adminDecisionNote && (
+                <div className="bg-indigo-50/70 border border-indigo-200 rounded-xl p-3 text-xs text-indigo-950">
+                  <strong className="font-semibold block text-[10px] uppercase tracking-wider text-indigo-700 mb-0.5">Last Emailed Note</strong>
+                  {selectedRequest.adminDecisionNote}
+                </div>
+              )}
+
+              <div className="space-y-1.5">
+                <label className="text-[10px] font-bold text-mu uppercase tracking-wider block">
+                  Email Decision Note to Applicant (Optional)
+                </label>
+                <input
+                  type="text"
+                  value={reqEmailNotes[selectedRequest.id] ?? ''}
+                  onChange={(e) => setReqEmailNotes((prev) => ({ ...prev, [selectedRequest.id]: e.target.value }))}
+                  placeholder="Include next steps or reason for approval/rejection in the email..."
+                  className="w-full px-3 py-2 border border-bo rounded-xl text-xs bg-white focus:outline-none focus:border-forest"
+                />
               </div>
 
               {/* Community support: votes + comments */}
@@ -9647,22 +11650,40 @@ export default function App() {
             {/* Footer actions */}
             <div className="shrink-0 bg-slate-50 border-t border-bo px-5 py-3 flex flex-wrap gap-2 justify-end">
               <button
-                onClick={() => { handleUpdateReqStatus(selectedRequest.id, 'Approved'); setReqReviewOpen(false); setSelectedRequest(null); }}
-                className="bg-emerald-100 hover:bg-emerald-200 text-emerald-800 font-semibold text-xs px-3 py-2 rounded-xl cursor-pointer transition-colors"
+                disabled={reqEmailBusyId === selectedRequest.id}
+                onClick={() => {
+                  const note = reqEmailNotes[selectedRequest.id];
+                  handleUpdateReqStatus(selectedRequest.id, 'Approved', note);
+                  setReqReviewOpen(false);
+                  setSelectedRequest(null);
+                }}
+                className="bg-emerald-100 hover:bg-emerald-200 disabled:opacity-50 text-emerald-800 font-semibold text-xs px-3 py-2 rounded-xl cursor-pointer transition-colors"
               >
-                ✅ Approve
+                ✉️ Approve &amp; Email
               </button>
               <button
-                onClick={() => { handleUpdateReqStatus(selectedRequest.id, 'Under Review'); setReqReviewOpen(false); setSelectedRequest(null); }}
-                className="bg-blue-50 hover:bg-blue-100 text-blue-700 font-semibold text-xs px-3 py-2 rounded-xl cursor-pointer transition-colors"
+                disabled={reqEmailBusyId === selectedRequest.id}
+                onClick={() => {
+                  const note = reqEmailNotes[selectedRequest.id];
+                  handleUpdateReqStatus(selectedRequest.id, 'Under Review', note);
+                  setReqReviewOpen(false);
+                  setSelectedRequest(null);
+                }}
+                className="bg-blue-50 hover:bg-blue-100 disabled:opacity-50 text-blue-700 font-semibold text-xs px-3 py-2 rounded-xl cursor-pointer transition-colors"
               >
-                🔍 Under Review
+                🔍 Under Review &amp; Email
               </button>
               <button
-                onClick={() => { handleUpdateReqStatus(selectedRequest.id, 'Rejected'); setReqReviewOpen(false); setSelectedRequest(null); }}
-                className="bg-red-100 hover:bg-red-200 text-red-800 font-semibold text-xs px-3 py-2 rounded-xl cursor-pointer transition-colors"
+                disabled={reqEmailBusyId === selectedRequest.id}
+                onClick={() => {
+                  const note = reqEmailNotes[selectedRequest.id];
+                  handleUpdateReqStatus(selectedRequest.id, 'Rejected', note);
+                  setReqReviewOpen(false);
+                  setSelectedRequest(null);
+                }}
+                className="bg-red-100 hover:bg-red-200 disabled:opacity-50 text-red-800 font-semibold text-xs px-3 py-2 rounded-xl cursor-pointer transition-colors"
               >
-                ❌ Reject
+                ❌ Reject &amp; Email
               </button>
               <button
                 onClick={() => { handleAnalyzeRequest(selectedRequest); }}
@@ -9693,6 +11714,74 @@ export default function App() {
           constituencyOptions={dbConstituencies.map((c) => c.name)}
           onClose={() => setActiveBidTender(null)}
           onSubmitBid={handleSubmitTenderBid}
+        />
+      )}
+
+      {reviewModalRecord && currentUser && (
+        <DepartmentReviewModal
+          record={reviewModalRecord}
+          currentUserName={currentUser.name || currentUser.username}
+          zmw={zmw}
+          onApproveAndAdvance={async (nextStage, reviewEntry) => {
+            if (reviewModalRecord.kind === 'application') {
+              await handleTransitionApplicationStage(
+                reviewModalRecord.data.id,
+                nextStage as SupportPipelineStage,
+                reviewEntry.remarks,
+                reviewEntry
+              );
+            } else if (reviewModalRecord.kind === 'request') {
+              await handleTransitionRequestStage(
+                reviewModalRecord.data.id,
+                nextStage as ProjectPipelineStage,
+                reviewEntry.remarks,
+                reviewEntry
+              );
+            } else {
+              await handleTransitionTenderStage(
+                reviewModalRecord.data.id,
+                nextStage as TenderPipelineStage,
+                reviewEntry.remarks,
+                reviewEntry
+              );
+            }
+          }}
+          onProcurementHandoffToTreasury={async (reviewEntry) => {
+            await handleProcurementHandoffToTreasury(reviewModalRecord, reviewEntry);
+          }}
+          onDeferReject={async (rejectedStage, reviewEntry) => {
+            if (reviewModalRecord.kind === 'application') {
+              await handleTransitionApplicationStage(
+                reviewModalRecord.data.id,
+                rejectedStage as SupportPipelineStage,
+                reviewEntry.remarks,
+                reviewEntry
+              );
+            } else if (reviewModalRecord.kind === 'request') {
+              await handleTransitionRequestStage(
+                reviewModalRecord.data.id,
+                rejectedStage as ProjectPipelineStage,
+                reviewEntry.remarks,
+                reviewEntry
+              );
+            } else {
+              await handleTransitionTenderStage(
+                reviewModalRecord.data.id,
+                rejectedStage as TenderPipelineStage,
+                reviewEntry.remarks,
+                reviewEntry
+              );
+            }
+          }}
+          onOpenTreasuryReleaseDesk={() => {
+            const targetVoucherId =
+              reviewModalRecord.kind === 'tender'
+                ? `PV-TND-${reviewModalRecord.data.id}`
+                : `PV-${reviewModalRecord.data.id}`;
+            setFocusedVoucherId(targetVoucherId);
+            setAdminSubTab('cashbook_vouchers');
+          }}
+          onClose={() => setReviewModalRecord(null)}
         />
       )}
     </div>

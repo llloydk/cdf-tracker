@@ -207,6 +207,8 @@ test('buildMergedSupportTrackers preserves all applicant NRC, phone, email & cat
   assert.equal(reqRow.email, 'chisomo.zulu@matero.zm');
   assert.equal(reqRow.projectSector, 'Water');
   assert.equal(reqRow.beneficiaries, '1200');
+  assert.equal(reqRow.pipelineStage, 'PLGO Ratification & Procurement');
+  assert.equal(reqRow.disbursedAmount, 0);
 
   const computed = merged.map((m) => computeSupportTrackerMetrics(m, '2026-07-01'));
   // Track by NRC without slashes

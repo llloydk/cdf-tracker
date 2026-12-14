@@ -154,9 +154,9 @@ export const PortalGuideSection: React.FC<PortalGuideSectionProps> = ({
                     </p>
                   </div>
                   <div className="p-3.5 space-y-1">
-                    <div className="text-xs font-semibold text-ink">2. File Community Requests, Support Applications &amp; ACC Reports</div>
+                    <div className="text-xs font-semibold text-ink">2. Understand the 3 Separate Submission Channels</div>
                     <p className="text-xs text-mu leading-relaxed">
-                      Submit Community Project proposals (voted on by verified citizens), Empowerment Grants, Revolving Loans, Secondary/Skills Bursaries, Agricultural Support, or confidential Anti-Corruption Commission (ACC) misuse reports—even offline with auto-sync.
+                      <strong>Community Project Requests</strong> are for public infrastructure (schools, clinics, boreholes, roads) voted on by residents. <strong>Support Applications</strong> are for Empowerment Grants, Revolving Loans, Bursaries, or Farm Inputs. Both receive an <strong>Approved</strong> or <strong>Rejected</strong> email decision at intake before departments process funds—even offline with auto-sync.
                     </p>
                   </div>
                   <div className="p-3.5 space-y-1">
@@ -245,17 +245,17 @@ export const PortalGuideSection: React.FC<PortalGuideSectionProps> = ({
               <div className="border border-bo rounded-xl p-4 space-y-2">
                 <div className="flex items-center gap-2 text-xs font-bold text-sky-800 uppercase tracking-wider">
                   <Workflow className="w-4 h-4 shrink-0" />
-                  <span>iCDFMIS Governance Modules</span>
+                  <span>Email Intake vs Departmental Execution</span>
                 </div>
                 <ul className="text-xs text-slate-700 space-y-2 leading-relaxed">
                   <li>
-                    <strong className="text-ink">Committees &amp; Appraisals:</strong> Manage Ward Development Committees (WDC) plus Desk, Engineers Field, and Grant Field appraisals.
+                    <strong className="text-ink">Requests &amp; Support Intake (Email Only):</strong> Screen community requests and support applications and email the applicant <strong>Approved</strong> or <strong>Rejected</strong> (with an optional decision note). Stages do not execute in Requests; track downstream movement in the read-only progression table.
                   </li>
                   <li>
-                    <strong className="text-ink">Contracts, IPCs &amp; Cashbook:</strong> Certify Interim Payment Certificates (IPCs), retention % deductions, SEP/Project Requisitions, and Payment Vouchers.
+                    <strong className="text-ink">Sequential Departmental Verification:</strong> Every stage is locked until its assigned department (WDC &amp; Appraisals, Bursary Schedules, Requisitions &amp; Suppliers, Contracts &amp; IPCs) inspects the complete file, signs off all checklist items, records a minute ref, and documents findings.
                   </li>
                   <li>
-                    <strong className="text-ink">Fund &amp; Loan Recovery:</strong> Track itemized fund usage receipts and revolving loan repayments matched by NRC, Email, and Phone.
+                    <strong className="text-ink">Auto-Promotion:</strong> Passing Treasury Release, IPC certification, or utilization tracking updates <strong>Projects</strong> &amp; <strong>Constituencies</strong> automatically.
                   </li>
                 </ul>
               </div>
@@ -270,10 +270,10 @@ export const PortalGuideSection: React.FC<PortalGuideSectionProps> = ({
                     <strong className="text-ink">Publish Structured Tenders:</strong> Announce constituency or national tenders with tender code, estimated budget, sector, closing date, and NCC grade requirements.
                   </li>
                   <li>
-                    <strong className="text-ink">Evaluate Contractor Bids:</strong> Screen bidder ZRA TPIN &amp; NCC credentials, compare bid pricing vs budget estimate, and advance bids through all 6 procurement stages.
+                    <strong className="text-ink">Sequential Bid Review:</strong> Every stage from Bid Screening through Technical Evaluation, CDFC, and PLGO Award requires full bid review &amp; signed checklists.
                   </li>
                   <li>
-                    <strong className="text-ink">Zero-Spawn Award Activation:</strong> Passing Stage 4–6 automatically enrolls the supplier, issues Contract/IPC, raises Cashbook voucher, and updates live Projects.
+                    <strong className="text-ink">Treasury-Gated Mobilization:</strong> Awarded tenders queue a Payment Voucher that must clear all 3 Cashbook gates before mobilization funds release into Contracts, IPCs &amp; Projects.
                   </li>
                 </ul>
               </div>
@@ -283,7 +283,7 @@ export const PortalGuideSection: React.FC<PortalGuideSectionProps> = ({
           {view === 'systematic' && (
             <div className="space-y-4">
               <p className="text-xs text-mu leading-relaxed">
-                Every citizen submission and contractor bid moves deterministically through a 6-stage statutory pipeline. Advancing a record automatically synchronizes Appraisals, Governance Workflows, Requisitions, Contracts/IPCs, Cashbook Vouchers, and Public Registries—no manual re-entry or duplicate spawning required.
+                <strong>Citizen Requests</strong> and <strong>Support Apps</strong> handle intake screening and communicate Approved or Rejected decisions via email. Once approved, files advance strictly one stage at a time—requiring full departmental dossier review—and funds release only after passing all 3 Treasury Cashbook gates.
               </p>
 
               <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
@@ -357,6 +357,47 @@ export const PortalGuideSection: React.FC<PortalGuideSectionProps> = ({
                   <p className="text-[11px] text-mu pt-2 border-t border-bo leading-relaxed">
                     Award &amp; delivery automatically enroll <strong className="text-ink">Supplier Account</strong>, generate <strong className="text-ink">Contract &amp; IPC</strong>, post <strong className="text-ink">Mobilization Voucher</strong>, and update <strong className="text-ink">Projects &amp; Contractor Scorecards</strong>.
                   </p>
+                </div>
+              </div>
+
+              {/* How Fund Releasing Works across iCDFMIS */}
+              <div
+                data-testid="fund-release-guide-strip"
+                className="border border-emerald-200 bg-emerald-50/40 rounded-xl p-4 space-y-2.5"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-xs font-bold text-ink">
+                    How Fund Releasing Works (Zambia CDF Act &amp; 3-Gate Treasury Cashbook Controls)
+                  </span>
+                  <span className="text-[11px] font-mono text-forest font-semibold">
+                    3 TREASURY GATES + CASHBOOK FOLIO
+                  </span>
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5 text-[11px]">
+                  <div className="bg-white border border-bo rounded-lg p-2.5 space-y-0.5">
+                    <div className="font-bold text-ink">1. WDC, CDFC &amp; Procurement</div>
+                    <p className="text-mu leading-snug">
+                      Every stage requires signed checklist verification and prepares a Payment Voucher (<span className="font-mono">Pending CDFC</span>).
+                    </p>
+                  </div>
+                  <div className="bg-white border border-bo rounded-lg p-2.5 space-y-0.5">
+                    <div className="font-bold text-ink">2. Accounts &amp; Internal Audit</div>
+                    <p className="text-mu leading-snug">
+                      Gate 1 Pre-Audit verifies supporting quotes &amp; TPIN/NRC; Gate 2 Internal Audit checks the sub-account ceiling and grants LA approval.
+                    </p>
+                  </div>
+                  <div className="bg-white border border-emerald-200 rounded-lg p-2.5 space-y-0.5">
+                    <div className="font-bold text-forest">3. Cashbook Debit &amp; Dual Sign-Off</div>
+                    <p className="text-slate-700 leading-snug">
+                      Gate 3 posts a real <span className="font-mono font-semibold">CB-PAY</span> Cashbook Payment Entry (Bank EFT/Cheque/MoMo ref, Folio &amp; Dual Sign-Off) to release funds.
+                    </p>
+                  </div>
+                  <div className="bg-white border border-bo rounded-lg p-2.5 space-y-0.5">
+                    <div className="font-bold text-ink">4. Utilization, IPCs &amp; Recovery</div>
+                    <p className="text-mu leading-snug">
+                      Post-release receipts, 3-month loan grace &amp; repayments, or 10% IPC works publish live into Trackers, Projects &amp; Constituencies.
+                    </p>
+                  </div>
                 </div>
               </div>
             </div>

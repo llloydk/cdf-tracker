@@ -1,7 +1,7 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { compileContractorScorecards, enrichSeededProjectsWithContractors } from './contractorScorecard';
-import { Announcement, Project } from '../types';
+import { Announcement, ContractorTenderApplication, Project } from '../types';
 
 describe('compileContractorScorecards', () => {
   it('aggregates contractor projects, cost variance, documentation count, and tender history without duplication', () => {
@@ -135,5 +135,45 @@ describe('compileContractorScorecards', () => {
     assert.ok(enriched[0].contractor && enriched[0].contractor.length > 0);
     assert.equal(enriched[1].contractor, 'Custom Admin Contractor Ltd');
     assert.equal(enriched[2].contractor, undefined);
+  });
+
+  it('enrolls and enriches contractor scorecards directly from Awarded ContractorTenderApplication bids', () => {
+    const awardedBid: ContractorTenderApplication = {
+      id: 'BID-SC-1',
+      tenderId: 'ANN-99',
+      tenderTitle: 'Chawama Borehole Construction',
+      constituency: 'Chawama',
+      sector: 'Water',
+      companyName: 'Kafue Hydro Works Ltd',
+      contactPerson: 'Mulenga Bwalya',
+      phone: '0977554433',
+      email: 'bids@kafuehydro.zm',
+      tpin: '1009988776',
+      nccGrade: 'NCC Grade 3',
+      bankOrMobile: 'Zanaco',
+      accountNumber: '0044556677',
+      bidAmount: 320000,
+      durationWeeks: 12,
+      proposalSummary: 'Turnkey borehole drilling.',
+      complianceConfirmed: true,
+      submittedDate: '2026-10-01',
+      status: 'Awarded',
+      pipelineStage: 'PLGO Approval & Contract Award',
+    };
+    const pendingBid: ContractorTenderApplication = {
+      ...awardedBid,
+      id: 'BID-SC-2',
+      companyName: 'Unverified Screening Firm',
+      status: 'Pending',
+      pipelineStage: 'Bid Received & TPIN Screening',
+    };
+
+    const cards = compileContractorScorecards([], [], [awardedBid, pendingBid]);
+    assert.equal(cards.length, 1);
+    assert.equal(cards[0].name, 'Kafue Hydro Works Ltd');
+    assert.equal(cards[0].tpin, '1009988776');
+    assert.equal(cards[0].nccGrade, 'NCC Grade 3');
+    assert.deepEqual(cards[0].constituencies, ['Chawama']);
+    assert.ok(cards[0].contacts.includes('0977554433'));
   });
 });

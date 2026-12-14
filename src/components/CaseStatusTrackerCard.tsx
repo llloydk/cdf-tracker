@@ -1,5 +1,5 @@
 import React, { useMemo, useState } from 'react';
-import { ArrowRight, CheckCircle2, Clock, FileCheck2, Search, ShieldCheck, X } from 'lucide-react';
+import { ArrowRight, CheckCircle2, Clock, FileCheck2, Landmark, Search, ShieldCheck, X } from 'lucide-react';
 import { Application, ContractorTenderApplication, ProjectRequest, Report } from '../types';
 import {
   lookupCitizenSubmissions,
@@ -213,12 +213,39 @@ export const CaseStatusTrackerCard: React.FC<CaseStatusTrackerCardProps> = ({
                     ))}
                   </div>
 
-                  <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-mu pt-1 border-t border-bo/60">
-                    <span className="inline-flex items-center gap-1.5">
-                      <ShieldCheck className="w-3.5 h-3.5 text-forest shrink-0" />
-                      <span>{item.nextGuidance}</span>
-                    </span>
-                    <span className="font-mono text-slate-600">{item.maskedIdentity}</span>
+                  {item.route && !item.route.isRejected && (
+                    <div className="border border-bo rounded-lg px-3 py-2 bg-slate-50/60 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-[11px]">
+                      <div className="flex flex-wrap items-center gap-1.5 text-slate-700">
+                        <Landmark className="w-3.5 h-3.5 text-forest shrink-0" />
+                        <span className="font-semibold text-ink">{item.route.fundReleaseInfo.cdfAccountType}</span>
+                        <span className="text-mu">·</span>
+                        <span>{item.route.fundReleaseInfo.disbursementChannel}</span>
+                      </div>
+                      <span
+                        className={`font-semibold text-[10px] px-2 py-0.5 rounded border whitespace-nowrap shrink-0 self-start sm:self-center ${
+                          item.route.isFundingLanded
+                            ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                            : 'bg-amber-50 border-amber-200 text-amber-800'
+                        }`}
+                      >
+                        {item.route.fundingStatusLabel}
+                      </span>
+                    </div>
+                  )}
+
+                  <div className="bg-slate-50 border border-bo rounded-lg px-3 py-2 text-[11px] flex flex-wrap items-center justify-between gap-2">
+                    <div className="space-y-0.5 min-w-0">
+                      <div className="inline-flex items-center gap-1.5 font-medium text-ink">
+                        <ShieldCheck className="w-3.5 h-3.5 text-forest shrink-0" />
+                        <span>{item.nextGuidance}</span>
+                      </div>
+                      {item.route && !item.route.isRejected && item.route.nextStage && item.route.nextTab && (
+                        <div className="text-[10px] text-forest font-semibold pl-5">
+                          Current Desk: {item.route.currentTab.label} → Next Stage: {item.route.nextStage} ({item.route.nextTab.label} Admins notified)
+                        </div>
+                      )}
+                    </div>
+                    <span className="font-mono text-slate-600 shrink-0">{item.maskedIdentity}</span>
                   </div>
                 </div>
               ))}
@@ -229,3 +256,4 @@ export const CaseStatusTrackerCard: React.FC<CaseStatusTrackerCardProps> = ({
     </section>
   );
 };
+

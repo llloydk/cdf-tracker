@@ -1,6 +1,12 @@
 import { getApp, getApps, initializeApp } from 'firebase/app';
 import { getAuth } from 'firebase/auth';
-import { doc, getDocFromServer, getFirestore } from 'firebase/firestore';
+import {
+  doc,
+  Firestore,
+  getDocFromServer,
+  getFirestore,
+  initializeFirestore,
+} from 'firebase/firestore';
 import firebaseConfig from '../../firebase-applet-config.json';
 
 // Initialize Firebase as a strict singleton
@@ -9,15 +15,42 @@ const app = getApps().length > 0 ? getApp() : initializeApp(firebaseConfig);
 // Initialize Firebase Auth
 export const auth = getAuth(app);
 
-// Initialize Firestore — respects firebaseConfig.firestoreDatabaseId (default: '(default)')
-export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId || '(default)');
+// Initialize Firestore with automatic long-polling detection so proxies,
+// mobile networks, and strict firewalls don't hang on WebChannel for 10s.
+const databaseId = firebaseConfig.firestoreDatabaseId || '(default)';
+let firestoreDb: Firestore;
+try {
+  firestoreDb = initializeFirestore(
+    app,
+    { experimentalAutoDetectLongPolling: true },
+    databaseId
+  );
+} catch {
+  firestoreDb = getFirestore(app, databaseId);
+}
+export const db = firestoreDb;
 
 async function testConnection() {
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    return;
+  }
   try {
     await getDocFromServer(doc(db, 'test', 'connection'));
   } catch (error) {
     if (error instanceof Error && error.message.includes('the client is offline')) {
-      console.error('Please check your Firebase configuration.');
+      // Retry once after long-polling transport finishes negotiating
+      await new Promise((r) => setTimeout(r, 2500));
+      try {
+        await getDocFromServer(doc(db, 'test', 'connection'));
+      } catch (retryError) {
+        if (
+          retryError instanceof Error &&
+          retryError.message.includes('the client is offline') &&
+          (typeof navigator === 'undefined' || navigator.onLine !== false)
+        ) {
+          console.warn('Firestore operating in offline cache mode until backend responds.');
+        }
+      }
     }
   }
 }

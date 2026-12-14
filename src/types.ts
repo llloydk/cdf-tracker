@@ -97,6 +97,17 @@ export interface PipelineStageHistoryEntry {
   note?: string;
 }
 
+export interface DepartmentalReviewEntry {
+  stage: string;
+  department: string;
+  reviewedBy: string;
+  meetingOrRefNo: string;
+  checksCompleted: string[];
+  remarks: string;
+  outcome: 'Approved & Advanced' | 'Deferred / Rejected';
+  reviewedAt: string;
+}
+
 export interface Report {
   id: string;
   constituency: string;
@@ -142,8 +153,12 @@ export interface ProjectRequest {
   pipelineStage?: ProjectPipelineStage;
   stageUpdatedAt?: string;
   stageHistory?: PipelineStageHistoryEntry[];
+  departmentalReviews?: DepartmentalReviewEntry[];
   /** Auto-generated Project ID when all stages pass and request lands in Projects & Constituencies tabs. */
   linkedProjectId?: string;
+  adminDecisionNote?: string;
+  decisionEmailSentAt?: string;
+  decisionEmailStatus?: 'Sent' | 'Failed' | 'No Email';
 }
 
 export interface RequestComment {
@@ -182,6 +197,12 @@ export interface CitizenAccount {
   verified: boolean;
   premium: boolean;
   createdAt: string;
+  paymentProvider?: string;
+  paymentReference?: string;
+  paymentChannel?: string;
+  paymentMode?: 'live' | 'sandbox';
+  paymentVerifiedAt?: string;
+  paymentSignature?: string;
 }
 
 export interface SystemUser {
@@ -222,6 +243,10 @@ export interface Application {
   pipelineStage?: SupportPipelineStage;
   stageUpdatedAt?: string;
   stageHistory?: PipelineStageHistoryEntry[];
+  departmentalReviews?: DepartmentalReviewEntry[];
+  adminDecisionNote?: string;
+  decisionEmailSentAt?: string;
+  decisionEmailStatus?: 'Sent' | 'Failed' | 'No Email';
 }
 
 export interface LiveUpdate {
@@ -312,6 +337,7 @@ export interface ContractorTenderApplication {
   pipelineStage?: TenderPipelineStage;
   stageUpdatedAt?: string;
   stageHistory?: PipelineStageHistoryEntry[];
+  departmentalReviews?: DepartmentalReviewEntry[];
   linkedProjectId?: string;
   linkedRequestId?: string;
   linkedContractId?: string;
@@ -408,6 +434,24 @@ export interface CashbookVoucherRecord {
   status: 'Pending CDFC' | 'Audit Verified' | 'LA Approved' | 'Paid';
   date: string;
   recordedBy: string;
+  paymentChannel?: 'Bank EFT' | 'Treasury Cheque' | 'MTN MoMo' | 'Airtel Money' | 'Council Bank Deposit';
+  treasuryRefNo?: string;
+  cashbookFolio?: string;
+  preAuditBy?: string;
+  preAuditRef?: string;
+  preAuditNote?: string;
+  preAuditAt?: string;
+  auditClearedBy?: string;
+  auditClearanceRef?: string;
+  auditNote?: string;
+  auditClearedAt?: string;
+  laApprovedBy?: string;
+  laApprovalRef?: string;
+  laApprovedAt?: string;
+  treasuryReleasedBy?: string;
+  treasuryReleasedAt?: string;
+  linkedCashbookEntryId?: string;
+  linkedSourceId?: string;
 }
 
 export interface FundUtilizationItem {

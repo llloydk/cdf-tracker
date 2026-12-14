@@ -1,15 +1,19 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   Application,
   AppraisalRecord,
   CashbookVoucherRecord,
   ContractIpcRecord,
+  ContractorTenderApplication,
   IcdfmisAppraisalStage,
   IcdfmisCdfAccountType,
   Project,
   ProjectRequest,
   WdcCommittee,
 } from '../types';
+import { resolveApplicationStage, resolveRequestStage } from '../lib/systematicPipeline';
+import { resolveTenderStage } from '../lib/tenderPipeline';
+import { TreasuryVoucherReleaseModal } from './TreasuryVoucherReleaseModal';
 import { ConstituencyInfo } from '../constituencies';
 import {
   GRZ_ICDFMIS_PROVINCES,
@@ -61,6 +65,7 @@ interface WdcAppraisalsProps {
   projects: Project[];
   applications: Application[];
   requests: ProjectRequest[];
+  tenderBids?: ContractorTenderApplication[];
   appraisals: AppraisalRecord[];
   committees: WdcCommittee[];
   currentUserName: string;
@@ -69,6 +74,10 @@ interface WdcAppraisalsProps {
   onDeleteAppraisal: (id: string) => Promise<void>;
   onSaveCommittee: (committee: WdcCommittee) => Promise<void>;
   onDeleteCommittee: (id: string) => Promise<void>;
+  onReviewLinkedItem?: (
+    targetId: string,
+    preferredKind?: 'Application' | 'Request' | 'Tender'
+  ) => void;
 }
 
 export const IcdfmisWdcAppraisalsPanel: React.FC<WdcAppraisalsProps> = ({
@@ -77,6 +86,7 @@ export const IcdfmisWdcAppraisalsPanel: React.FC<WdcAppraisalsProps> = ({
   projects,
   applications,
   requests,
+  tenderBids = [],
   appraisals,
   committees,
   currentUserName,
@@ -85,6 +95,7 @@ export const IcdfmisWdcAppraisalsPanel: React.FC<WdcAppraisalsProps> = ({
   onDeleteAppraisal,
   onSaveCommittee,
   onDeleteCommittee,
+  onReviewLinkedItem,
 }) => {
   const [subMode, setSubMode] = useState<'appraisals' | 'committees'>('appraisals');
   const [stageFilter, setStageFilter] = useState<string>('ALL');
@@ -232,11 +243,31 @@ export const IcdfmisWdcAppraisalsPanel: React.FC<WdcAppraisalsProps> = ({
   };
 
   const handleAdvanceStage = async (rec: AppraisalRecord, nextStage: IcdfmisAppraisalStage) => {
+    const isRejected = nextStage === 'Deferred / Rejected';
     const updated: AppraisalRecord = {
       ...rec,
       stage: nextStage,
-      siteVerified: nextStage === 'Field Appraisal' || nextStage === 'CDFC Approved' || nextStage === 'PLGO Ratified' || nextStage === 'Disbursed' ? true : rec.siteVerified,
-      roleLevel: nextStage === 'PLGO Ratified' || nextStage === 'Disbursed' ? 'PLGO' : nextStage === 'CDFC Approved' ? 'CDFC' : rec.roleLevel,
+      docsVerified: !isRejected && (nextStage !== 'WDC Intake' || rec.docsVerified),
+      siteVerified:
+        !isRejected &&
+        (nextStage === 'Field Appraisal' ||
+          nextStage === 'CDFC Approved' ||
+          nextStage === 'PLGO Ratified' ||
+          nextStage === 'Disbursed')
+          ? true
+          : rec.siteVerified,
+      appraisalType:
+        nextStage === 'Field Appraisal' || nextStage === 'CDFC Approved' || nextStage === 'PLGO Ratified'
+          ? rec.targetType === 'Application'
+            ? 'Grant Field Appraisal'
+            : 'Engineers Field Appraisal'
+          : rec.appraisalType,
+      roleLevel:
+        nextStage === 'PLGO Ratified' || nextStage === 'Disbursed'
+          ? 'PLGO'
+          : nextStage === 'CDFC Approved'
+            ? 'CDFC'
+            : rec.roleLevel,
       date: new Date().toISOString().split('T')[0],
     };
     await onSaveAppraisal(updated);
@@ -398,19 +429,63 @@ export const IcdfmisWdcAppraisalsPanel: React.FC<WdcAppraisalsProps> = ({
                           <span className="text-[11px] font-semibold text-forest">{a.stage}</span>
                         </td>
                         <td className="p-2.5 text-right space-x-1 whitespace-nowrap">
-                          {a.stage !== 'Disbursed' && a.stage !== 'Deferred / Rejected' && (
-                            <button
-                              type="button"
-                              onClick={() => {
-                                const idx = ICDFMIS_APPRAISAL_STAGES.indexOf(a.stage);
-                                const next = ICDFMIS_APPRAISAL_STAGES[Math.min(idx + 1, 5)];
-                                handleAdvanceStage(a, next);
-                              }}
-                              className="bg-emerald-50 hover:bg-emerald-100 text-emerald-800 text-[10px] font-bold px-2.5 py-1 rounded-lg cursor-pointer whitespace-nowrap"
-                            >
-                              Advance Stage
-                            </button>
-                          )}
+                          {a.stage !== 'Disbursed' && a.stage !== 'Deferred / Rejected' && (() => {
+                            const hasLinkedWorkflowRecord =
+                              applications.some((app) => app.id === a.targetId) ||
+                              requests.some((req) => req.id === a.targetId) ||
+                              tenderBids.some((bid) => bid.id === a.targetId);
+
+                            if (hasLinkedWorkflowRecord && onReviewLinkedItem) {
+                              const preferredKind =
+                                a.targetType === 'Application'
+                                  ? 'Application'
+                                  : a.targetType === 'Request'
+                                    ? 'Request'
+                                    : tenderBids.some((bid) => bid.id === a.targetId)
+                                      ? 'Tender'
+                                      : undefined;
+                              return (
+                                <button
+                                  type="button"
+                                  onClick={() => onReviewLinkedItem(a.targetId, preferredKind)}
+                                  className="bg-forest hover:bg-leaf text-white text-[10px] font-bold px-2.5 py-1 rounded-lg cursor-pointer whitespace-nowrap"
+                                >
+                                  Review &amp; Verify File →
+                                </button>
+                              );
+                            }
+
+                            const idx = ICDFMIS_APPRAISAL_STAGES.indexOf(a.stage);
+                            const next = ICDFMIS_APPRAISAL_STAGES[Math.min(idx + 1, 5)];
+                            const actionLabel =
+                              a.stage === 'WDC Intake'
+                                ? 'Verify Docs'
+                                : a.stage === 'Desk Appraisal'
+                                  ? 'Field Site Check'
+                                  : a.stage === 'Field Appraisal'
+                                    ? 'CDFC Approve'
+                                    : a.stage === 'CDFC Approved'
+                                      ? 'PLGO Ratify → Requisitions'
+                                      : 'Confirm Disbursed';
+                            return (
+                              <>
+                                <button
+                                  type="button"
+                                  onClick={() => handleAdvanceStage(a, next)}
+                                  className="bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-200 text-[10px] font-bold px-2.5 py-1 rounded-lg cursor-pointer whitespace-nowrap"
+                                >
+                                  {actionLabel}
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => handleAdvanceStage(a, 'Deferred / Rejected')}
+                                  className="bg-red-50 hover:bg-red-100 text-red-700 text-[10px] font-semibold px-2 py-1 rounded-lg cursor-pointer whitespace-nowrap"
+                                >
+                                  Defer
+                                </button>
+                              </>
+                            );
+                          })()}
                           <button
                             type="button"
                             onClick={() => onDeleteAppraisal(a.id)}
@@ -859,18 +934,27 @@ interface ContractsIpcProps {
   constScope: string | null;
   projects: Project[];
   contracts: ContractIpcRecord[];
+  requests?: ProjectRequest[];
+  tenderBids?: ContractorTenderApplication[];
   zmw: (n: number) => string;
   onSaveContract: (record: ContractIpcRecord) => Promise<void>;
   onDeleteContract: (id: string) => Promise<void>;
+  onReviewLinkedItem?: (
+    targetId: string,
+    preferredKind?: 'Application' | 'Request' | 'Tender'
+  ) => void;
 }
 
 export const IcdfmisContractsIpcPanel: React.FC<ContractsIpcProps> = ({
   constScope,
   projects,
   contracts,
+  requests = [],
+  tenderBids = [],
   zmw,
   onSaveContract,
   onDeleteContract,
+  onReviewLinkedItem,
 }) => {
   const [search, setSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState('ALL');
@@ -1052,15 +1136,46 @@ export const IcdfmisContractsIpcPanel: React.FC<ContractsIpcProps> = ({
                         </span>
                       </td>
                       <td className="p-2.5 text-right space-x-1 whitespace-nowrap">
-                        {c.ipcStatus !== 'Paid' && (
-                          <button
-                            type="button"
-                            onClick={() => handleAdvanceIpc(c)}
-                            className="bg-emerald-50 hover:bg-emerald-100 text-emerald-800 text-[10px] font-bold px-2.5 py-1 rounded-lg cursor-pointer"
-                          >
-                            Certify / Pay
-                          </button>
-                        )}
+                        {c.ipcStatus !== 'Paid' && (() => {
+                          const linkedBid = tenderBids.find(
+                            (b) => c.id === `CTR-TND-${b.id}` || (b.linkedProjectId && b.linkedProjectId === c.projectId)
+                          );
+                          const linkedReq = !linkedBid
+                            ? requests.find(
+                                (r) =>
+                                  c.id === `CTR-PRJ-${r.id}` ||
+                                  (r.linkedProjectId || `PRJ-${r.id}`) === c.projectId
+                              )
+                            : undefined;
+
+                          if ((linkedBid || linkedReq) && onReviewLinkedItem) {
+                            const targetId = linkedBid ? linkedBid.id : linkedReq!.id;
+                            const kind = linkedBid ? 'Tender' : 'Request';
+                            return (
+                              <button
+                                type="button"
+                                onClick={() => onReviewLinkedItem(targetId, kind)}
+                                className="bg-forest hover:bg-leaf text-white text-[10px] font-bold px-2.5 py-1 rounded-lg cursor-pointer whitespace-nowrap"
+                              >
+                                Review &amp; Certify File →
+                              </button>
+                            );
+                          }
+
+                          return (
+                            <button
+                              type="button"
+                              onClick={() => handleAdvanceIpc(c)}
+                              className="bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-200 text-[10px] font-bold px-2.5 py-1 rounded-lg cursor-pointer whitespace-nowrap"
+                            >
+                              {c.ipcStatus === 'Draft'
+                                ? 'Engineer Certify'
+                                : c.ipcStatus === 'Engineer Certified'
+                                  ? 'LA Verify → Live Registry'
+                                  : 'Confirm IPC Paid'}
+                            </button>
+                          );
+                        })()}
                         <button
                           type="button"
                           onClick={() => onDeleteContract(c.id)}
@@ -1236,10 +1351,18 @@ interface CashbookVouchersProps {
   constituencies: ConstituencyInfo[];
   projects: Project[];
   applications: Application[];
+  requests?: ProjectRequest[];
+  tenderBids?: ContractorTenderApplication[];
   vouchers: CashbookVoucherRecord[];
+  focusedVoucherId?: string | null;
   currentUserName: string;
   zmw: (n: number) => string;
   onSaveVoucher: (record: CashbookVoucherRecord) => Promise<void>;
+  onExecuteTreasuryGate?: (
+    updatedVoucher: CashbookVoucherRecord,
+    cashbookDebitEntry?: CashbookVoucherRecord
+  ) => Promise<void>;
+  onClearFocusedVoucher?: () => void;
   onDeleteVoucher: (id: string) => Promise<void>;
 }
 
@@ -1248,10 +1371,15 @@ export const IcdfmisCashbookVouchersPanel: React.FC<CashbookVouchersProps> = ({
   constituencies,
   projects,
   applications,
+  requests = [],
+  tenderBids = [],
   vouchers,
+  focusedVoucherId,
   currentUserName,
   zmw,
   onSaveVoucher,
+  onExecuteTreasuryGate,
+  onClearFocusedVoucher,
   onDeleteVoucher,
 }) => {
   const [kindFilter, setKindFilter] = useState('ALL');
@@ -1262,18 +1390,44 @@ export const IcdfmisCashbookVouchersPanel: React.FC<CashbookVouchersProps> = ({
   const [particulars, setParticulars] = useState('');
   const [amount, setAmount] = useState('');
   const [repaymentReturned, setRepaymentReturned] = useState('');
-  const [status, setStatus] = useState<CashbookVoucherRecord['status']>('Pending CDFC');
   const [saving, setSaving] = useState(false);
+  const [selectedVoucherId, setSelectedVoucherId] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (focusedVoucherId) {
+      setSelectedVoucherId(focusedVoucherId);
+    }
+  }, [focusedVoucherId]);
 
   const accountLedgers = useMemo(
     () => deriveIcdfmisCashbookAccounts(constituencies, projects, applications, vouchers),
     [constituencies, projects, applications, vouchers]
   );
 
+  const selectedTreasuryVoucher = useMemo(
+    () => (selectedVoucherId ? vouchers.find((v) => v.id === selectedVoucherId) || null : null),
+    [selectedVoucherId, vouchers]
+  );
+
   const filteredVouchers = useMemo(() => {
-    if (kindFilter === 'ALL') return vouchers;
-    return vouchers.filter((v) => v.entryKind === kindFilter);
+    const base = kindFilter === 'ALL' ? [...vouchers] : vouchers.filter((v) => v.entryKind === kindFilter);
+    const rank: Record<CashbookVoucherRecord['status'], number> = {
+      'LA Approved': 0,
+      'Audit Verified': 1,
+      'Pending CDFC': 2,
+      Paid: 3,
+    };
+    return base.sort((a, b) => (rank[a.status] ?? 9) - (rank[b.status] ?? 9));
   }, [vouchers, kindFilter]);
+
+  const pendingReleaseVouchers = useMemo(
+    () => vouchers.filter((v) => v.entryKind === 'Payment Voucher' && v.status !== 'Paid'),
+    [vouchers]
+  );
+  const pendingReleaseTotal = useMemo(
+    () => pendingReleaseVouchers.reduce((sum, v) => sum + (Number(v.amount) || 0), 0),
+    [pendingReleaseVouchers]
+  );
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -1296,7 +1450,7 @@ export const IcdfmisCashbookVouchersPanel: React.FC<CashbookVouchersProps> = ({
         particulars: particulars.trim() || `${accountType} transaction`,
         amount: numericAmt,
         repaymentReturned: accountType === 'Empowerment Loan & Revolving Fund' ? Number(repaymentReturned) || 0 : 0,
-        status: entryKind === 'Cashbook Receipt' ? 'Paid' : status,
+        status: entryKind === 'Cashbook Receipt' ? 'Paid' : 'Pending CDFC',
         date: new Date().toISOString().split('T')[0],
         recordedBy: currentUserName || 'LA Finance Officer',
       };
@@ -1310,11 +1464,19 @@ export const IcdfmisCashbookVouchersPanel: React.FC<CashbookVouchersProps> = ({
     }
   };
 
-  const handleApproveVoucher = async (v: CashbookVoucherRecord) => {
-    const order: CashbookVoucherRecord['status'][] = ['Pending CDFC', 'Audit Verified', 'LA Approved', 'Paid'];
-    const idx = order.indexOf(v.status);
-    const next = order[Math.min(idx + 1, order.length - 1)];
-    await onSaveVoucher({ ...v, status: next });
+  const resolveLinkedFilesForVoucher = (v: CashbookVoucherRecord) => {
+    const rawId = v.id.startsWith('PV-TND-')
+      ? v.id.replace(/^PV-TND-/, '')
+      : v.id.startsWith('PV-IPC-')
+        ? v.id.replace(/^PV-IPC-/, '')
+        : v.id.startsWith('PV-')
+          ? v.id.replace(/^PV-/, '')
+          : '';
+    return {
+      linkedApplication: applications.find((a) => a.id === rawId),
+      linkedRequest: requests.find((r) => r.id === rawId),
+      linkedTenderBid: tenderBids.find((b) => b.id === rawId),
+    };
   };
 
   return (
@@ -1403,10 +1565,15 @@ export const IcdfmisCashbookVouchersPanel: React.FC<CashbookVouchersProps> = ({
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
         <div className="lg:col-span-8 bg-white border border-bo rounded-2xl p-5 shadow-sm space-y-4">
           <div className="flex flex-wrap items-center justify-between gap-2 border-b border-bo pb-3">
-            <h4 className="font-serif font-bold text-sm text-ink flex items-center gap-1.5">
-              <BookOpen className="w-4 h-4 text-emerald-700" />
-              <span>Constituency Payment Vouchers &amp; Cashbook Entries</span>
-            </h4>
+            <div>
+              <h4 className="font-serif font-bold text-sm text-ink flex items-center gap-1.5">
+                <BookOpen className="w-4 h-4 text-emerald-700" />
+                <span>Constituency Payment Vouchers &amp; Treasury Fund Release</span>
+              </h4>
+              <p className="text-[11px] text-mu mt-0.5">
+                3-Gate Control: Gate 1 Accounts Pre-Audit → Gate 2 Internal Audit &amp; Ceiling → Gate 3 Mandatory Cashbook Payment Entry (EFT/Cheque Ref, Folio &amp; Dual Sign-Off) before funds release.
+              </p>
+            </div>
             <div className="flex items-center gap-1 p-1 bg-slate-100 rounded-xl">
               {['ALL', 'Payment Voucher', 'Cashbook Receipt', 'Cashbook Payment'].map((k) => (
                 <button
@@ -1423,6 +1590,17 @@ export const IcdfmisCashbookVouchersPanel: React.FC<CashbookVouchersProps> = ({
             </div>
           </div>
 
+          {pendingReleaseVouchers.length > 0 && (
+            <div className="bg-indigo-50/70 border border-indigo-200 rounded-xl px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
+              <span className="font-semibold text-indigo-950">
+                {pendingReleaseVouchers.length} Payment Voucher{pendingReleaseVouchers.length === 1 ? '' : 's'} queued in 3-Gate Treasury Release ({zmw(pendingReleaseTotal)})
+              </span>
+              <span className="text-[11px] text-indigo-800">
+                Open a voucher gate below to record Pre-Audit, Internal Audit, and Cashbook Payment Folio.
+              </span>
+            </div>
+          )}
+
           {filteredVouchers.length > 0 ? (
             <div className="overflow-x-auto">
               <table className="w-full text-left text-xs border-collapse">
@@ -1432,16 +1610,35 @@ export const IcdfmisCashbookVouchersPanel: React.FC<CashbookVouchersProps> = ({
                     <th className="p-2.5">Account &amp; Constituency</th>
                     <th className="p-2.5">Payee / Source</th>
                     <th className="p-2.5 text-right">Amount</th>
-                    <th className="p-2.5">Approval Status</th>
+                    <th className="p-2.5">Release Status</th>
                     <th className="p-2.5 text-right">Action</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-bo/60">
-                  {filteredVouchers.map((v) => (
+                  {filteredVouchers.map((v) => {
+                    const linkedRef = v.id.startsWith('PV-TND-')
+                      ? v.id.replace(/^PV-TND-/, '')
+                      : v.id.startsWith('PV-IPC-')
+                        ? v.id.replace(/^PV-IPC-/, '')
+                        : v.id.startsWith('PV-')
+                          ? v.id.replace(/^PV-/, '')
+                          : null;
+                    const nextActionLabel =
+                      v.status === 'Pending CDFC'
+                        ? 'Gate 1: Pre-Audit →'
+                        : v.status === 'Audit Verified'
+                          ? 'Gate 2: Internal Audit →'
+                          : 'Gate 3: Cashbook Entry & Release →';
+                    return (
                     <tr key={v.id} className="hover:bg-slate-50/70">
                       <td className="p-2.5">
                         <div className="font-mono font-bold text-ink">{v.voucherNo}</div>
-                        <div className="text-[11px] text-mu">{v.entryKind} · {v.date}</div>
+                        <div className="text-[11px] text-mu flex flex-wrap items-center gap-1">
+                          <span>{v.entryKind} · {v.date}</span>
+                          {linkedRef && (
+                            <span className="font-mono font-semibold text-forest">· {linkedRef}</span>
+                          )}
+                        </div>
                       </td>
                       <td className="p-2.5">
                         <div className="font-medium text-ink">{v.accountType}</div>
@@ -1460,19 +1657,49 @@ export const IcdfmisCashbookVouchersPanel: React.FC<CashbookVouchersProps> = ({
                         ) : null}
                       </td>
                       <td className="p-2.5">
-                        <span className={`text-[11px] font-semibold ${v.status === 'Paid' ? 'text-emerald-700' : 'text-amber-700'}`}>
-                          {v.status}
+                        <span
+                          className={`text-[11px] font-semibold whitespace-nowrap block ${
+                            v.status === 'Paid'
+                              ? 'text-emerald-700'
+                              : v.status === 'LA Approved'
+                                ? 'text-indigo-700'
+                                : 'text-amber-700'
+                          }`}
+                        >
+                          {v.status === 'Paid' ? 'Paid · Funds Released' : v.status}
                         </span>
+                        {(v.cashbookFolio || v.treasuryRefNo) && (
+                          <span className="block text-[10px] font-mono text-mu">
+                            {v.cashbookFolio ? `Folio ${v.cashbookFolio}` : ''}
+                            {v.cashbookFolio && v.treasuryRefNo ? ' · ' : ''}
+                            {v.treasuryRefNo ? v.treasuryRefNo : ''}
+                          </span>
+                        )}
                       </td>
                       <td className="p-2.5 text-right space-x-1 whitespace-nowrap">
-                        {v.status !== 'Paid' && (
-                          <button
-                            type="button"
-                            onClick={() => handleApproveVoucher(v)}
-                            className="bg-emerald-50 hover:bg-emerald-100 text-emerald-800 text-[10px] font-bold px-2.5 py-1 rounded-lg cursor-pointer"
-                          >
-                            Approve / Pay
-                          </button>
+                        {v.entryKind === 'Payment Voucher' && (
+                          v.status !== 'Paid' ? (
+                            <button
+                              type="button"
+                              data-testid={`voucher-gate-btn-${v.id}`}
+                              onClick={() => setSelectedVoucherId(v.id)}
+                              className={`text-[10px] font-bold px-2.5 py-1 rounded-lg cursor-pointer whitespace-nowrap shrink-0 transition-colors ${
+                                v.status === 'LA Approved'
+                                  ? 'bg-forest hover:bg-leaf text-white'
+                                  : 'bg-indigo-50 hover:bg-indigo-100 text-indigo-800 border border-indigo-200'
+                              }`}
+                            >
+                              {nextActionLabel}
+                            </button>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => setSelectedVoucherId(v.id)}
+                              className="text-[10px] font-semibold px-2 py-1 rounded-lg bg-slate-50 hover:bg-slate-100 border border-bo text-ink cursor-pointer whitespace-nowrap"
+                            >
+                              Inspect Trail
+                            </button>
+                          )
                         )}
                         <button
                           type="button"
@@ -1484,7 +1711,8 @@ export const IcdfmisCashbookVouchersPanel: React.FC<CashbookVouchersProps> = ({
                         </button>
                       </td>
                     </tr>
-                  ))}
+                    );
+                  })}
                 </tbody>
               </table>
             </div>
@@ -1580,17 +1808,10 @@ export const IcdfmisCashbookVouchersPanel: React.FC<CashbookVouchersProps> = ({
               </div>
             ) : (
               <div>
-                <label className="block text-[11px] font-semibold text-mu mb-1">Voucher Status</label>
-                <select
-                  value={status}
-                  onChange={(e) => setStatus(e.target.value as CashbookVoucherRecord['status'])}
-                  className="w-full text-xs bg-slate-50 border border-bo rounded-xl px-2.5 py-2"
-                >
-                  <option value="Pending CDFC">Pending CDFC</option>
-                  <option value="Audit Verified">Audit Verified</option>
-                  <option value="LA Approved">LA Approved</option>
-                  <option value="Paid">Paid</option>
-                </select>
+                <label className="block text-[11px] font-semibold text-mu mb-1">Initial Voucher Gate</label>
+                <div className="w-full text-xs bg-slate-100 border border-bo rounded-xl px-2.5 py-2 text-ink font-semibold">
+                  {entryKind === 'Cashbook Receipt' ? 'Paid (Receipt)' : 'Pending CDFC (Gate 1)'}
+                </div>
               </div>
             )}
           </div>
@@ -1615,6 +1836,30 @@ export const IcdfmisCashbookVouchersPanel: React.FC<CashbookVouchersProps> = ({
           </button>
         </form>
       </div>
+
+      {selectedTreasuryVoucher && (
+        <TreasuryVoucherReleaseModal
+          voucher={selectedTreasuryVoucher}
+          accountLedger={accountLedgers.find(
+            (a) => a.accountType === selectedTreasuryVoucher.accountType
+          )}
+          {...resolveLinkedFilesForVoucher(selectedTreasuryVoucher)}
+          currentUserName={currentUserName}
+          zmw={zmw}
+          onExecuteTreasuryGate={async (updated, cashbookDebit) => {
+            if (onExecuteTreasuryGate) {
+              await onExecuteTreasuryGate(updated, cashbookDebit);
+            } else {
+              await onSaveVoucher(updated);
+              if (cashbookDebit) await onSaveVoucher(cashbookDebit);
+            }
+          }}
+          onClose={() => {
+            setSelectedVoucherId(null);
+            onClearFocusedVoucher?.();
+          }}
+        />
+      )}
     </div>
   );
 };
@@ -1628,6 +1873,8 @@ interface SepQueriesProps {
   constituencies: ConstituencyInfo[];
   projects: Project[];
   applications: Application[];
+  requests?: ProjectRequest[];
+  tenderBids?: ContractorTenderApplication[];
   committees: WdcCommittee[];
   vouchers: CashbookVoucherRecord[];
   zmw: (n: number) => string;
@@ -1638,6 +1885,8 @@ export const IcdfmisSepDataQueriesPanel: React.FC<SepQueriesProps> = ({
   constituencies,
   projects,
   applications,
+  requests = [],
+  tenderBids = [],
   committees,
   vouchers,
   zmw,
@@ -1661,10 +1910,44 @@ export const IcdfmisSepDataQueriesPanel: React.FC<SepQueriesProps> = ({
   const caseMatches = useMemo(() => {
     const q = caseQuery.trim().toLowerCase();
     if (q.length < 2) return [];
-    return applications.filter((a) =>
-      `${a.id} ${a.applicantName} ${a.nrc} ${a.constituency} ${a.category}`.toLowerCase().includes(q)
-    ).slice(0, 12);
-  }, [applications, caseQuery]);
+    const unified = [
+      ...applications.map((a) => ({
+        id: a.id,
+        party: a.applicantName,
+        identity: [a.nrc, a.contact, a.email].filter(Boolean).join(' · '),
+        component: a.category,
+        constituency: a.constituency,
+        amount: Number(a.amount || 0),
+        stage: resolveApplicationStage(a),
+        status: a.status,
+      })),
+      ...requests.map((r) => ({
+        id: r.id,
+        party: `${r.name} (${r.submitterName || 'Citizen'})`,
+        identity: [r.submitterContact, r.submitterEmail].filter(Boolean).join(' · '),
+        component: `Project Request · ${r.sector}`,
+        constituency: r.constituency,
+        amount: Number(String(r.cost || '').replace(/[^0-9.]/g, '')) || 0,
+        stage: resolveRequestStage(r),
+        status: r.status,
+      })),
+      ...tenderBids.map((b) => ({
+        id: b.id,
+        party: `${b.companyName} (${b.contactPerson})`,
+        identity: [b.tpin ? `TPIN ${b.tpin}` : '', b.nccGrade, b.phone, b.email].filter(Boolean).join(' · '),
+        component: `Tender Bid · ${b.tenderCode || b.sector}`,
+        constituency: b.constituency,
+        amount: Number(b.bidAmount || 0),
+        stage: resolveTenderStage(b),
+        status: b.status,
+      })),
+    ];
+    return unified
+      .filter((item) =>
+        `${item.id} ${item.party} ${item.identity} ${item.component} ${item.constituency} ${item.stage}`.toLowerCase().includes(q)
+      )
+      .slice(0, 15);
+  }, [applications, requests, tenderBids, caseQuery]);
 
   return (
     <div className="space-y-6" data-testid="icdfmis-sep-queries-panel">
@@ -1753,8 +2036,8 @@ export const IcdfmisSepDataQueriesPanel: React.FC<SepQueriesProps> = ({
             type="text"
             value={caseQuery}
             onChange={(e) => setCaseQuery(e.target.value)}
-            placeholder="Enter NRC, applicant name, or APP- ID..."
-            className="text-xs bg-slate-50 border border-bo rounded-xl px-3 py-2 min-w-[260px]"
+            placeholder="Enter NRC, TPIN, phone, email, or APP-/REQ-/BID- ID..."
+            className="text-xs bg-slate-50 border border-bo rounded-xl px-3 py-2 min-w-[280px]"
           />
         </div>
         {caseQuery.trim().length >= 2 && (
@@ -1764,29 +2047,35 @@ export const IcdfmisSepDataQueriesPanel: React.FC<SepQueriesProps> = ({
                 <thead>
                   <tr className="text-mu border-b border-bo">
                     <th className="p-2">Case ID</th>
-                    <th className="p-2">Applicant (NRC)</th>
+                    <th className="p-2">Applicant / Contractor (NRC/TPIN · Contact)</th>
                     <th className="p-2">Component</th>
                     <th className="p-2">Constituency</th>
                     <th className="p-2 text-right">Amount</th>
-                    <th className="p-2">Status</th>
+                    <th className="p-2">Pipeline Stage</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-bo/50">
                   {caseMatches.map((m) => (
                     <tr key={m.id}>
                       <td className="p-2 font-mono font-bold text-ink">{m.id}</td>
-                      <td className="p-2">{m.applicantName} · <span className="font-mono text-mu">{m.nrc}</span></td>
-                      <td className="p-2">{m.category}</td>
+                      <td className="p-2">
+                        {m.party}
+                        {m.identity ? <span className="block font-mono text-[10px] text-mu">{m.identity}</span> : null}
+                      </td>
+                      <td className="p-2">{m.component}</td>
                       <td className="p-2">{m.constituency}</td>
-                      <td className="p-2 text-right font-mono tabular-nums">{zmw(Number(m.amount || 0))}</td>
-                      <td className="p-2 font-semibold text-forest">{m.status}</td>
+                      <td className="p-2 text-right font-mono tabular-nums">{zmw(m.amount)}</td>
+                      <td className="p-2 font-semibold text-forest">
+                        {m.stage}
+                        <span className="block text-[10px] font-normal text-mu">{m.status}</span>
+                      </td>
                     </tr>
                   ))}
                 </tbody>
               </table>
             </div>
           ) : (
-            <p className="text-xs text-mu italic">No matching CDF empowerment case found for "{caseQuery}".</p>
+            <p className="text-xs text-mu italic">No matching CDF empowerment, project request, or tender case found for "{caseQuery}".</p>
           )
         )}
       </div>

@@ -70,85 +70,135 @@ interface SendReportParams {
   desc: string;
 }
 
-interface SendDecisionParams {
+export interface SendDecisionParams {
   toEmail: string;
   toName: string;
   refId: string;
   itemLabel: string;
   status: string;
   kind: 'application' | 'request' | 'report';
-  category?: string; // for applications: Grant / Bursary / Agricultural Support
+  category?: string; // for applications: Grant / Bursary / Agricultural Support / Empowerment Loan
+  pipelineStage?: string;
+  nextStage?: string | null;
+  nextAdminTab?: string | null;
+  isFundingLanded?: boolean;
+  adminNote?: string;
+  isIntakeDecision?: boolean;
 }
 
-/**
- * Emails the applicant / requester / reporter when an admin changes the
- * status of their submission. Works for all three kinds:
- *  - application  (Grant, Bursary, Agricultural Support)
- *  - request      (Community project request)
- *  - report       (Whistleblower report)
- */
-export async function sendDecisionEmail({
-  toEmail, toName, refId, itemLabel, status, kind, category,
-}: SendDecisionParams): Promise<boolean> {
-  if (!toEmail || !toEmail.trim()) return false;
-
-  // Build clear, unambiguous status wording
+export function buildDecisionEmailCopy({
+  toName,
+  refId,
+  itemLabel,
+  status,
+  kind,
+  category,
+  pipelineStage,
+  nextStage,
+  nextAdminTab,
+  isFundingLanded,
+  adminNote,
+  isIntakeDecision,
+}: Omit<SendDecisionParams, 'toEmail'>): { headline: string; fullMessage: string } {
   let headline = '';
   let body = '';
 
   const label =
     kind === 'application'
-      ? `${category || ''} application`
+      ? `${category || ''} application`.trim()
       : kind === 'request'
       ? 'community project request'
       : 'whistleblower report';
 
-  switch (status) {
-    case 'Approved':
-      headline = `Your ${label} has been APPROVED ✅`;
-      body = `Good news! Your ${label} "${itemLabel}" (Ref: ${refId}) has been reviewed and APPROVED by the Constituency Development Fund administration. A local CDF officer will contact you with the next steps.`;
-      break;
-    case 'Rejected':
-      headline = `Your ${label} has been REJECTED ❌`;
-      body = `We regret to inform you that your ${label} "${itemLabel}" (Ref: ${refId}) has been reviewed and REJECTED by the Constituency Development Fund administration. You may re-apply in the next cycle with additional supporting information.`;
-      break;
-    case 'Under Review':
-    case 'Under review':
-      headline = `Your ${label} is now UNDER REVIEW 🔍`;
-      body = `Your ${label} "${itemLabel}" (Ref: ${refId}) is currently UNDER REVIEW by the Constituency Development Fund administration. You will receive a final decision by email once the evaluation is complete.`;
-      break;
-    case 'Escalated to ACC':
-      headline = `Your report has been ESCALATED TO THE ACC 🚨`;
-      body = `Your whistleblower report (Ref: ${refId}) has been ESCALATED to the Anti-Corruption Commission (ACC) for further investigation. Thank you for helping protect public funds.`;
-      break;
-    case 'Closed':
-      headline = `Your report has been CLOSED`;
-      body = `Your whistleblower report (Ref: ${refId}) has been marked as CLOSED by the administration.`;
-      break;
-    default:
-      headline = `Update on your ${label} [${refId}]`;
-      body = `Your ${label} "${itemLabel}" (Ref: ${refId}) has been updated to status: ${status}.`;
+  const trimmedNote = adminNote?.trim();
+  const stageNote = pipelineStage ? ` Current stage: ${pipelineStage}.` : '';
+  const nextNote =
+    nextStage && nextAdminTab
+      ? ` Next stage following: ${nextStage} (handled by ${nextAdminTab}).`
+      : nextAdminTab
+        ? ` Forwarded to ${nextAdminTab} for departmental processing.`
+        : '';
+
+  if (isFundingLanded && pipelineStage && !isIntakeDecision) {
+    headline = `Funding Released & Landed for your ${label} [${refId}]`;
+    body = `Great news! Your ${label} "${itemLabel}" (Ref: ${refId}) has reached "${pipelineStage}" — funding release has finally landed!${nextNote}`;
+  } else if (
+    pipelineStage &&
+    !isIntakeDecision &&
+    status !== 'Rejected' &&
+    kind !== 'report'
+  ) {
+    headline = `Stage Update (${pipelineStage}) for your ${label} [${refId}]`;
+    body = `Your ${label} "${itemLabel}" (Ref: ${refId}) has progressed to stage "${pipelineStage}".${nextNote}`;
+  } else {
+    switch (status) {
+      case 'Approved':
+        headline = `Your ${label} has been APPROVED ✅`;
+        body = `Good news! Your ${label} "${itemLabel}" (Ref: ${refId}) has been reviewed and APPROVED by the Constituency Development Fund administration.${
+          nextAdminTab
+            ? ` It has now been forwarded to the ${nextAdminTab} department (${pipelineStage || 'Stage 2'}) to process appraisal, procurement, and fund release.`
+            : `${stageNote}${nextNote}`
+        }`;
+        break;
+      case 'Rejected':
+        headline = `Your ${label} has been REJECTED ❌`;
+        body = `We regret to inform you that your ${label} "${itemLabel}" (Ref: ${refId}) has been reviewed and REJECTED by the Constituency Development Fund administration.${
+          trimmedNote ? '' : ' You may re-apply in the next cycle with additional supporting information.'
+        }`;
+        break;
+      case 'Under Review':
+      case 'Under review':
+        headline = `Your ${label} is now UNDER REVIEW 🔍`;
+        body = `Your ${label} "${itemLabel}" (Ref: ${refId}) is currently UNDER REVIEW by the Constituency Development Fund administration.${stageNote}${nextNote}`;
+        break;
+      case 'Escalated to ACC':
+        headline = `Your report has been ESCALATED TO THE ACC 🚨`;
+        body = `Your whistleblower report (Ref: ${refId}) has been ESCALATED to the Anti-Corruption Commission (ACC) for further investigation. Thank you for helping protect public funds.`;
+        break;
+      case 'Closed':
+        headline = `Your report has been CLOSED`;
+        body = `Your whistleblower report (Ref: ${refId}) has been marked as CLOSED by the administration.`;
+        break;
+      default:
+        headline = `Update on your ${label} [${refId}]`;
+        body = `Your ${label} "${itemLabel}" (Ref: ${refId}) has been updated to status: ${status}.${stageNote}${nextNote}`;
+    }
   }
 
-  const fullMessage =
-    `Dear ${toName || 'Applicant'},\n\n${body}\n\nReference: ${refId}\nStatus: ${status}\n\nIf you have any questions, please visit your nearest CDF office or contact your Constituency Development Fund officer.\n\n— CDF Fund Tracker\nZambia Constituency Development Fund`;
+  const noteLine = trimmedNote ? `\nAdmin Decision Note: ${trimmedNote}` : '';
+  const deptLine =
+    status !== 'Rejected' && nextAdminTab
+      ? `\nResponsible Department: ${nextAdminTab}`
+      : '';
+  const stageLine = pipelineStage ? `\nCurrent Stage: ${pipelineStage}` : '';
 
-  // Mirror the OTP email params exactly — the EmailJS template is built around
-  // these field names. Decision content goes into every slot so it renders
-  // regardless of which placeholder the template uses.
+  const fullMessage =
+    `Dear ${toName || 'Applicant'},\n\n${body}\n\nDecision: ${status}\nReference: ${refId}${stageLine}${deptLine}${noteLine}\n\nIf you have any questions, please visit your nearest CDF office or check the live Status Lookup using your Reference ID or NRC.\n\n— CDF Fund Tracker\nZambia Constituency Development Fund`;
+
+  return { headline, fullMessage };
+}
+
+/**
+ * Emails the applicant / requester / reporter when an admin issues an intake
+ * Approved/Rejected email decision or updates a departmental stage.
+ */
+export async function sendDecisionEmail(params: SendDecisionParams): Promise<boolean> {
+  const { toEmail, toName, refId } = params;
+  if (!toEmail || !toEmail.trim()) return false;
+
+  const { headline, fullMessage } = buildDecisionEmailCopy(params);
+
+  // Mirror the OTP email params so any EmailJS template placeholder renders the decision cleanly.
   const templateParams = {
-    // Recipient — same as OTP
     to_email: toEmail,
     email: toEmail,
     user_email: toEmail,
     to_name: toName || 'Applicant',
     user_name: toName || 'Applicant',
-    // ✅ KEY FIX: put the decision text into 'otp' — the field the template actually renders
     otp: fullMessage,
     code: fullMessage,
     otp_code: fullMessage,
     verification_code: fullMessage,
-    // Extra fields in case the template uses them
     subject: `${headline} [${refId}]`,
     purpose: headline,
     message: fullMessage,

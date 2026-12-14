@@ -349,12 +349,20 @@ export function buildApplicationStageCascade(
   };
 
   const isFundingReleased = !isRejected && idx >= 3;
+  const hasTrackerActivity =
+    (existingTracker?.utilizationItems?.length || 0) > 0 || (existingTracker?.loanRepayments?.length || 0) > 0;
   const termMonths = app.category === 'Empowerment Loan' ? parseTermMonths(app.loanRepaymentMonths) : 0;
   const graceMonths = app.category === 'Empowerment Loan' ? (existingTracker?.gracePeriodMonths ?? 3) : 0;
-  const disbursementDate = isFundingReleased ? (existingTracker?.disbursementDate || actionDate) : existingTracker?.disbursementDate;
+  const disbursementDate = isFundingReleased
+    ? (existingTracker?.disbursementDate || actionDate)
+    : hasTrackerActivity
+      ? existingTracker?.disbursementDate
+      : undefined;
   const disbursedAmount = isFundingReleased
     ? (existingTracker && existingTracker.disbursedAmount > 0 ? existingTracker.disbursedAmount : amount)
-    : existingTracker?.disbursedAmount || 0;
+    : hasTrackerActivity
+      ? existingTracker?.disbursedAmount || 0
+      : 0;
 
   const tracker: SupportFundTrackerRecord = {
     ...(existingTracker || {}),
@@ -379,7 +387,9 @@ export function buildApplicationStageCascade(
     repaymentStartDate:
       app.category === 'Empowerment Loan' && disbursementDate
         ? existingTracker?.repaymentStartDate || addMonthsIso(disbursementDate, graceMonths)
-        : existingTracker?.repaymentStartDate,
+        : hasTrackerActivity
+          ? existingTracker?.repaymentStartDate
+          : undefined,
     businessName: app.businessName || existingTracker?.businessName,
     businessSector: app.businessSector || existingTracker?.businessSector,
     loanCollateral: app.loanCollateral || existingTracker?.loanCollateral,
@@ -440,7 +450,7 @@ export function buildApplicationStageCascade(
   }
 
   let voucher: CashbookVoucherRecord | undefined;
-  if (isFundingReleased) {
+  if (!isRejected && idx >= 2) {
     voucher = {
       id: `PV-${app.id}`,
       entryKind: 'Payment Voucher',
@@ -449,9 +459,11 @@ export function buildApplicationStageCascade(
       constituency: app.constituency,
       district,
       payeeOrSource: app.businessName || app.institution || app.applicantName,
-      particulars: `${app.category} tranche release (${stage}) — ${app.applicantName}`,
-      amount: disbursedAmount,
-      status: 'Paid',
+      particulars: isFundingReleased
+        ? `${app.category} tranche release (${stage}) — ${app.applicantName}`
+        : `Prepared Payment Voucher awaiting Treasury release (${stage}) — ${app.applicantName}`,
+      amount: isFundingReleased ? disbursedAmount : amount,
+      status: isFundingReleased ? 'Paid' : 'Pending CDFC',
       date: actionDate,
       recordedBy: actor,
     };
@@ -535,9 +547,13 @@ export function buildRequestStageCascade(
   };
 
   const isFundingReleased = !isRejected && idx >= 3;
+  const hasTrackerActivity = (existingTracker?.utilizationItems?.length || 0) > 0;
+  const plannedReleaseAmount = Math.round(amount * 0.25);
   const releaseAmount = isFundingReleased
-    ? (existingTracker && existingTracker.disbursedAmount > 0 ? existingTracker.disbursedAmount : Math.round(amount * 0.25))
-    : existingTracker?.disbursedAmount || 0;
+    ? (existingTracker && existingTracker.disbursedAmount > 0 ? existingTracker.disbursedAmount : plannedReleaseAmount)
+    : hasTrackerActivity
+      ? existingTracker?.disbursedAmount || 0
+      : 0;
 
   const tracker: SupportFundTrackerRecord = {
     ...(existingTracker || {}),
@@ -556,7 +572,11 @@ export function buildRequestStageCascade(
     linkedProjectId: stage === 'Live in Public Registry' ? projectId : existingTracker?.linkedProjectId,
     approvedAmount: amount,
     disbursedAmount: releaseAmount,
-    disbursementDate: isFundingReleased ? (existingTracker?.disbursementDate || actionDate) : existingTracker?.disbursementDate,
+    disbursementDate: isFundingReleased
+      ? (existingTracker?.disbursementDate || actionDate)
+      : hasTrackerActivity
+        ? existingTracker?.disbursementDate
+        : undefined,
     repaymentTermMonths: 0,
     gracePeriodMonths: 0,
     projectSector: req.sector,
@@ -606,7 +626,7 @@ export function buildRequestStageCascade(
   }
 
   let voucher: CashbookVoucherRecord | undefined;
-  if (isFundingReleased) {
+  if (!isRejected && idx >= 2) {
     voucher = {
       id: `PV-${req.id}`,
       entryKind: 'Payment Voucher',
@@ -615,9 +635,11 @@ export function buildRequestStageCascade(
       constituency: req.constituency,
       district,
       payeeOrSource: existingProject?.contractor || `${req.constituency} Ward Civil Contractors Ltd`,
-      particulars: `Project tranche release (${stage}) — ${req.name}`,
-      amount: releaseAmount,
-      status: 'Paid',
+      particulars: isFundingReleased
+        ? `Project tranche release (${stage}) — ${req.name}`
+        : `Prepared Payment Voucher awaiting Treasury release (${stage}) — ${req.name}`,
+      amount: isFundingReleased ? releaseAmount : plannedReleaseAmount,
+      status: isFundingReleased ? 'Paid' : 'Pending CDFC',
       date: actionDate,
       recordedBy: actor,
     };
@@ -769,6 +791,22 @@ export function mapRequisitionStatusToRequestStage(
   return null;
 }
 
+export function mapVoucherStatusToApplicationStage(
+  status: CashbookVoucherRecord['status']
+): SupportPipelineStage | null {
+  if (status === 'Paid') return 'Funding Released';
+  if (status === 'LA Approved' || status === 'Audit Verified') return 'Requisition & Voucher Prepared';
+  return null;
+}
+
+export function mapVoucherStatusToRequestStage(
+  status: CashbookVoucherRecord['status']
+): ProjectPipelineStage | null {
+  if (status === 'Paid') return 'Funding & Treasury Release';
+  if (status === 'LA Approved' || status === 'Audit Verified') return 'PLGO Ratification & Procurement';
+  return null;
+}
+
 export function getAppraisalStageRank(a: Pick<AppraisalRecord, 'stage'>): number {
   const order: Record<IcdfmisAppraisalStage, number> = {
     'Deferred / Rejected': -1,
@@ -878,7 +916,7 @@ export function mergeSystematicAppraisals(
     ...applications.map((a) => buildApplicationStageCascade(a, constituencies).appraisal),
     ...requests.map((r) => buildRequestStageCascade(r, constituencies).appraisal),
   ];
-  return mergeById(saved, defaults, generated, getAppraisalStageRank);
+  return mergeById<AppraisalRecord>(saved, defaults, generated, getAppraisalStageRank);
 }
 
 export function mergeSystematicWorkflows(
@@ -892,7 +930,7 @@ export function mergeSystematicWorkflows(
     ...applications.map((a) => buildApplicationStageCascade(a, constituencies).workflow),
     ...requests.map((r) => buildRequestStageCascade(r, constituencies).workflow),
   ];
-  return mergeById(saved, defaults, generated, getWorkflowRank);
+  return mergeById<IcdfmisProcessWorkflowRecord>(saved, defaults, generated, getWorkflowRank);
 }
 
 export function mergeSystematicRequisitions(
@@ -911,7 +949,7 @@ export function mergeSystematicRequisitions(
     const rec = buildRequestStageCascade(r, constituencies).requisition;
     if (rec) generated.push(rec);
   }
-  return mergeById(saved, defaults, generated, getRequisitionStatusRank);
+  return mergeById<IcdfmisRequisitionRecord>(saved, defaults, generated, getRequisitionStatusRank);
 }
 
 export function mergeSystematicBursaries(
@@ -925,7 +963,7 @@ export function mergeSystematicBursaries(
     const rec = buildApplicationStageCascade(a, constituencies).bursary;
     if (rec) generated.push(rec);
   }
-  return mergeById(saved, defaults, generated, getBursaryStatusRank);
+  return mergeById<IcdfmisBursaryScheduleRecord>(saved, defaults, generated, getBursaryStatusRank);
 }
 
 export function mergeSystematicContracts(
@@ -939,7 +977,7 @@ export function mergeSystematicContracts(
     const rec = buildRequestStageCascade(r, constituencies).contract;
     if (rec) generated.push(rec);
   }
-  return mergeById(saved, defaults, generated, getContractIpcRank);
+  return mergeById<ContractIpcRecord>(saved, defaults, generated, getContractIpcRank);
 }
 
 export function mergeSystematicVouchers(
@@ -957,5 +995,5 @@ export function mergeSystematicVouchers(
     const rec = buildRequestStageCascade(r, constituencies).voucher;
     if (rec) generated.push(rec);
   }
-  return mergeById(saved, [], generated, getVoucherStatusRank);
+  return mergeById<CashbookVoucherRecord>(saved, [], generated, getVoucherStatusRank);
 }

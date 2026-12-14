@@ -1,5 +1,6 @@
 import { doc, getDoc, setDoc, collection, getDocs, writeBatch } from 'firebase/firestore';
 import { db, handleFirestoreError, OperationType } from './firebase';
+import { isNetworkOfflineError } from './offlineQueue';
 import { Project, PaymentMethod } from '../types';
 import { ALL_CONSTITUENCIES_ENRICHED } from '../constituencies';
 import { resolveSeededContractor, enrichSeededProjectsWithContractors } from './contractorScorecard';
@@ -114,6 +115,7 @@ export async function seedDatabase() {
     try {
       projectSnapshot = await getDocs(projectsCol);
     } catch (e) {
+      if (isNetworkOfflineError(e)) return;
       handleFirestoreError(e, OperationType.GET, 'projects');
       return;
     }
@@ -164,6 +166,7 @@ export async function seedDatabase() {
     try {
       paySnapshot = await getDocs(payCol);
     } catch (e) {
+      if (isNetworkOfflineError(e)) return;
       handleFirestoreError(e, OperationType.GET, 'paymentMethods');
       return;
     }
@@ -188,6 +191,7 @@ export async function seedDatabase() {
     try {
       constSnapshot = await getDocs(constCol);
     } catch (e) {
+      if (isNetworkOfflineError(e)) return;
       handleFirestoreError(e, OperationType.GET, 'constituencies');
       return;
     }
@@ -211,6 +215,7 @@ export async function seedDatabase() {
       console.log('Successfully seeded constituencies!');
     }
   } catch (error) {
+    if (isNetworkOfflineError(error)) return;
     console.error('Error seeding database:', error);
     handleFirestoreError(error, OperationType.WRITE, 'projects');
   }

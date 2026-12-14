@@ -216,6 +216,8 @@ export function compileContractorScorecards(
       projects: projList,
       attachments: grp.attachments,
       tenderAnnouncements: matchingTenders,
+      ...(grp.tpin ? { tpin: grp.tpin } : {}),
+      ...(grp.nccGrade ? { nccGrade: grp.nccGrade } : {}),
     });
   }
 

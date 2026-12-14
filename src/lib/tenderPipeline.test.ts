@@ -3,18 +3,32 @@ import assert from 'node:assert/strict';
 import {
   TENDER_PIPELINE_STAGES,
   buildAutoTenderCode,
+  buildContractIpcCascade,
   buildTenderStageCascade,
   getNextTenderStage,
+  mapAppraisalStageToTenderStage,
+  mapContractIpcToTenderStage,
   mapTenderStageToStatus,
+  mapVoucherStatusToTenderStage,
+  mapWorkflowTierToTenderStage,
+  mergeTenderAppraisals,
   mergeTenderContracts,
   mergeTenderProjects,
   mergeTenderRequisitions,
   mergeTenderSuppliers,
   mergeTenderVouchers,
+  mergeTenderWorkflows,
   resolveTenderStage,
 } from './tenderPipeline';
 import { lookupCitizenSubmissions } from './statusTracker';
-import { Announcement, ContractorTenderApplication, Project } from '../types';
+import {
+  Announcement,
+  AppraisalRecord,
+  ContractIpcRecord,
+  ContractorTenderApplication,
+  IcdfmisProcessWorkflowRecord,
+  Project,
+} from '../types';
 import { ConstituencyInfo } from '../constituencies';
 
 const CONSTITUENCIES: ConstituencyInfo[] = [
@@ -106,7 +120,8 @@ test('Tender cascade automatically enrolls Supplier, Contract IPC, Requisition, 
   assert.equal(stage4.contract?.contractorName, 'Kabwata Civic Builders Ltd');
   assert.equal(stage4.contract?.ipcStatus, 'Draft');
   assert.equal(stage4.requisition?.stream, 'REQUISITIONS-PROJECTS');
-  assert.equal(stage4.voucher, undefined);
+  assert.equal(stage4.voucher?.id, 'PV-TND-BID-001');
+  assert.equal(stage4.voucher?.status, 'Pending CDFC');
   assert.equal(stage4.announcementAwardUpdate?.tenderStatus, 'Awarded');
 
   const stage6Bid: ContractorTenderApplication = {
@@ -162,3 +177,141 @@ test('Tender cascade automatically enrolls Supplier, Contract IPC, Requisition, 
   assert.equal(trackerHits[0].pipelineStage, 'Active Contract Delivery');
   assert.equal(trackerHits[0].steps.length, 6);
 });
+
+test('buildContractIpcCascade generates net Cashbook voucher, preserves dailyLogs on Project, and advances linked tender bid', () => {
+  const existingProject: Project = {
+    id: 'PRJ-ANN-T1',
+    name: SAMPLE_TENDER.title,
+    constituency: 'Kabwata',
+    province: 'Lusaka',
+    sector: 'Youth',
+    budget: 950000,
+    spent: 50000,
+    baseSpent: 0,
+    pct: 5,
+    status: 'planned',
+    mp: 'Hon. Andrew Tayengwa',
+    dailyLogs: [
+      {
+        id: 'LOG-1',
+        date: '2026-10-18',
+        amount: 50000,
+        whereItGoes: 'Site clearing & borehole mobilisation',
+        materialsUsed: 'Gravel & tools',
+        contractorName: 'Kabwata Civic Builders Ltd',
+        recordedBy: 'Admin',
+        recordedAt: '2026-10-18T08:00:00Z',
+      },
+    ],
+  };
+
+  const contract: ContractIpcRecord = {
+    id: 'CTR-PRJ-ANN-T1',
+    projectId: 'PRJ-ANN-T1',
+    projectName: SAMPLE_TENDER.title,
+    constituency: 'Kabwata',
+    contractorName: 'Kabwata Civic Builders Ltd',
+    contractorGrade: 'NCC Grade 4',
+    contractType: 'Works',
+    contractSum: 910000,
+    variationAmount: 0,
+    ipcNumber: 'IPC-03',
+    ipcCertifiedGross: 400000,
+    retentionPct: 10,
+    ipcStatus: 'Paid',
+    completionDate: '2026-12-20',
+    updatedAt: '2026-11-01',
+  };
+
+  const linkedBid: ContractorTenderApplication = {
+    ...SAMPLE_BID,
+    status: 'Awarded',
+    pipelineStage: 'PLGO Approval & Contract Award',
+    linkedContractId: contract.id,
+    linkedProjectId: existingProject.id,
+  };
+
+  const result = buildContractIpcCascade(
+    contract,
+    existingProject,
+    linkedBid,
+    CONSTITUENCIES,
+    'LA Finance Officer',
+    '2026-11-01'
+  );
+
+  assert.ok(result.voucher);
+  assert.equal(result.voucher.id, 'PV-IPC-CTR-PRJ-ANN-T1-IPC03');
+  assert.equal(result.voucher.amount, 360000); // 400k less 10% retention
+  assert.equal(result.voucher.status, 'Paid');
+
+  assert.ok(result.updatedProject);
+  assert.equal(result.updatedProject.contractor, 'Kabwata Civic Builders Ltd');
+  assert.equal(result.updatedProject.spent, 360000);
+  assert.equal(result.updatedProject.baseSpent, 310000); // preserves 50k dailyLogs delta
+  assert.equal(result.updatedProject.status, 'ongoing');
+
+  assert.equal(result.nextTenderStage, 'Active Contract Delivery');
+  assert.equal(mapContractIpcToTenderStage('Engineer Certified'), 'Mobilization & IPC Tracking');
+  assert.equal(mapVoucherStatusToTenderStage('Paid'), 'Mobilization & IPC Tracking');
+  assert.equal(mapVoucherStatusToTenderStage('LA Approved'), 'PLGO Approval & Contract Award');
+  assert.equal(mapAppraisalStageToTenderStage('PLGO Ratified'), 'PLGO Approval & Contract Award');
+  assert.equal(mapWorkflowTierToTenderStage('Finance Menu', 100), 'Active Contract Delivery');
+});
+
+test('Request-linked tender unifies contract ID and rank-aware tender merges supersede stale saved appraisals & workflows', () => {
+  const linkedTender: Announcement = {
+    ...SAMPLE_TENDER,
+    id: 'ANN-REQ-LINK',
+    linkedRequestId: 'REQ-077',
+  };
+  const stage6Bid: ContractorTenderApplication = {
+    ...SAMPLE_BID,
+    id: 'BID-REQ-77',
+    tenderId: 'ANN-REQ-LINK',
+    linkedRequestId: 'REQ-077',
+    status: 'Awarded',
+    pipelineStage: 'Active Contract Delivery',
+  };
+
+  const cascade = buildTenderStageCascade(stage6Bid, linkedTender, CONSTITUENCIES, []);
+  assert.equal(cascade.contract?.id, 'CTR-PRJ-REQ-077');
+  assert.equal(cascade.updatedProject?.sourceRequestId, 'REQ-077');
+
+  const existingReqProject: Project = {
+    id: 'PRJ-REQ-077',
+    sourceRequestId: 'REQ-077',
+    name: 'Kabwata Youth Skills Center',
+    constituency: 'Kabwata',
+    province: 'Lusaka',
+    sector: 'Youth',
+    budget: 950000,
+    spent: 0,
+    pct: 0,
+    status: 'planned',
+    mp: 'Hon. Andrew Tayengwa',
+  };
+
+  const mergedProjects = mergeTenderProjects([existingReqProject], [stage6Bid], [linkedTender], CONSTITUENCIES);
+  assert.equal(mergedProjects.length, 1);
+  assert.equal(mergedProjects[0].contractor, 'Kabwata Civic Builders Ltd');
+  assert.equal(mergedProjects[0].status, 'ongoing');
+  assert.equal(mergedProjects[0].spent, 182000);
+
+  const staleAppraisal: AppraisalRecord = {
+    ...cascade.appraisal,
+    stage: 'WDC Intake',
+  };
+  const mergedAppraisals = mergeTenderAppraisals([staleAppraisal], [stage6Bid], [linkedTender], CONSTITUENCIES);
+  assert.equal(mergedAppraisals[0].stage, 'Disbursed');
+
+  const staleWorkflow: IcdfmisProcessWorkflowRecord = {
+    ...cascade.workflow,
+    currentTier: 'WDC Menu',
+    progressPct: 17,
+  };
+  const mergedWorkflows = mergeTenderWorkflows([staleWorkflow], [stage6Bid], [linkedTender], CONSTITUENCIES);
+  assert.equal(mergedWorkflows[0].currentTier, 'Finance Menu');
+  assert.equal(mergedWorkflows[0].progressPct, 100);
+});
+

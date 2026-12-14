@@ -528,6 +528,31 @@ export const DEFAULT_SEEDED_SUPPORT_TRACKERS: SupportFundTrackerRecord[] = [
  * `icdfmis_support_trackers` + deterministic baseline showcase trackers so every
  * support application, loan, and requested project is effortlessly trackable.
  */
+function pickHigherStage(primary: string, existingStage: string | undefined, ordered: readonly string[]): string {
+  if (primary === 'Rejected / Deferred') return primary;
+  const pIdx = ordered.indexOf(primary);
+  const eIdx = existingStage ? ordered.indexOf(existingStage) : -1;
+  return eIdx > pIdx && existingStage ? existingStage : primary;
+}
+
+const SUPPORT_STAGE_ORDER = [
+  'Intake & WDC Screening',
+  'CDFC & PLGO Approval',
+  'Requisition & Voucher Prepared',
+  'Funding Released',
+  'Utilization Verification',
+  'Active Tracking',
+] as const;
+
+const REQUEST_STAGE_ORDER = [
+  'WDC Intake & Desk Appraisal',
+  'CDFC & Field Approval',
+  'PLGO Ratification & Procurement',
+  'Funding & Treasury Release',
+  'Site Mobilization & Tracking',
+  'Live in Public Registry',
+] as const;
+
 export function buildMergedSupportTrackers(
   applications: Application[],
   requests: ProjectRequest[],
@@ -549,7 +574,7 @@ export function buildMergedSupportTrackers(
     const key = `Application:${app.id}`;
     const existing = bySourceKey.get(key);
     const parsedAmt = Number(String(app.amount || '').replace(/[^0-9.]/g, '')) || 0;
-    const stageLabel =
+    const rawStageLabel =
       app.pipelineStage ||
       (app.status === 'Rejected'
         ? 'Rejected / Deferred'
@@ -558,20 +583,27 @@ export function buildMergedSupportTrackers(
           : app.status === 'Under Review'
             ? 'CDFC & PLGO Approval'
             : 'Intake & WDC Screening');
+    const stageLabel = pickHigherStage(rawStageLabel, existing?.pipelineStage, SUPPORT_STAGE_ORDER);
     const isFundingReleased =
-      app.status === 'Approved' &&
+      (app.status === 'Approved' || stageLabel === 'Funding Released' || stageLabel === 'Utilization Verification' || stageLabel === 'Active Tracking') &&
       stageLabel !== 'Requisition & Voucher Prepared' &&
       stageLabel !== 'Rejected / Deferred';
 
     if (existing) {
-      const nextDisbursed =
-        existing.disbursedAmount > 0
+      const hasActivity =
+        (existing.utilizationItems?.length || 0) > 0 || (existing.loanRepayments?.length || 0) > 0;
+      const nextDisbursed = isFundingReleased
+        ? existing.disbursedAmount > 0
           ? existing.disbursedAmount
-          : isFundingReleased
-            ? parsedAmt
-            : 0;
-      const nextDisbDate =
-        existing.disbursementDate || (isFundingReleased ? app.stageUpdatedAt || app.date : undefined);
+          : parsedAmt
+        : hasActivity
+          ? existing.disbursedAmount
+          : 0;
+      const nextDisbDate = isFundingReleased
+        ? existing.disbursementDate || app.stageUpdatedAt || app.date
+        : hasActivity
+          ? existing.disbursementDate
+          : undefined;
       const graceMonths = app.category === 'Empowerment Loan' ? (existing.gracePeriodMonths ?? 3) : 0;
       bySourceKey.set(key, {
         ...existing,
@@ -585,8 +617,11 @@ export function buildMergedSupportTrackers(
         disbursedAmount: nextDisbursed,
         disbursementDate: nextDisbDate,
         repaymentStartDate:
-          existing.repaymentStartDate ||
-          (app.category === 'Empowerment Loan' && nextDisbDate ? addMonthsIso(nextDisbDate, graceMonths) : undefined),
+          app.category === 'Empowerment Loan' && nextDisbDate
+            ? existing.repaymentStartDate || addMonthsIso(nextDisbDate, graceMonths)
+            : hasActivity
+              ? existing.repaymentStartDate
+              : undefined,
         businessName: app.businessName || existing.businessName,
         businessSector: app.businessSector || existing.businessSector,
         loanCollateral: app.loanCollateral || existing.loanCollateral,
@@ -649,7 +684,7 @@ export function buildMergedSupportTrackers(
     const key = `Request:${req.id}`;
     const existing = bySourceKey.get(key);
     const parsedCost = Number(String(req.cost || '').replace(/[^0-9.]/g, '')) || 0;
-    const reqStage =
+    const rawReqStage =
       req.pipelineStage ||
       (req.linkedProjectId
         ? 'Live in Public Registry'
@@ -660,19 +695,21 @@ export function buildMergedSupportTrackers(
             : req.status === 'Under Review'
               ? 'CDFC & Field Approval'
               : 'WDC Intake & Desk Appraisal');
+    const reqStage = pickHigherStage(rawReqStage, existing?.pipelineStage, REQUEST_STAGE_ORDER);
     const isFundingReleased =
       reqStage === 'Funding & Treasury Release' ||
       reqStage === 'Site Mobilization & Tracking' ||
-      reqStage === 'Live in Public Registry' ||
-      (!req.pipelineStage && req.status === 'Approved');
+      reqStage === 'Live in Public Registry';
 
     if (existing) {
-      const nextDisbursed =
-        existing.disbursedAmount > 0
+      const hasActivity = (existing.utilizationItems?.length || 0) > 0;
+      const nextDisbursed = isFundingReleased
+        ? existing.disbursedAmount > 0
           ? existing.disbursedAmount
-          : isFundingReleased
-            ? Math.round(parsedCost * 0.25) || parsedCost
-            : 0;
+          : Math.round(parsedCost * 0.25) || parsedCost
+        : hasActivity
+          ? existing.disbursedAmount
+          : 0;
       bySourceKey.set(key, {
         ...existing,
         sourceStatus: req.status,
@@ -683,7 +720,11 @@ export function buildMergedSupportTrackers(
         phone: req.submitterContact || existing.phone,
         email: req.submitterEmail || existing.email,
         disbursedAmount: nextDisbursed,
-        disbursementDate: existing.disbursementDate || (isFundingReleased ? req.stageUpdatedAt || req.date : undefined),
+        disbursementDate: isFundingReleased
+          ? existing.disbursementDate || req.stageUpdatedAt || req.date
+          : hasActivity
+            ? existing.disbursementDate
+            : undefined,
         projectSector: req.sector || existing.projectSector,
         beneficiaries: req.beneficiaries || existing.beneficiaries,
         applicationDate: req.date || existing.applicationDate,

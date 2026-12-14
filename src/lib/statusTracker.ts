@@ -11,6 +11,7 @@ import {
   SUPPORT_PIPELINE_STAGES,
 } from './systematicPipeline';
 import { resolveTenderStage, TENDER_PIPELINE_STAGES } from './tenderPipeline';
+import { getStageRouteDescriptor, StageRouteDescriptor } from './stageWorkflowRouting';
 
 export type TrackedSubmissionKind = 'application' | 'request' | 'report' | 'tender';
 
@@ -27,6 +28,7 @@ export interface TrackedSubmissionResult {
   maskedIdentity: string;
   steps: Array<{ label: string; completed: boolean; active: boolean }>;
   nextGuidance: string;
+  route?: StageRouteDescriptor;
 }
 
 export interface RecentSubmissionRef {
@@ -139,7 +141,8 @@ function getNextGuidance(
   kind: TrackedSubmissionKind,
   status: string,
   pipelineStage?: string,
-  linkedProjectId?: string
+  linkedProjectId?: string,
+  route?: StageRouteDescriptor
 ): string {
   const s = (status || '').toLowerCase();
   if (kind === 'report') {
@@ -147,6 +150,16 @@ function getNextGuidance(
     if (s.includes('closed')) return 'Investigation closed. Keep your reference ID if further evidence arises.';
     if (s.includes('review')) return 'Audit officers are reviewing uploaded evidence and project ledger entries.';
     return 'Report logged securely. Whistleblower identity remains confidential.';
+  }
+
+  if (route) {
+    if (kind === 'request' && route.isFinalStage && linkedProjectId) {
+      return `${route.citizenIndication} Project ID: ${linkedProjectId}.`;
+    }
+    if (kind === 'tender' && route.isFinalStage && linkedProjectId) {
+      return `${route.citizenIndication} Project ID: ${linkedProjectId}.`;
+    }
+    return route.citizenIndication;
   }
 
   if (
@@ -157,60 +170,7 @@ function getNextGuidance(
     return 'Not approved in the current tranche. Review eligibility criteria and resubmit in the next cycle.';
   }
 
-  if (kind === 'tender') {
-    if (pipelineStage === 'Active Contract Delivery') {
-      return `All tender stages passed! Contractor & contract live across Projects, Constituencies & Contractor Scorecards${linkedProjectId ? ` (${linkedProjectId})` : ''}.`;
-    }
-    if (pipelineStage === 'Mobilization & IPC Tracking') {
-      return 'Mobilization payment voucher released and Interim Payment Certificate (IPC) tracking is active.';
-    }
-    if (pipelineStage === 'PLGO Approval & Contract Award') {
-      return 'Contract awarded by PLGO; supplier enrolled in iCDFMIS and mobilization requisition prepared.';
-    }
-    if (pipelineStage === 'CDFC Procurement Review') {
-      return 'CDFC Procurement Committee is reviewing evaluated bids against budget estimate.';
-    }
-    if (pipelineStage === 'WDC & Technical Evaluation') {
-      return 'Technical & WDC engineering bid responsiveness evaluation underway.';
-    }
-    return 'Bid queued at Stage 1 (Bid Received & TPIN Screening).';
-  }
-
-  if (kind === 'request') {
-    if (pipelineStage === 'Live in Public Registry') {
-      return `All stages passed! Automatically published live in the Projects & Constituencies tabs${linkedProjectId ? ` (${linkedProjectId})` : ''}.`;
-    }
-    if (pipelineStage === 'Site Mobilization & Tracking') {
-      return 'Contractor mobilized on site and IPC progress tracking is active before final public registry publishing.';
-    }
-    if (pipelineStage === 'Funding & Treasury Release') {
-      return 'Treasury tranche released via Constituency Cashbook & Voucher ledger; preparing site mobilization.';
-    }
-    if (pipelineStage === 'PLGO Ratification & Procurement') {
-      return 'Ratified by PLGO; procurement requisition and contractor assignment underway.';
-    }
-    if (pipelineStage === 'CDFC & Field Approval' || s.includes('review')) {
-      return 'Engineers field appraisal & Constituency Development Fund Committee (CDFC) verification active.';
-    }
-    return 'Queued at Stage 1 (WDC Intake & Desk Appraisal).';
-  }
-
-  if (pipelineStage === 'Active Tracking') {
-    return 'Funding disbursed and active utilization / revolving repayment tracking is live.';
-  }
-  if (pipelineStage === 'Utilization Verification') {
-    return 'Funds released — WDC/LA receipt & utilization verification in progress.';
-  }
-  if (pipelineStage === 'Funding Released' || s === 'approved') {
-    return 'Payment voucher settled and funds released to applicant/institution; moving to utilization verification.';
-  }
-  if (pipelineStage === 'Requisition & Voucher Prepared') {
-    return 'SEP Requisition approved and Payment Voucher prepared for treasury disbursement.';
-  }
-  if (pipelineStage === 'CDFC & PLGO Approval' || s.includes('review')) {
-    return 'Currently undergoing CDFC & PLGO committee verification.';
-  }
-  return 'Queued at Stage 1 (WDC Intake & Screening). Check back using your Reference ID or NRC.';
+  return 'Submission queued. Check back using your Reference ID or NRC.';
 }
 
 export function lookupCitizenSubmissions(
@@ -236,6 +196,7 @@ export function lookupCitizenSubmissions(
 
     if (matches) {
       const stage = resolveApplicationStage(app);
+      const route = getStageRouteDescriptor('application', stage, app.category);
       results.push({
         kind: 'application',
         id: app.id,
@@ -247,7 +208,8 @@ export function lookupCitizenSubmissions(
         amountLabel: app.amount ? `K${Number(app.amount).toLocaleString()}` : undefined,
         maskedIdentity: `NRC ${maskNrc(app.nrc)} · ${maskContact(app.email || app.contact)}`,
         steps: getSubmissionTimelineSteps('application', app.status, stage),
-        nextGuidance: getNextGuidance('application', app.status, stage),
+        nextGuidance: getNextGuidance('application', app.status, stage, undefined, route),
+        route,
       });
     }
   }
@@ -260,6 +222,7 @@ export function lookupCitizenSubmissions(
 
     if (matches) {
       const stage = resolveRequestStage(req);
+      const route = getStageRouteDescriptor('request', stage);
       results.push({
         kind: 'request',
         id: req.id,
@@ -272,7 +235,8 @@ export function lookupCitizenSubmissions(
         amountLabel: req.cost ? `Est. K${Number(req.cost).toLocaleString()}` : undefined,
         maskedIdentity: `${req.submitterName || 'Citizen'} · ${maskContact(req.submitterEmail || req.submitterContact)}`,
         steps: getSubmissionTimelineSteps('request', req.status, stage),
-        nextGuidance: getNextGuidance('request', req.status, stage, req.linkedProjectId),
+        nextGuidance: getNextGuidance('request', req.status, stage, req.linkedProjectId, route),
+        route,
       });
     }
   }
@@ -311,6 +275,7 @@ export function lookupCitizenSubmissions(
 
     if (matches) {
       const stage = resolveTenderStage(bid);
+      const route = getStageRouteDescriptor('tender', stage);
       results.push({
         kind: 'tender',
         id: bid.id,
@@ -323,7 +288,8 @@ export function lookupCitizenSubmissions(
         amountLabel: bid.bidAmount ? `Bid K${Number(bid.bidAmount).toLocaleString()}` : undefined,
         maskedIdentity: `TPIN ${maskNrc(bid.tpin)} · ${bid.nccGrade} · ${maskContact(bid.email || bid.phone)}`,
         steps: getSubmissionTimelineSteps('tender', bid.status, stage),
-        nextGuidance: getNextGuidance('tender', bid.status, stage, bid.linkedProjectId),
+        nextGuidance: getNextGuidance('tender', bid.status, stage, bid.linkedProjectId, route),
+        route,
       });
     }
   }

@@ -26,6 +26,7 @@ import {
   normalizeProvinceName,
   VerifiedAnalyticsReport,
 } from '../lib/aiAnalyticsEngine';
+import { checkGeminiConfigured } from '../lib/apiBase';
 
 export interface GeminiStructuredAnalysis {
   recommendedFormat: string;
@@ -180,6 +181,17 @@ export const AnalyticsAiStudio: React.FC<AnalyticsAiStudioProps> = ({
     setAiNotice(null);
 
     try {
+      const geminiReady = await checkGeminiConfigured(apiBaseUrl);
+      if (!geminiReady) {
+        setAiAnalysis(null);
+        setAiModelUsed(null);
+        lastFetchedKeyRef.current = '';
+        setAiNotice(
+          'Live Gemini synthesis is offline (API key not configured). Showing verified figures computed directly from the live CDF registry.'
+        );
+        return;
+      }
+
       const response = await fetch(`${apiBaseUrl}/api/gemini/analytics-query`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },

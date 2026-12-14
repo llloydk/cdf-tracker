@@ -47,6 +47,11 @@ interface RequisitionsSuppliersProps {
   onDeleteRequisition: (id: string) => Promise<void>;
   onSaveSupplier: (supplier: IcdfmisSupplierAccount) => Promise<void>;
   onDeleteSupplier: (id: string) => Promise<void>;
+  onOpenCashbook?: (targetVoucherId?: string) => void;
+  onReviewLinkedItem?: (
+    targetId: string,
+    preferredKind?: 'Application' | 'Request' | 'Tender'
+  ) => void;
 }
 
 export const IcdfmisRequisitionsSuppliersPanel: React.FC<RequisitionsSuppliersProps> = ({
@@ -60,6 +65,8 @@ export const IcdfmisRequisitionsSuppliersPanel: React.FC<RequisitionsSuppliersPr
   onDeleteRequisition,
   onSaveSupplier,
   onDeleteSupplier,
+  onOpenCashbook,
+  onReviewLinkedItem,
 }) => {
   const [viewMode, setViewMode] = useState<'requisitions' | 'suppliers'>('requisitions');
   const [streamFilter, setStreamFilter] = useState('ALL');
@@ -316,15 +323,63 @@ export const IcdfmisRequisitionsSuppliersPanel: React.FC<RequisitionsSuppliersPr
                         </span>
                       </td>
                       <td className="p-2.5 text-right space-x-1 whitespace-nowrap">
-                        {r.status !== 'Paid' && (
-                          <button
-                            type="button"
-                            onClick={() => handleAdvanceReq(r)}
-                            className="bg-emerald-50 hover:bg-emerald-100 text-emerald-800 text-[10px] font-bold px-2.5 py-1 rounded-lg cursor-pointer"
-                          >
-                            Advance Payment
-                          </button>
-                        )}
+                        {r.status !== 'Paid' && (() => {
+                          const linkedMatch = r.id.match(/^REQ-(SEP|PRJ|TND)-(.+)$/);
+                          if (linkedMatch) {
+                            const prefix = linkedMatch[1];
+                            const targetId = linkedMatch[2];
+                            const preferredKind =
+                              prefix === 'TND' ? 'Tender' : prefix === 'PRJ' ? 'Request' : 'Application';
+                            const targetVoucherId = prefix === 'TND' ? `PV-TND-${targetId}` : `PV-${targetId}`;
+
+                            if (r.status === 'LA Payment' && onOpenCashbook) {
+                              return (
+                                <button
+                                  type="button"
+                                  onClick={() => onOpenCashbook(targetVoucherId)}
+                                  className="bg-indigo-700 hover:bg-indigo-800 text-white text-[10px] font-bold px-2.5 py-1 rounded-lg cursor-pointer whitespace-nowrap"
+                                >
+                                  Open Treasury 3-Gate Desk →
+                                </button>
+                              );
+                            }
+                            if (onReviewLinkedItem) {
+                              return (
+                                <button
+                                  type="button"
+                                  onClick={() => onReviewLinkedItem(targetId, preferredKind)}
+                                  className="bg-forest hover:bg-leaf text-white text-[10px] font-bold px-2.5 py-1 rounded-lg cursor-pointer whitespace-nowrap"
+                                >
+                                  Review &amp; Verify Requisition →
+                                </button>
+                              );
+                            }
+                          }
+
+                          return r.status === 'LA Payment' && onOpenCashbook ? (
+                            <button
+                              type="button"
+                              onClick={() => onOpenCashbook()}
+                              className="bg-indigo-50 hover:bg-indigo-100 text-indigo-800 border border-indigo-200 text-[10px] font-bold px-2.5 py-1 rounded-lg cursor-pointer whitespace-nowrap"
+                            >
+                              Pay in Cashbook →
+                            </button>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => handleAdvanceReq(r)}
+                              className="bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-200 text-[10px] font-bold px-2.5 py-1 rounded-lg cursor-pointer whitespace-nowrap"
+                            >
+                              {r.status === 'Draft'
+                                ? 'WDC Verify'
+                                : r.status === 'WDC Verified'
+                                  ? 'CDFC Approve'
+                                  : r.status === 'CDFC Approved'
+                                    ? 'Queue in Cashbook'
+                                    : 'Confirm Paid'}
+                            </button>
+                          );
+                        })()}
                         <button
                           type="button"
                           onClick={() => onDeleteRequisition(r.id)}
@@ -436,8 +491,7 @@ export const IcdfmisRequisitionsSuppliersPanel: React.FC<RequisitionsSuppliersPr
                   <option value="Draft">Draft</option>
                   <option value="WDC Verified">WDC Verified</option>
                   <option value="CDFC Approved">CDFC Approved</option>
-                  <option value="LA Payment">LA Payment</option>
-                  <option value="Paid">Paid</option>
+                  <option value="LA Payment">LA Payment (Requires Cashbook)</option>
                 </select>
               </div>
             </div>
@@ -623,6 +677,10 @@ interface BursarySchedulesProps {
   zmw: (n: number) => string;
   onSaveSchedule: (record: IcdfmisBursaryScheduleRecord) => Promise<void>;
   onDeleteSchedule: (id: string) => Promise<void>;
+  onReviewLinkedItem?: (
+    targetId: string,
+    preferredKind?: 'Application' | 'Request' | 'Tender'
+  ) => void;
 }
 
 export const IcdfmisBursarySchedulesPanel: React.FC<BursarySchedulesProps> = ({
@@ -632,6 +690,7 @@ export const IcdfmisBursarySchedulesPanel: React.FC<BursarySchedulesProps> = ({
   zmw,
   onSaveSchedule,
   onDeleteSchedule,
+  onReviewLinkedItem,
 }) => {
   const [streamFilter, setStreamFilter] = useState('ALL');
   const [search, setSearch] = useState('');
@@ -809,13 +868,27 @@ export const IcdfmisBursarySchedulesPanel: React.FC<BursarySchedulesProps> = ({
                     </td>
                     <td className="p-2.5 text-right space-x-1 whitespace-nowrap">
                       {s.status !== 'Completed' && (
-                        <button
-                          type="button"
-                          onClick={() => handleAdvanceStatus(s)}
-                          className="bg-emerald-50 hover:bg-emerald-100 text-emerald-800 text-[10px] font-bold px-2.5 py-1 rounded-lg cursor-pointer"
-                        >
-                          Pay / Advance
-                        </button>
+                        s.id.startsWith('BUR-APP-') && onReviewLinkedItem ? (
+                          <button
+                            type="button"
+                            onClick={() => onReviewLinkedItem(s.id.replace(/^BUR-/, ''), 'Application')}
+                            className="bg-forest hover:bg-leaf text-white text-[10px] font-bold px-2.5 py-1 rounded-lg cursor-pointer whitespace-nowrap"
+                          >
+                            Review &amp; Verify Bursary →
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => handleAdvanceStatus(s)}
+                            className="bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-200 text-[10px] font-bold px-2.5 py-1 rounded-lg cursor-pointer whitespace-nowrap"
+                          >
+                            {s.status === 'WDC Shortlisted'
+                              ? 'CDFC Approve'
+                              : s.status === 'CDFC Approved'
+                                ? 'Mark School Paid'
+                                : 'Confirm Term Completed'}
+                          </button>
+                        )
                       )}
                       <button
                         type="button"
@@ -965,6 +1038,10 @@ interface ProcessWorkflowProps {
   currentUserName: string;
   onSaveWorkflow: (record: IcdfmisProcessWorkflowRecord) => Promise<void>;
   onDeleteWorkflow: (id: string) => Promise<void>;
+  onReviewLinkedItem?: (
+    targetId: string,
+    preferredKind?: 'Application' | 'Request' | 'Tender'
+  ) => void;
 }
 
 const PROCESS_TIERS: IcdfmisProcessWorkflowRecord['currentTier'][] = [
@@ -982,6 +1059,7 @@ export const IcdfmisProcessWorkflowPanel: React.FC<ProcessWorkflowProps> = ({
   currentUserName,
   onSaveWorkflow,
   onDeleteWorkflow,
+  onReviewLinkedItem,
 }) => {
   const [tierFilter, setTierFilter] = useState('ALL');
   const [streamFilter, setStreamFilter] = useState('ALL');
@@ -1151,13 +1229,32 @@ export const IcdfmisProcessWorkflowPanel: React.FC<ProcessWorkflowProps> = ({
                     </td>
                     <td className="p-2.5 text-right space-x-1 whitespace-nowrap">
                       {w.currentTier !== 'Finance Menu' && (
-                        <button
-                          type="button"
-                          onClick={() => handleAdvanceTier(w)}
-                          className="bg-emerald-50 hover:bg-emerald-100 text-emerald-800 text-[10px] font-bold px-2.5 py-1 rounded-lg cursor-pointer"
-                        >
-                          Escalate Tier
-                        </button>
+                        w.id.startsWith('WFL-') && w.referenceId && onReviewLinkedItem ? (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              onReviewLinkedItem(
+                                w.referenceId,
+                                w.stream === 'Projects'
+                                  ? w.id.startsWith('WFL-TND-')
+                                    ? 'Tender'
+                                    : 'Request'
+                                  : 'Application'
+                              )
+                            }
+                            className="bg-forest hover:bg-leaf text-white text-[10px] font-bold px-2.5 py-1 rounded-lg cursor-pointer whitespace-nowrap"
+                          >
+                            Review File →
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => handleAdvanceTier(w)}
+                            className="bg-emerald-50 hover:bg-emerald-100 text-emerald-800 text-[10px] font-bold px-2.5 py-1 rounded-lg cursor-pointer"
+                          >
+                            Escalate Tier
+                          </button>
+                        )
                       )}
                       <button
                         type="button"

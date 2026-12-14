@@ -7,6 +7,9 @@ interface SendDecisionSmsParams {
   itemLabel: string;
   status: string;
   kind: 'application' | 'request' | 'report';
+  pipelineStage?: string;
+  nextStage?: string | null;
+  isFundingLanded?: boolean;
 }
 
 /**
@@ -32,13 +35,21 @@ function normalizePhone(raw: string): string {
  * Sends an SMS via the backend /api/sms/send endpoint (server.ts), which
  * talks to the configured SMS gateway (Africa's Talking by default — see
  * README for setup). Mirrors sendDecisionEmail's shape so the two can be
- * fired together whenever a submission's status changes.
+ * fired together whenever a submission's stage or status changes.
  *
  * Never throws — a failed/unconfigured SMS gateway should never block the
  * admin action or the decision email that goes alongside it.
  */
 export async function sendDecisionSms({
-  toPhone, toName, refId, itemLabel, status, kind,
+  toPhone,
+  toName,
+  refId,
+  itemLabel,
+  status,
+  kind,
+  pipelineStage,
+  nextStage,
+  isFundingLanded,
 }: SendDecisionSmsParams): Promise<boolean> {
   const phone = normalizePhone(toPhone);
   if (!phone) return false;
@@ -48,11 +59,15 @@ export async function sendDecisionSms({
     kind === 'request' ? 'project request' :
     'report';
 
-  let message = `CDF Tracker: Hello ${toName || 'Citizen'}, your ${label} "${itemLabel}" (Ref ${refId}) status is now: ${status}.`;
-  if (status === 'Approved') {
-    message = `CDF Tracker: Good news ${toName || 'Citizen'}! Your ${label} "${itemLabel}" (Ref ${refId}) has been APPROVED. A CDF officer will contact you with next steps.`;
+  let message = `CDF Tracker: Hello ${toName || 'Citizen'}, your ${label} (${refId}) is now at "${pipelineStage || status}".`;
+  if (isFundingLanded && pipelineStage) {
+    message = `CDF Tracker: Funding release landed for ${refId} (${pipelineStage})!${nextStage ? ` Next: ${nextStage}.` : ''}`;
   } else if (status === 'Rejected') {
-    message = `CDF Tracker: Hello ${toName || 'Citizen'}, your ${label} "${itemLabel}" (Ref ${refId}) was NOT approved this cycle. You may re-apply with more details.`;
+    message = `CDF Tracker: Hello ${toName || 'Citizen'}, your ${label} "${itemLabel}" (${refId}) was NOT approved this cycle.`;
+  } else if (pipelineStage && kind !== 'report') {
+    message = `CDF Tracker: ${refId} moved to "${pipelineStage}".${nextStage ? ` Next stage: ${nextStage}.` : ''}`;
+  } else if (status === 'Approved') {
+    message = `CDF Tracker: Good news ${toName || 'Citizen'}! Your ${label} "${itemLabel}" (${refId}) has been APPROVED.`;
   }
   // Keep it inside a single SMS segment where possible.
   if (message.length > 160) message = message.slice(0, 157) + '...';

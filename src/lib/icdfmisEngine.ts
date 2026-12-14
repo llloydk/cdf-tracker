@@ -285,7 +285,13 @@ export function deriveIcdfmisCashbookAccounts(
   };
 
   for (const app of applications) {
-    if (app.status !== 'Approved') continue;
+    const stage = app.pipelineStage;
+    const isPreReleaseStage =
+      stage === 'Intake & WDC Screening' ||
+      stage === 'CDFC & PLGO Approval' ||
+      stage === 'Requisition & Voucher Prepared' ||
+      stage === 'Rejected / Deferred';
+    if (app.status !== 'Approved' || isPreReleaseStage) continue;
     const amt = Number(app.amount || 0);
     if (!Number.isFinite(amt) || amt <= 0) continue;
     if (app.category === 'Bursary') approvedAppTotals['Bursary Account'] += amt;
@@ -301,8 +307,25 @@ export function deriveIcdfmisCashbookAccounts(
       .filter((v) => v.entryKind === 'Cashbook Receipt')
       .reduce((s, v) => s + (Number(v.amount) || 0), 0);
 
+    const cashbookEntryIds = new Set(
+      matchingVouchers
+        .filter((v) => v.entryKind === 'Cashbook Payment' && v.status === 'Paid')
+        .map((v) => v.id)
+    );
+
     const voucherPayments = matchingVouchers
-      .filter((v) => v.entryKind !== 'Cashbook Receipt' && (v.status === 'Paid' || v.status === 'LA Approved'))
+      .filter((v) => {
+        if (v.entryKind === 'Cashbook Receipt' || v.status !== 'Paid') return false;
+        // When a Paid Payment Voucher has generated a paired Cashbook Payment debit entry, count the debit once
+        if (
+          v.entryKind === 'Payment Voucher' &&
+          ((v.linkedCashbookEntryId && cashbookEntryIds.has(v.linkedCashbookEntryId)) ||
+            cashbookEntryIds.has(`CB-PAY-${v.id}`))
+        ) {
+          return false;
+        }
+        return true;
+      })
       .reduce((s, v) => s + (Number(v.amount) || 0), 0);
 
     const revolvingReturned = matchingVouchers.reduce((s, v) => s + (Number(v.repaymentReturned) || 0), 0);

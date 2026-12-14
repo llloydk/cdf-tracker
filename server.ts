@@ -5,6 +5,14 @@ import crypto from "crypto";
 import { createServer as createViteServer } from "vite";
 import { GoogleGenAI, ThinkingLevel, Type } from "@google/genai";
 import dotenv from "dotenv";
+import {
+  FREE_ZAMBIA_PAYMENT_GATEWAYS,
+  FreePaymentProviderId,
+  PaymentChannel,
+  getProviderLabel,
+  resolveServerPlanAmountZmw,
+  validatePaymentInitiationInput,
+} from "./src/lib/paymentGateway";
 
 dotenv.config();
 
@@ -175,7 +183,12 @@ async function startServer() {
 
   // Health check
   app.get("/api/health", (_req, res) =>
-    res.json({ status: "ok", model: GEMINI_PRIMARY_MODEL, fallbackModel: GEMINI_FALLBACK_MODEL })
+    res.json({
+      status: "ok",
+      model: GEMINI_PRIMARY_MODEL,
+      fallbackModel: GEMINI_FALLBACK_MODEL,
+      geminiConfigured: Boolean(process.env.GEMINI_API_KEY?.trim()),
+    })
   );
 
   // ── UPLOAD ANY FILE (VIDEO, PDF, EXCEL, IMAGE, DOCS — UP TO 50MB) ──────────
@@ -803,6 +816,694 @@ ${JSON.stringify(safeItems)}`;
       // Fail soft — the calling UI treats this as non-blocking.
       res.status(200).json({ ok: false, error: error?.message || "SMS gateway error" });
     }
+  });
+
+  // ── 9. FREE-TIER & ZMW PAYMENT GATEWAY ENGINE ─────────────────────────────
+  // Supports Lenco (Broadpay Zambia), Flutterwave v3, Lipila, MTN MoMo Open API,
+  // and automatic zero-cost sandbox simulation when provider env secrets are unset.
+  const PAYMENT_HMAC_KEY =
+    (process.env.PAYMENT_HMAC_SECRET || "").trim() ||
+    crypto.randomBytes(32).toString("hex");
+
+  interface ServerPaymentSession {
+    reference: string;
+    provider: FreePaymentProviderId;
+    mode: "live" | "sandbox";
+    plan: "monthly" | "yearly";
+    amount: number;
+    currency: "ZMW";
+    channel: PaymentChannel;
+    phoneOrEmail: string;
+    e164Phone: string;
+    email: string;
+    fullName: string;
+    status: "pending_authorization" | "successful" | "failed";
+    providerTransactionId?: string;
+    checkoutUrl?: string;
+    providerNote?: string;
+    createdAt: string;
+    verifiedAt?: string;
+    receiptSignature?: string;
+  }
+
+  const paymentSessions = new Map<string, ServerPaymentSession>();
+
+  const signPaymentReceipt = (payload: {
+    reference: string;
+    provider: string;
+    amount: number;
+    currency: string;
+    verifiedAt: string;
+  }) => {
+    const raw = `${payload.reference}|${payload.provider}|${payload.amount}|${payload.currency}|${payload.verifiedAt}`;
+    return crypto
+      .createHmac("sha256", PAYMENT_HMAC_KEY)
+      .update(raw)
+      .digest("hex");
+  };
+
+  const verifyReceiptHmac = (
+    payload: {
+      reference: string;
+      provider: string;
+      amount: number;
+      currency: string;
+      verifiedAt: string;
+    },
+    signature: string
+  ): boolean => {
+    if (!signature || typeof signature !== "string") return false;
+    const expected = signPaymentReceipt(payload);
+    const a = Buffer.from(expected, "hex");
+    const b = Buffer.from(signature.trim(), "hex");
+    if (a.length !== b.length || a.length === 0) return false;
+    return crypto.timingSafeEqual(a, b);
+  };
+
+  const getConfiguredProviders = () => {
+    const lencoReady = Boolean((process.env.LENCO_API_KEY || "").trim());
+    const flwReady = Boolean((process.env.FLW_SECRET_KEY || "").trim());
+    const lipilaReady = Boolean((process.env.LIPILA_SECRET_KEY || "").trim());
+    const mtnReady = Boolean(
+      (process.env.MTN_MOMO_SUBSCRIPTION_KEY || "").trim() &&
+        (process.env.MTN_MOMO_API_USER || "").trim() &&
+        (process.env.MTN_MOMO_API_KEY || "").trim()
+    );
+
+    const statusMap: Record<string, boolean> = {
+      lenco: lencoReady,
+      flutterwave: flwReady,
+      lipila: lipilaReady,
+      mtn_momo: mtnReady,
+    };
+
+    return {
+      statusMap,
+      providers: FREE_ZAMBIA_PAYMENT_GATEWAYS.map((g) => ({
+        ...g,
+        configuredLive: Boolean(statusMap[g.id]),
+        sandboxModeActive: !statusMap[g.id],
+      })),
+    };
+  };
+
+  const resolveProviderForRequest = (
+    requested: string,
+    channel: PaymentChannel
+  ): { provider: FreePaymentProviderId; liveConfigured: boolean } => {
+    const { statusMap } = getConfiguredProviders();
+    if (
+      requested === "lenco" ||
+      requested === "flutterwave" ||
+      requested === "lipila" ||
+      requested === "mtn_momo"
+    ) {
+      return {
+        provider: requested,
+        liveConfigured: Boolean(statusMap[requested]),
+      };
+    }
+    if (requested === "sandbox") {
+      return { provider: "sandbox", liveConfigured: false };
+    }
+    // Auto-select best live-configured provider matching the requested channel
+    if (channel === "Card") {
+      if (statusMap.flutterwave) return { provider: "flutterwave", liveConfigured: true };
+      return { provider: "flutterwave", liveConfigured: false };
+    }
+    if (statusMap.lenco) return { provider: "lenco", liveConfigured: true };
+    if (statusMap.lipila) return { provider: "lipila", liveConfigured: true };
+    if (statusMap.flutterwave) return { provider: "flutterwave", liveConfigured: true };
+    if (channel === "MTN" && statusMap.mtn_momo) {
+      return { provider: "mtn_momo", liveConfigured: true };
+    }
+    return { provider: "sandbox", liveConfigured: false };
+  };
+
+  app.get("/api/payments/providers", (_req, res) => {
+    const { providers } = getConfiguredProviders();
+    res.json({
+      ok: true,
+      currency: "ZMW",
+      liveGatewayConfigured: providers.some((p) => p.configuredLive),
+      providers,
+    });
+  });
+
+  app.post("/api/payments/initiate", async (req, res) => {
+    const {
+      provider = "auto",
+      channel = "MTN",
+      plan = "monthly",
+      phone = "",
+      email = "",
+      fullName = "Zambia CDF Citizen",
+    } = req.body || {};
+
+    const validation = validatePaymentInitiationInput({
+      provider,
+      channel,
+      plan,
+      phone,
+      email,
+    });
+    if (!validation.valid || validation.amount === null || !validation.channel) {
+      return res.status(400).json({
+        ok: false,
+        error: validation.errors[0] || "Invalid payment request.",
+        errors: validation.errors,
+      });
+    }
+
+    const planKey: "monthly" | "yearly" = plan === "yearly" ? "yearly" : "monthly";
+    const resolved = resolveProviderForRequest(String(provider), validation.channel);
+    const reference = `CDF-PAY-${Date.now().toString(36).toUpperCase()}-${crypto
+      .randomBytes(3)
+      .toString("hex")
+      .toUpperCase()}`;
+
+    const session: ServerPaymentSession = {
+      reference,
+      provider: resolved.provider,
+      mode: resolved.liveConfigured ? "live" : "sandbox",
+      plan: planKey,
+      amount: validation.amount,
+      currency: "ZMW",
+      channel: validation.channel,
+      phoneOrEmail:
+        validation.channel === "Card"
+          ? String(email).trim()
+          : validation.normalizedPhone,
+      e164Phone: validation.e164Phone,
+      email: String(email || "").trim() || "citizen@zambiacdf.org",
+      fullName: String(fullName || "Zambia CDF Citizen").trim().slice(0, 80),
+      status: "pending_authorization",
+      createdAt: new Date().toISOString(),
+    };
+
+    try {
+      if (resolved.liveConfigured && resolved.provider === "lenco") {
+        const operator = validation.channel.toLowerCase();
+        const lencoPayload: Record<string, any> = {
+          amount: session.amount,
+          reference: session.reference,
+          phone: `+${session.e164Phone}`,
+          operator: operator === "card" ? "mtn" : operator,
+          country: "zm",
+          bearer: "merchant",
+        };
+        const accountId = (process.env.LENCO_ACCOUNT_ID || "").trim();
+        if (accountId) {
+          lencoPayload.accountId = accountId;
+        }
+        const lencoRes = await fetch(
+          "https://api.lenco.co/access/v2/collections/mobile-money",
+          {
+            method: "POST",
+            headers: {
+              Authorization: `Bearer ${process.env.LENCO_API_KEY?.trim()}`,
+              "Content-Type": "application/json",
+              Accept: "application/json",
+            },
+            body: JSON.stringify(lencoPayload),
+          }
+        );
+        const data: any = await lencoRes.json();
+        if (!lencoRes.ok || data?.status === false) {
+          throw new Error(data?.message || "Lenco mobile money initiation failed.");
+        }
+        session.providerTransactionId = String(data?.data?.id || data?.data?.lencoReference || "");
+        if (data?.data?.reasonForFailure) {
+          session.providerNote = String(data.data.reasonForFailure);
+        }
+        if (data?.data?.status === "successful") {
+          session.status = "successful";
+        }
+      } else if (resolved.liveConfigured && resolved.provider === "flutterwave") {
+        if (validation.channel === "Card") {
+          const origin =
+            typeof req.headers.origin === "string" && /^https?:\/\//i.test(req.headers.origin)
+              ? req.headers.origin
+              : "http://localhost:3000";
+          const flwRes = await fetch("https://api.flutterwave.com/v3/payments", {
+            method: "POST",
+            headers: {
+              Authorization: `Bearer ${process.env.FLW_SECRET_KEY?.trim()}`,
+              "Content-Type": "application/json",
+            },
+            body: JSON.stringify({
+              tx_ref: session.reference,
+              amount: session.amount,
+              currency: "ZMW",
+              redirect_url: `${origin}/?payment_ref=${encodeURIComponent(session.reference)}`,
+              customer: {
+                email: session.email,
+                name: session.fullName,
+              },
+              customizations: {
+                title: "Zambia CDF Tracker Membership",
+                description: `${planKey.toUpperCase()} Activist Membership (K${session.amount} ZMW)`,
+              },
+            }),
+          });
+          const data: any = await flwRes.json();
+          if (!flwRes.ok || data?.status !== "success") {
+            throw new Error(data?.message || "Flutterwave Card checkout initiation failed.");
+          }
+          session.checkoutUrl = String(data?.data?.link || "");
+        } else {
+          const flwNetwork =
+            validation.channel === "Airtel"
+              ? "Airtel"
+              : validation.channel === "Zamtel"
+                ? "Zamtel"
+                : "MTN";
+          const flwRes = await fetch(
+            "https://api.flutterwave.com/v3/charges?type=mobile_money_zambia",
+            {
+              method: "POST",
+              headers: {
+                Authorization: `Bearer ${process.env.FLW_SECRET_KEY?.trim()}`,
+                "Content-Type": "application/json",
+              },
+              body: JSON.stringify({
+                tx_ref: session.reference,
+                amount: session.amount,
+                currency: "ZMW",
+                network: flwNetwork,
+                phone_number: validation.normalizedPhone,
+                email: session.email,
+                fullname: session.fullName,
+              }),
+            }
+          );
+          const data: any = await flwRes.json();
+          if (!flwRes.ok || data?.status !== "success") {
+            throw new Error(data?.message || "Flutterwave ZMW MoMo charge initiation failed.");
+          }
+          session.providerTransactionId = String(data?.data?.id || "");
+          if (data?.meta?.authorization?.redirect) {
+            session.checkoutUrl = String(data.meta.authorization.redirect);
+          }
+          if (data?.meta?.authorization?.instruction || data?.meta?.authorization?.note) {
+            session.providerNote = String(
+              data.meta.authorization.instruction || data.meta.authorization.note
+            );
+          }
+        }
+      } else if (resolved.liveConfigured && resolved.provider === "mtn_momo") {
+        const isLive = (process.env.MTN_MOMO_ENV || "sandbox").trim() !== "sandbox";
+        const baseUrl = isLive
+          ? "https://proxy.momoapi.mtn.co.zm"
+          : "https://sandbox.momodeveloper.mtn.com";
+        const subKey = process.env.MTN_MOMO_SUBSCRIPTION_KEY!.trim();
+        const authBasic = Buffer.from(
+          `${process.env.MTN_MOMO_API_USER!.trim()}:${process.env.MTN_MOMO_API_KEY!.trim()}`
+        ).toString("base64");
+
+        const tokenRes = await fetch(`${baseUrl}/collection/token/`, {
+          method: "POST",
+          headers: {
+            Authorization: `Basic ${authBasic}`,
+            "Ocp-Apim-Subscription-Key": subKey,
+          },
+        });
+        const tokenData: any = await tokenRes.json();
+        if (!tokenRes.ok || !tokenData?.access_token) {
+          throw new Error("Failed to obtain MTN MoMo Open API OAuth token.");
+        }
+
+        const momoUuid = crypto.randomUUID();
+        session.providerTransactionId = momoUuid;
+        const rtpRes = await fetch(`${baseUrl}/collection/v1_0/requesttopay`, {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${tokenData.access_token}`,
+            "X-Reference-Id": momoUuid,
+            "X-Target-Environment": isLive ? "mtnzambia" : "sandbox",
+            "Ocp-Apim-Subscription-Key": subKey,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({
+            amount: String(session.amount),
+            currency: isLive ? "ZMW" : "EUR",
+            externalId: session.reference,
+            payer: {
+              partyIdType: "MSISDN",
+              partyId: session.e164Phone,
+            },
+            payerMessage: `Zambia CDF Tracker ${planKey} membership`,
+            payeeNote: session.reference,
+          }),
+        });
+        if (!rtpRes.ok) {
+          const errText = await rtpRes.text();
+          throw new Error(errText || "MTN MoMo Request-to-Pay failed.");
+        }
+      } else if (resolved.liveConfigured && resolved.provider === "lipila") {
+        const lipilaKey = process.env.LIPILA_SECRET_KEY?.trim() || "";
+        const isLive =
+          (process.env.LIPILA_ENV || "").trim().toLowerCase() === "live" ||
+          lipilaKey.startsWith("lpk_");
+        const lipilaBase = isLive ? "https://blz.lipila.io" : "https://api.lipila.dev";
+        const lipRes = await fetch(`${lipilaBase}/api/v1/collections/mobile-money`, {
+          method: "POST",
+          headers: {
+            "x-api-key": lipilaKey,
+            "Content-Type": "application/json",
+            Accept: "application/json",
+          },
+          body: JSON.stringify({
+            amount: session.amount,
+            currency: "ZMW",
+            accountNumber: session.e164Phone,
+            referenceId: session.reference,
+            narration: `Zambia CDF Tracker ${planKey} membership`,
+            email: session.email,
+          }),
+        });
+        const data: any = await lipRes.json();
+        if (!lipRes.ok) {
+          throw new Error(data?.message || "Lipila collection initiation failed.");
+        }
+        session.providerTransactionId = String(data?.identifier || data?.id || "");
+        if (data?.message) {
+          session.providerNote = String(data.message);
+        }
+      }
+
+      if (paymentSessions.size >= 300) {
+        const oldest = paymentSessions.keys().next().value;
+        if (oldest) paymentSessions.delete(oldest);
+      }
+      paymentSessions.set(session.reference, session);
+
+      const phonePromptSent = session.mode === "live" && session.channel !== "Card";
+
+      return res.json({
+        ok: true,
+        reference: session.reference,
+        provider: session.provider,
+        providerLabel: getProviderLabel(session.provider),
+        mode: session.mode,
+        phonePromptSent,
+        status: session.status,
+        amount: session.amount,
+        currency: session.currency,
+        channel: session.channel,
+        phoneOrEmail: session.phoneOrEmail,
+        checkoutUrl: session.checkoutUrl || null,
+        providerNote: session.providerNote || null,
+        promptInstruction:
+          session.mode === "live"
+            ? session.checkoutUrl
+              ? "Complete checkout on the secure gateway page, then we will verify your settlement."
+              : `Live USSD PIN prompt pushed to ${session.phoneOrEmail} (${session.channel}). Enter your Mobile Money PIN on your phone to approve K${session.amount} ZMW.`
+            : `Sandbox Simulation Only: No USSD PIN prompt was sent to ${session.phoneOrEmail} because no live gateway API key is configured in Settings > Secrets. Use "Authorize & Complete Sandbox Test" below to test portal activation.`,
+      });
+    } catch (error: any) {
+      console.error("Payment initiate error:", error);
+      return res.status(502).json({
+        ok: false,
+        error: error?.message || "Payment gateway initiation failed.",
+      });
+    }
+  });
+
+  app.post("/api/payments/verify", async (req, res) => {
+    const reference = String(req.body?.reference || "").trim();
+    if (!reference) {
+      return res.status(400).json({ ok: false, error: "Payment reference is required." });
+    }
+
+    const session = paymentSessions.get(reference);
+    if (!session) {
+      return res.status(404).json({
+        ok: false,
+        error: "Payment session not found or expired. Please initiate a fresh checkout.",
+      });
+    }
+
+    try {
+      if (session.mode === "live" && session.status !== "successful") {
+        if (session.provider === "lenco") {
+          const checkRes = await fetch(
+            `https://api.lenco.co/access/v2/collections/status/${encodeURIComponent(session.reference)}`,
+            {
+              headers: {
+                Authorization: `Bearer ${process.env.LENCO_API_KEY?.trim()}`,
+                Accept: "application/json",
+              },
+            }
+          );
+          const data: any = await checkRes.json();
+          const st = String(data?.data?.status || "").toLowerCase();
+          if (st === "successful") {
+            session.status = "successful";
+          } else if (st === "failed" || st === "declined") {
+            session.status = "failed";
+          } else {
+            return res.json({
+              ok: true,
+              status: "pending_authorization",
+              provider: session.provider,
+              providerLabel: getProviderLabel(session.provider),
+              mode: session.mode,
+              reference: session.reference,
+              message: "Awaiting customer PIN confirmation on handset. Retry verification in a few seconds.",
+            });
+          }
+        } else if (session.provider === "flutterwave" && session.providerTransactionId) {
+          const flwCheck = await fetch(
+            `https://api.flutterwave.com/v3/transactions/${encodeURIComponent(session.providerTransactionId)}/verify`,
+            {
+              headers: {
+                Authorization: `Bearer ${process.env.FLW_SECRET_KEY?.trim()}`,
+                "Content-Type": "application/json",
+              },
+            }
+          );
+          const data: any = await flwCheck.json();
+          const tx = data?.data;
+          if (
+            tx?.status === "successful" &&
+            tx?.tx_ref === session.reference &&
+            Number(tx?.amount) >= session.amount &&
+            String(tx?.currency).toUpperCase() === "ZMW"
+          ) {
+            session.status = "successful";
+          } else if (tx?.status === "failed") {
+            session.status = "failed";
+          } else {
+            return res.json({
+              ok: true,
+              status: "pending_authorization",
+              provider: session.provider,
+              providerLabel: getProviderLabel(session.provider),
+              mode: session.mode,
+              reference: session.reference,
+              message: "Payment not yet settled at Flutterwave. Confirm your prompt and retry.",
+            });
+          }
+        } else if (session.provider === "mtn_momo" && session.providerTransactionId) {
+          const isLive = (process.env.MTN_MOMO_ENV || "sandbox").trim() !== "sandbox";
+          const baseUrl = isLive
+            ? "https://proxy.momoapi.mtn.co.zm"
+            : "https://sandbox.momodeveloper.mtn.com";
+          const subKey = process.env.MTN_MOMO_SUBSCRIPTION_KEY!.trim();
+          const authBasic = Buffer.from(
+            `${process.env.MTN_MOMO_API_USER!.trim()}:${process.env.MTN_MOMO_API_KEY!.trim()}`
+          ).toString("base64");
+          const tokenRes = await fetch(`${baseUrl}/collection/token/`, {
+            method: "POST",
+            headers: {
+              Authorization: `Basic ${authBasic}`,
+              "Ocp-Apim-Subscription-Key": subKey,
+            },
+          });
+          const tokenData: any = await tokenRes.json();
+          const statusRes = await fetch(
+            `${baseUrl}/collection/v1_0/requesttopay/${encodeURIComponent(session.providerTransactionId)}`,
+            {
+              headers: {
+                Authorization: `Bearer ${tokenData?.access_token || ""}`,
+                "X-Target-Environment": isLive ? "mtnzambia" : "sandbox",
+                "Ocp-Apim-Subscription-Key": subKey,
+              },
+            }
+          );
+          const statusData: any = await statusRes.json();
+          if (statusData?.status === "SUCCESSFUL") {
+            session.status = "successful";
+          } else if (statusData?.status === "FAILED" || statusData?.status === "REJECTED") {
+            session.status = "failed";
+          } else {
+            return res.json({
+              ok: true,
+              status: "pending_authorization",
+              provider: session.provider,
+              providerLabel: getProviderLabel(session.provider),
+              mode: session.mode,
+              reference: session.reference,
+              message: "MTN MoMo prompt pending handset approval.",
+            });
+          }
+        } else if (session.provider === "lipila") {
+          const lipilaKey = process.env.LIPILA_SECRET_KEY?.trim() || "";
+          const isLive =
+            (process.env.LIPILA_ENV || "").trim().toLowerCase() === "live" ||
+            lipilaKey.startsWith("lpk_");
+          const lipilaBase = isLive ? "https://blz.lipila.io" : "https://api.lipila.dev";
+          const lipCheck = await fetch(
+            `${lipilaBase}/api/v1/collections/check-status?referenceId=${encodeURIComponent(session.reference)}`,
+            {
+              headers: {
+                "x-api-key": lipilaKey,
+                Accept: "application/json",
+              },
+            }
+          );
+          const data: any = await lipCheck.json();
+          const st = String(data?.status || "").toLowerCase();
+          if (st === "successful" || st === "success" || st === "completed") {
+            session.status = "successful";
+          } else if (st === "failed") {
+            session.status = "failed";
+          } else {
+            return res.json({
+              ok: true,
+              status: "pending_authorization",
+              provider: session.provider,
+              providerLabel: getProviderLabel(session.provider),
+              mode: session.mode,
+              reference: session.reference,
+              message: "Lipila collection awaiting user authorization.",
+            });
+          }
+        }
+      } else if (session.mode === "sandbox") {
+        // Explicit user confirmation of sandbox prompt settles immediately
+        session.status = "successful";
+      }
+
+      if (session.status === "failed") {
+        return res.status(402).json({
+          ok: false,
+          status: "failed",
+          error: "Payment was declined or failed by the mobile network / bank.",
+        });
+      }
+
+      const verifiedAt = session.verifiedAt || new Date().toISOString();
+      session.verifiedAt = verifiedAt;
+      session.receiptSignature =
+        session.receiptSignature ||
+        signPaymentReceipt({
+          reference: session.reference,
+          provider: session.provider,
+          amount: session.amount,
+          currency: session.currency,
+          verifiedAt,
+        });
+
+      return res.json({
+        ok: true,
+        status: "successful",
+        activationGranted: true,
+        receipt: {
+          reference: session.reference,
+          provider: session.provider,
+          providerLabel: getProviderLabel(session.provider),
+          mode: session.mode,
+          channel: session.channel,
+          amount: session.amount,
+          currency: session.currency,
+          walletOrPhone: session.phoneOrEmail,
+          status: "successful",
+          verifiedAt,
+          receiptSignature: session.receiptSignature,
+          providerTransactionId: session.providerTransactionId,
+        },
+      });
+    } catch (error: any) {
+      console.error("Payment verify error:", error);
+      return res.status(502).json({
+        ok: false,
+        error: error?.message || "Failed to verify transaction with payment gateway.",
+      });
+    }
+  });
+
+  app.post("/api/payments/verify-receipt", (req, res) => {
+    const receipt = req.body?.receipt;
+    if (!receipt || typeof receipt !== "object") {
+      return res.status(400).json({ ok: false, error: "Receipt object required." });
+    }
+    const validPlanAmount =
+      Number(receipt.amount) === resolveServerPlanAmountZmw("monthly") ||
+      Number(receipt.amount) === resolveServerPlanAmountZmw("yearly");
+    const isHmacValid =
+      validPlanAmount &&
+      verifyReceiptHmac(
+        {
+          reference: String(receipt.reference || ""),
+          provider: String(receipt.provider || ""),
+          amount: Number(receipt.amount || 0),
+          currency: String(receipt.currency || "ZMW"),
+          verifiedAt: String(receipt.verifiedAt || ""),
+        },
+        String(receipt.receiptSignature || "")
+      );
+    return res.json({ ok: true, valid: isHmacValid });
+  });
+
+  app.post("/api/payments/webhook/:provider", (req, res) => {
+    const provider = String(req.params.provider || "").toLowerCase();
+    if (provider === "flutterwave") {
+      const secretHash = (process.env.FLW_SECRET_HASH || "").trim();
+      const signature = String(req.headers["verif-hash"] || "");
+      if (!secretHash || !signature) {
+        return res.status(401).json({ ok: false, error: "Missing webhook signature." });
+      }
+      const a = Buffer.from(secretHash);
+      const b = Buffer.from(signature);
+      if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
+        return res.status(401).json({ ok: false, error: "Invalid webhook signature." });
+      }
+      const txRef = String(req.body?.data?.tx_ref || "");
+      const status = String(req.body?.data?.status || "").toLowerCase();
+      const existing = paymentSessions.get(txRef);
+      if (existing && status === "successful") {
+        existing.status = "successful";
+      }
+      return res.json({ ok: true });
+    }
+
+    if (provider === "lenco") {
+      const webhookSecret = (process.env.LENCO_WEBHOOK_SECRET || "").trim();
+      const sig = String(req.headers["x-lenco-signature"] || "");
+      if (!webhookSecret || !sig) {
+        return res.status(401).json({ ok: false, error: "Missing Lenco webhook signature." });
+      }
+      const expected = crypto
+        .createHmac("sha256", webhookSecret)
+        .update(JSON.stringify(req.body || {}))
+        .digest("hex");
+      const a = Buffer.from(expected, "hex");
+      const b = Buffer.from(sig.trim(), "hex");
+      if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
+        return res.status(401).json({ ok: false, error: "Invalid Lenco webhook signature." });
+      }
+      const ref = String(req.body?.data?.reference || "");
+      const st = String(req.body?.data?.status || "").toLowerCase();
+      const existing = paymentSessions.get(ref);
+      if (existing && st === "successful") {
+        existing.status = "successful";
+      }
+      return res.json({ ok: true });
+    }
+
+    return res.status(400).json({ ok: false, error: "Unsupported webhook provider." });
   });
 
   // Vite / static file serving

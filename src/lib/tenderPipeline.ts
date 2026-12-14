@@ -71,6 +71,14 @@ export function mapTenderStageToStatus(
   return 'Awarded';
 }
 
+export function mapVoucherStatusToTenderStage(
+  status: CashbookVoucherRecord['status']
+): TenderPipelineStage | null {
+  if (status === 'Paid') return 'Mobilization & IPC Tracking';
+  if (status === 'LA Approved' || status === 'Audit Verified') return 'PLGO Approval & Contract Award';
+  return null;
+}
+
 export function buildAutoTenderCode(
   constituency: string,
   existingAnnouncements: Pick<Announcement, 'type' | 'tenderCode'>[]
@@ -246,7 +254,8 @@ export function buildTenderStageCascade(
       createdBy: actor,
     };
 
-    if (idx >= 4) {
+    if (idx >= 3) {
+      const isPaid = idx >= 4;
       voucher = {
         id: `PV-TND-${bid.id}`,
         entryKind: 'Payment Voucher',
@@ -255,9 +264,11 @@ export function buildTenderStageCascade(
         constituency: bid.constituency,
         district,
         payeeOrSource: bid.companyName,
-        particulars: `Mobilization & IPC tranche (${stage}) for ${bid.tenderTitle}`,
+        particulars: isPaid
+          ? `Mobilization & IPC tranche (${stage}) for ${bid.tenderTitle}`
+          : `Prepared Contract Mobilization Voucher awaiting Treasury release (${stage}) — ${bid.tenderTitle}`,
         amount: mobilizationAmount,
-        status: 'Paid',
+        status: isPaid ? 'Paid' : 'Pending CDFC',
         date: actionDate,
         recordedBy: actor,
       };
@@ -559,7 +570,7 @@ export function mergeTenderContracts(
     const c = buildTenderStageCascade(bid, annById.get(bid.tenderId), constituencies, projects);
     if (c.contract) generated.push(c.contract);
   }
-  return mergeListById(contracts, generated, getContractIpcRank);
+  return mergeListById<ContractIpcRecord>(contracts, generated, getContractIpcRank);
 }
 
 export function mergeTenderRequisitions(
@@ -574,7 +585,7 @@ export function mergeTenderRequisitions(
     const c = buildTenderStageCascade(bid, annById.get(bid.tenderId), constituencies, []);
     if (c.requisition) generated.push(c.requisition);
   }
-  return mergeListById(requisitions, generated, getRequisitionStatusRank);
+  return mergeListById<IcdfmisRequisitionRecord>(requisitions, generated, getRequisitionStatusRank);
 }
 
 export function mergeTenderVouchers(
@@ -589,7 +600,7 @@ export function mergeTenderVouchers(
     const c = buildTenderStageCascade(bid, annById.get(bid.tenderId), constituencies, []);
     if (c.voucher) generated.push(c.voucher);
   }
-  return mergeListById(vouchers, generated, getVoucherStatusRank);
+  return mergeListById<CashbookVoucherRecord>(vouchers, generated, getVoucherStatusRank);
 }
 
 export function mergeTenderAppraisals(
@@ -602,7 +613,7 @@ export function mergeTenderAppraisals(
   const generated = bids.map(
     (bid) => buildTenderStageCascade(bid, annById.get(bid.tenderId), constituencies, []).appraisal
   );
-  return mergeListById(appraisals, generated, getAppraisalStageRank);
+  return mergeListById<AppraisalRecord>(appraisals, generated, getAppraisalStageRank);
 }
 
 export function mergeTenderWorkflows(
@@ -615,5 +626,5 @@ export function mergeTenderWorkflows(
   const generated = bids.map(
     (bid) => buildTenderStageCascade(bid, annById.get(bid.tenderId), constituencies, []).workflow
   );
-  return mergeListById(workflows, generated, getWorkflowRank);
+  return mergeListById<IcdfmisProcessWorkflowRecord>(workflows, generated, getWorkflowRank);
 }

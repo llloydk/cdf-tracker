@@ -65,7 +65,11 @@
         "pipelineStage": { "type": "string" },
         "stageUpdatedAt": { "type": "string" },
         "stageHistory": { "type": "array" },
-        "linkedProjectId": { "type": "string" }
+        "departmentalReviews": { "type": "array" },
+        "linkedProjectId": { "type": "string" },
+        "adminDecisionNote": { "type": "string" },
+        "decisionEmailSentAt": { "type": "string" },
+        "decisionEmailStatus": { "type": "string" }
       },
       "required": ["id", "name", "description", "constituency"]
     },
@@ -117,7 +121,11 @@
         "lng": { "type": "number" },
         "pipelineStage": { "type": "string" },
         "stageUpdatedAt": { "type": "string" },
-        "stageHistory": { "type": "array" }
+        "stageHistory": { "type": "array" },
+        "departmentalReviews": { "type": "array" },
+        "adminDecisionNote": { "type": "string" },
+        "decisionEmailSentAt": { "type": "string" },
+        "decisionEmailStatus": { "type": "string" }
       },
       "required": ["id", "category", "applicantName", "nrc", "contact", "constituency", "amount", "purpose", "status", "date"]
     },
@@ -246,7 +254,25 @@
         "repaymentReturned": { "type": "number" },
         "status": { "type": "string" },
         "date": { "type": "string" },
-        "recordedBy": { "type": "string" }
+        "recordedBy": { "type": "string" },
+        "paymentChannel": { "type": "string" },
+        "treasuryRefNo": { "type": "string" },
+        "cashbookFolio": { "type": "string" },
+        "preAuditBy": { "type": "string" },
+        "preAuditRef": { "type": "string" },
+        "preAuditNote": { "type": "string" },
+        "preAuditAt": { "type": "string" },
+        "auditClearedBy": { "type": "string" },
+        "auditClearanceRef": { "type": "string" },
+        "auditNote": { "type": "string" },
+        "auditClearedAt": { "type": "string" },
+        "laApprovedBy": { "type": "string" },
+        "laApprovalRef": { "type": "string" },
+        "laApprovedAt": { "type": "string" },
+        "treasuryReleasedBy": { "type": "string" },
+        "treasuryReleasedAt": { "type": "string" },
+        "linkedCashbookEntryId": { "type": "string" },
+        "linkedSourceId": { "type": "string" }
       },
       "required": ["id", "entryKind", "voucherNo", "accountType", "constituency", "payeeOrSource", "amount", "status", "date"]
     },
@@ -404,6 +430,7 @@
         "pipelineStage": { "type": "string" },
         "stageUpdatedAt": { "type": "string" },
         "stageHistory": { "type": "array" },
+        "departmentalReviews": { "type": "array" },
         "linkedProjectId": { "type": "string" },
         "linkedRequestId": { "type": "string" },
         "linkedContractId": { "type": "string" },

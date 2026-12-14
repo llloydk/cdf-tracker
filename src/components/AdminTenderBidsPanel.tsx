@@ -1,30 +1,31 @@
 import React, { useMemo, useState } from 'react';
 import {
   Building2,
+  ClipboardCheck,
   ExternalLink,
   Hammer,
   Search,
   Trash2,
-  XCircle,
 } from 'lucide-react';
 import {
   Announcement,
   ContractorTenderApplication,
-  TenderPipelineStage,
 } from '../types';
 import {
   buildTenderPromotedProjectId,
   resolveTenderStage,
 } from '../lib/tenderPipeline';
 import { PipelineStageStepper } from './PipelineStageStepper';
+import { AdminWorkflowTabId } from '../lib/stageWorkflowRouting';
 import { zmw } from '../utils';
 
 interface AdminTenderBidsPanelProps {
   bids: ContractorTenderApplication[];
   announcements: Announcement[];
   constScope: string | null;
-  onTransitionStage: (bidId: string, targetStage: TenderPipelineStage, note?: string) => Promise<void>;
+  onOpenReviewModal: (bid: ContractorTenderApplication) => void;
   onDeleteBid: (bidId: string) => Promise<void>;
+  onNavigateAdminTab?: (tabId: AdminWorkflowTabId) => void;
   onViewInProjects: () => void;
   onViewInConstituency: (constituency: string) => void;
   onJumpToContracts: () => void;
@@ -36,8 +37,9 @@ export const AdminTenderBidsPanel: React.FC<AdminTenderBidsPanelProps> = ({
   bids,
   announcements,
   constScope,
-  onTransitionStage,
+  onOpenReviewModal,
   onDeleteBid,
+  onNavigateAdminTab,
   onViewInProjects,
   onViewInConstituency,
   onJumpToContracts,
@@ -259,14 +261,22 @@ export const AdminTenderBidsPanel: React.FC<AdminTenderBidsPanelProps> = ({
                   compact
                   linkedProjectId={stage === 'Active Contract Delivery' ? promotedProjId : undefined}
                   constituency={bid.constituency}
-                  onSelectStage={(target) =>
-                    onTransitionStage(bid.id, target as TenderPipelineStage)
-                  }
+                  onNavigateAdminTab={onNavigateAdminTab}
                   onViewInProjects={onViewInProjects}
                   onViewInConstituency={onViewInConstituency}
                 />
 
                 <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-bo/60 text-xs">
+                  {stage !== 'Rejected / Disqualified' && stage !== 'Active Contract Delivery' && (
+                    <button
+                      type="button"
+                      onClick={() => onOpenReviewModal(bid)}
+                      className="px-3 py-1.5 rounded-lg bg-forest hover:bg-leaf text-white text-[11px] font-bold inline-flex items-center gap-1.5 cursor-pointer"
+                    >
+                      <ClipboardCheck className="w-3.5 h-3.5" />
+                      <span>Review &amp; Verify Bid →</span>
+                    </button>
+                  )}
                   <button
                     type="button"
                     onClick={onJumpToSuppliers}
@@ -281,16 +291,6 @@ export const AdminTenderBidsPanel: React.FC<AdminTenderBidsPanelProps> = ({
                   >
                     Contracts &amp; IPCs
                   </button>
-                  {stage !== 'Rejected / Disqualified' && (
-                    <button
-                      type="button"
-                      onClick={() => onTransitionStage(bid.id, 'Rejected / Disqualified')}
-                      className="px-2.5 py-1.5 rounded-lg bg-red-50 hover:bg-red-100 text-red-700 text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer"
-                    >
-                      <XCircle className="w-3.5 h-3.5" />
-                      <span>Disqualify Bid</span>
-                    </button>
-                  )}
                   <button
                     type="button"
                     onClick={() => onDeleteBid(bid.id)}

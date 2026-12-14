@@ -13,7 +13,7 @@ import {
   Search,
   ShieldCheck,
 } from 'lucide-react';
-import { Announcement, ExpenditureAttachment, Project } from '../types';
+import { Announcement, ContractorTenderApplication, ExpenditureAttachment, Project } from '../types';
 import { compileContractorScorecards, ContractorScorecardItem } from '../lib/contractorScorecard';
 import { formatFileSize, getAttachmentKind } from '../lib/appHelpers';
 import { zmw } from '../utils';
@@ -21,6 +21,7 @@ import { zmw } from '../utils';
 interface ContractorScorecardPanelProps {
   projects: Project[];
   announcements: Announcement[];
+  tenderBids?: ContractorTenderApplication[];
   initialSearch?: string;
   onSelectProject: (project: Project) => void;
   onPreviewAttachment: (att: ExpenditureAttachment) => void;
@@ -29,6 +30,7 @@ interface ContractorScorecardPanelProps {
 export const ContractorScorecardPanel: React.FC<ContractorScorecardPanelProps> = ({
   projects,
   announcements,
+  tenderBids = [],
   initialSearch = '',
   onSelectProject,
   onPreviewAttachment,
@@ -45,8 +47,8 @@ export const ContractorScorecardPanel: React.FC<ContractorScorecardPanelProps> =
   }, [initialSearch]);
 
   const scorecards = useMemo(
-    () => compileContractorScorecards(projects, announcements),
-    [projects, announcements]
+    () => compileContractorScorecards(projects, announcements, tenderBids),
+    [projects, announcements, tenderBids]
   );
 
   const filtered = useMemo(() => {
@@ -56,6 +58,8 @@ export const ContractorScorecardPanel: React.FC<ContractorScorecardPanelProps> =
       if (!q) return true;
       return (
         c.name.toLowerCase().includes(q) ||
+        (c.tpin || '').toLowerCase().includes(q) ||
+        (c.nccGrade || '').toLowerCase().includes(q) ||
         c.constituencies.some((name) => name.toLowerCase().includes(q)) ||
         c.sectors.some((sec) => sec.toLowerCase().includes(q))
       );
@@ -290,6 +294,8 @@ export const ContractorScorecardPanel: React.FC<ContractorScorecardPanelProps> =
                 </h4>
                 <p className="text-xs text-slate-300">
                   {selectedContractor.constituencies.join(', ')}
+                  {selectedContractor.nccGrade ? ` · ${selectedContractor.nccGrade}` : ''}
+                  {selectedContractor.tpin ? ` · TPIN ${selectedContractor.tpin}` : ''}
                   {selectedContractor.contacts.length > 0 ? ` · ${selectedContractor.contacts.join(', ')}` : ''}
                 </p>
               </div>

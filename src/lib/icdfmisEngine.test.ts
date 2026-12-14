@@ -57,6 +57,33 @@ test('deriveIcdfmisCashbookAccounts calculates 6 statutory account ceilings, dis
 
   const bursaryAcc = accounts.find((a) => a.accountType === 'Bursary Account')!;
   assert.equal(bursaryAcc.vouchersDisbursed, 12_000);
+
+  // An intake-approved application waiting in CDFC & PLGO Approval (pre-release) must NOT inflate disbursed cashbook totals
+  const preReleaseApps: Application[] = [
+    ...applications,
+    {
+      id: 'APP-PRE-RELEASE',
+      category: 'Grant',
+      applicantName: 'Coop B',
+      nrc: '333333/10/1',
+      contact: '0977000003',
+      email: 'coopb@example.zm',
+      constituency: 'Lusaka Central',
+      amount: '45000',
+      purpose: 'Tailoring grant pending WDC & Requisitions',
+      date: '2026-08-05',
+      status: 'Approved',
+      pipelineStage: 'CDFC & PLGO Approval',
+    },
+  ];
+  const accountsWithPreRelease = deriveIcdfmisCashbookAccounts(
+    constituencies,
+    projects,
+    preReleaseApps,
+    vouchers
+  );
+  const grantAcc = accountsWithPreRelease.find((a) => a.accountType === 'Empowerment Grant Account')!;
+  assert.equal(grantAcc.vouchersDisbursed, 0);
 });
 
 test('computeIpcFinancialSummary applies variations and 10% statutory retention accurately', () => {
