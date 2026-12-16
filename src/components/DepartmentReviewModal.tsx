@@ -12,6 +12,7 @@ import {
   Mail,
   MapPin,
   Phone,
+  RotateCcw,
   ShieldCheck,
   UserCheck,
   X,
@@ -25,7 +26,7 @@ import {
 } from '../types';
 import { resolveApplicationStage, resolveRequestStage } from '../lib/systematicPipeline';
 import { resolveTenderStage } from '../lib/tenderPipeline';
-import { getStageRouteDescriptor } from '../lib/stageWorkflowRouting';
+import { getStageRouteDescriptor, type AdminWorkflowTabId } from '../lib/stageWorkflowRouting';
 import {
   buildDepartmentReviewRecord,
   getDepartmentReviewSpec,
@@ -57,7 +58,9 @@ interface DepartmentReviewModalProps {
     rejectedStage: string,
     reviewEntry: DepartmentalReviewEntry
   ) => Promise<void>;
+  onReopenRecord?: () => Promise<void>;
   onOpenTreasuryReleaseDesk?: () => void;
+  onNavigateAdminTab?: (tabId: AdminWorkflowTabId) => void;
   onClose: () => void;
 }
 
@@ -68,7 +71,9 @@ export const DepartmentReviewModal: React.FC<DepartmentReviewModalProps> = ({
   onApproveAndAdvance,
   onProcurementHandoffToTreasury,
   onDeferReject,
+  onReopenRecord,
   onOpenTreasuryReleaseDesk,
+  onNavigateAdminTab,
   onClose,
 }) => {
   const currentStage = useMemo(() => {
@@ -604,8 +609,86 @@ export const DepartmentReviewModal: React.FC<DepartmentReviewModalProps> = ({
             </section>
           )}
 
-          {/* Notice when Procurement Requisition was already verified and only Treasury 3-Gate Release remains */}
-          {procurementAlreadyVerified && onOpenTreasuryReleaseDesk ? (
+          {/* Terminal Active or Rejected/Deferred State (Always offers a Proceeding Action — never Cancel-only) */}
+          {route.isRejected ? (
+            <div className="bg-amber-50 border border-amber-200 rounded-2xl p-4 space-y-3 text-xs">
+              <div className="flex items-start gap-2.5">
+                <XCircle className="w-5 h-5 text-red-600 shrink-0 mt-0.5" />
+                <div className="space-y-1">
+                  <h4 className="font-serif font-bold text-sm text-amber-950">
+                    File Currently Deferred / Rejected ({route.stage})
+                  </h4>
+                  <p className="text-amber-900 leading-relaxed">
+                    This submission is currently marked as deferred/rejected. You can re-open it for fresh departmental screening or jump back to its active department queue.
+                  </p>
+                </div>
+              </div>
+              <div className="flex flex-wrap items-center justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={onClose}
+                  className="px-3.5 py-2 rounded-xl border border-bo bg-white text-xs font-semibold text-ink cursor-pointer"
+                >
+                  Close
+                </button>
+                {onReopenRecord && (
+                  <button
+                    type="button"
+                    disabled={submitting}
+                    onClick={async () => {
+                      setSubmitting(true);
+                      try {
+                        await onReopenRecord();
+                        onClose();
+                      } finally {
+                        setSubmitting(false);
+                      }
+                    }}
+                    className="px-4 py-2 rounded-xl bg-forest hover:bg-leaf text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <RotateCcw className="w-3.5 h-3.5" />
+                    <span>Re-Open to Department Review</span>
+                  </button>
+                )}
+              </div>
+            </div>
+          ) : !spec.nextStage ? (
+            <div className="bg-emerald-50 border border-emerald-200 rounded-2xl p-4 space-y-3 text-xs">
+              <div className="flex items-start gap-2.5">
+                <CheckCircle2 className="w-5 h-5 text-emerald-700 shrink-0 mt-0.5" />
+                <div className="space-y-1">
+                  <h4 className="font-serif font-bold text-sm text-emerald-950">
+                    All Sequential Stages Completed — {route.stage}
+                  </h4>
+                  <p className="text-emerald-900 leading-relaxed">
+                    This dossier has cleared every departmental and treasury verification stage and is live in <strong>{route.currentTab.label}</strong>.
+                  </p>
+                </div>
+              </div>
+              <div className="flex flex-wrap items-center justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={onClose}
+                  className="px-3.5 py-2 rounded-xl border border-bo bg-white text-xs font-semibold text-ink cursor-pointer"
+                >
+                  Close
+                </button>
+                {onNavigateAdminTab && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onClose();
+                      onNavigateAdminTab(route.currentTab.tabId);
+                    }}
+                    className="px-4 py-2 rounded-xl bg-forest hover:bg-leaf text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <span>Open {route.currentTab.label}</span>
+                    <ArrowRight className="w-3.5 h-3.5" />
+                  </button>
+                )}
+              </div>
+            </div>
+          ) : procurementAlreadyVerified && onOpenTreasuryReleaseDesk ? (
             <div className="bg-indigo-50 border border-indigo-200 rounded-2xl p-4 space-y-3">
               <div className="flex items-start gap-2.5">
                 <Landmark className="w-5 h-5 text-indigo-700 shrink-0 mt-0.5" />
@@ -744,6 +827,12 @@ export const DepartmentReviewModal: React.FC<DepartmentReviewModalProps> = ({
                   className="w-full px-3 py-2 rounded-xl border border-bo bg-white text-xs focus:outline-none focus:border-forest"
                 />
               </div>
+
+              {!approveValidation.valid && (
+                <div className="bg-amber-50 border border-amber-200 rounded-xl px-3 py-2 text-[11px] text-amber-900">
+                  <strong>To enable approval:</strong> {approveValidation.errors.join(' · ')}
+                </div>
+              )}
 
               {errorList.length > 0 && (
                 <div

@@ -13,7 +13,9 @@ import {
 } from '../types';
 import { resolveApplicationStage, resolveRequestStage } from '../lib/systematicPipeline';
 import { resolveTenderStage } from '../lib/tenderPipeline';
+import type { AdminWorkflowTabId } from '../lib/stageWorkflowRouting';
 import { TreasuryVoucherReleaseModal } from './TreasuryVoucherReleaseModal';
+import type { ReviewableIcdfmisModuleRecord } from './IcdfmisRecordReviewModal';
 import { ConstituencyInfo } from '../constituencies';
 import {
   GRZ_ICDFMIS_PROVINCES,
@@ -78,6 +80,7 @@ interface WdcAppraisalsProps {
     targetId: string,
     preferredKind?: 'Application' | 'Request' | 'Tender'
   ) => void;
+  onReviewModuleRecord?: (record: ReviewableIcdfmisModuleRecord) => void;
 }
 
 export const IcdfmisWdcAppraisalsPanel: React.FC<WdcAppraisalsProps> = ({
@@ -96,6 +99,7 @@ export const IcdfmisWdcAppraisalsPanel: React.FC<WdcAppraisalsProps> = ({
   onSaveCommittee,
   onDeleteCommittee,
   onReviewLinkedItem,
+  onReviewModuleRecord,
 }) => {
   const [subMode, setSubMode] = useState<'appraisals' | 'committees'>('appraisals');
   const [stageFilter, setStageFilter] = useState<string>('ALL');
@@ -430,20 +434,29 @@ export const IcdfmisWdcAppraisalsPanel: React.FC<WdcAppraisalsProps> = ({
                         </td>
                         <td className="p-2.5 text-right space-x-1 whitespace-nowrap">
                           {a.stage !== 'Disbursed' && a.stage !== 'Deferred / Rejected' && (() => {
-                            const hasLinkedWorkflowRecord =
-                              applications.some((app) => app.id === a.targetId) ||
-                              requests.some((req) => req.id === a.targetId) ||
-                              tenderBids.some((bid) => bid.id === a.targetId);
+                            const linkedApp = applications.find((app) => app.id === a.targetId);
+                            const linkedReq = requests.find((req) => req.id === a.targetId);
+                            const linkedBid = tenderBids.find((bid) => bid.id === a.targetId);
+                            const linkedAppOpen =
+                              linkedApp &&
+                              resolveApplicationStage(linkedApp) !== 'Active Tracking' &&
+                              resolveApplicationStage(linkedApp) !== 'Rejected / Deferred';
+                            const linkedReqOpen =
+                              linkedReq &&
+                              resolveRequestStage(linkedReq) !== 'Live in Public Registry' &&
+                              resolveRequestStage(linkedReq) !== 'Rejected / Deferred';
+                            const linkedBidOpen =
+                              linkedBid &&
+                              resolveTenderStage(linkedBid) !== 'Active Contract Delivery' &&
+                              resolveTenderStage(linkedBid) !== 'Rejected / Disqualified';
 
-                            if (hasLinkedWorkflowRecord && onReviewLinkedItem) {
+                            if ((linkedAppOpen || linkedReqOpen || linkedBidOpen) && onReviewLinkedItem) {
                               const preferredKind =
-                                a.targetType === 'Application'
+                                linkedAppOpen
                                   ? 'Application'
-                                  : a.targetType === 'Request'
+                                  : linkedReqOpen
                                     ? 'Request'
-                                    : tenderBids.some((bid) => bid.id === a.targetId)
-                                      ? 'Tender'
-                                      : undefined;
+                                    : 'Tender';
                               return (
                                 <button
                                   type="button"
@@ -455,18 +468,30 @@ export const IcdfmisWdcAppraisalsPanel: React.FC<WdcAppraisalsProps> = ({
                               );
                             }
 
+                            if (onReviewModuleRecord) {
+                              const actionLabel =
+                                a.stage === 'WDC Intake'
+                                  ? 'Review & Verify Docs →'
+                                  : a.stage === 'Desk Appraisal'
+                                    ? 'Review Field Site →'
+                                    : a.stage === 'Field Appraisal'
+                                      ? 'Review CDFC Approval →'
+                                      : a.stage === 'CDFC Approved'
+                                        ? 'Review PLGO Ratify →'
+                                        : 'Verify Disbursement →';
+                              return (
+                                <button
+                                  type="button"
+                                  onClick={() => onReviewModuleRecord({ kind: 'appraisal', data: a })}
+                                  className="bg-forest hover:bg-leaf text-white text-[10px] font-bold px-2.5 py-1 rounded-lg cursor-pointer whitespace-nowrap"
+                                >
+                                  {actionLabel}
+                                </button>
+                              );
+                            }
+
                             const idx = ICDFMIS_APPRAISAL_STAGES.indexOf(a.stage);
                             const next = ICDFMIS_APPRAISAL_STAGES[Math.min(idx + 1, 5)];
-                            const actionLabel =
-                              a.stage === 'WDC Intake'
-                                ? 'Verify Docs'
-                                : a.stage === 'Desk Appraisal'
-                                  ? 'Field Site Check'
-                                  : a.stage === 'Field Appraisal'
-                                    ? 'CDFC Approve'
-                                    : a.stage === 'CDFC Approved'
-                                      ? 'PLGO Ratify → Requisitions'
-                                      : 'Confirm Disbursed';
                             return (
                               <>
                                 <button
@@ -474,7 +499,7 @@ export const IcdfmisWdcAppraisalsPanel: React.FC<WdcAppraisalsProps> = ({
                                   onClick={() => handleAdvanceStage(a, next)}
                                   className="bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-200 text-[10px] font-bold px-2.5 py-1 rounded-lg cursor-pointer whitespace-nowrap"
                                 >
-                                  {actionLabel}
+                                  Advance Stage
                                 </button>
                                 <button
                                   type="button"
@@ -486,6 +511,15 @@ export const IcdfmisWdcAppraisalsPanel: React.FC<WdcAppraisalsProps> = ({
                               </>
                             );
                           })()}
+                          {a.stage === 'Deferred / Rejected' && onReviewModuleRecord && (
+                            <button
+                              type="button"
+                              onClick={() => onReviewModuleRecord({ kind: 'appraisal', data: a })}
+                              className="bg-amber-50 hover:bg-amber-100 text-amber-900 border border-amber-200 text-[10px] font-bold px-2.5 py-1 rounded-lg cursor-pointer whitespace-nowrap"
+                            >
+                              Re-Open Review →
+                            </button>
+                          )}
                           <button
                             type="button"
                             onClick={() => onDeleteAppraisal(a.id)}
@@ -943,6 +977,8 @@ interface ContractsIpcProps {
     targetId: string,
     preferredKind?: 'Application' | 'Request' | 'Tender'
   ) => void;
+  onReviewModuleRecord?: (record: ReviewableIcdfmisModuleRecord) => void;
+  onOpenCashbook?: (targetVoucherId?: string) => void;
 }
 
 export const IcdfmisContractsIpcPanel: React.FC<ContractsIpcProps> = ({
@@ -955,6 +991,8 @@ export const IcdfmisContractsIpcPanel: React.FC<ContractsIpcProps> = ({
   onSaveContract,
   onDeleteContract,
   onReviewLinkedItem,
+  onReviewModuleRecord,
+  onOpenCashbook,
 }) => {
   const [search, setSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState('ALL');
@@ -1147,10 +1185,18 @@ export const IcdfmisContractsIpcPanel: React.FC<ContractsIpcProps> = ({
                                   (r.linkedProjectId || `PRJ-${r.id}`) === c.projectId
                               )
                             : undefined;
+                          const linkedBidOpen =
+                            linkedBid &&
+                            resolveTenderStage(linkedBid) !== 'Active Contract Delivery' &&
+                            resolveTenderStage(linkedBid) !== 'Rejected / Disqualified';
+                          const linkedReqOpen =
+                            linkedReq &&
+                            resolveRequestStage(linkedReq) !== 'Live in Public Registry' &&
+                            resolveRequestStage(linkedReq) !== 'Rejected / Deferred';
 
-                          if ((linkedBid || linkedReq) && onReviewLinkedItem) {
-                            const targetId = linkedBid ? linkedBid.id : linkedReq!.id;
-                            const kind = linkedBid ? 'Tender' : 'Request';
+                          if ((linkedBidOpen || linkedReqOpen) && onReviewLinkedItem) {
+                            const targetId = linkedBidOpen ? linkedBid!.id : linkedReq!.id;
+                            const kind = linkedBidOpen ? 'Tender' : 'Request';
                             return (
                               <button
                                 type="button"
@@ -1159,6 +1205,35 @@ export const IcdfmisContractsIpcPanel: React.FC<ContractsIpcProps> = ({
                               >
                                 Review &amp; Certify File →
                               </button>
+                            );
+                          }
+
+                          if (onReviewModuleRecord) {
+                            const label =
+                              c.ipcStatus === 'Draft'
+                                ? 'Review & Engineer Certify →'
+                                : c.ipcStatus === 'Engineer Certified'
+                                  ? 'Review & LA Verify →'
+                                  : 'Verify Cashbook & Confirm Paid →';
+                            return (
+                              <>
+                                <button
+                                  type="button"
+                                  onClick={() => onReviewModuleRecord({ kind: 'contract', data: c })}
+                                  className="bg-forest hover:bg-leaf text-white text-[10px] font-bold px-2.5 py-1 rounded-lg cursor-pointer whitespace-nowrap"
+                                >
+                                  {label}
+                                </button>
+                                {c.ipcStatus === 'LA Verified' && onOpenCashbook && (
+                                  <button
+                                    type="button"
+                                    onClick={() => onOpenCashbook()}
+                                    className="bg-indigo-50 hover:bg-indigo-100 text-indigo-800 border border-indigo-200 text-[10px] font-bold px-2.5 py-1 rounded-lg cursor-pointer whitespace-nowrap"
+                                  >
+                                    Cashbook →
+                                  </button>
+                                )}
+                              </>
                             );
                           }
 
@@ -1364,6 +1439,7 @@ interface CashbookVouchersProps {
   ) => Promise<void>;
   onClearFocusedVoucher?: () => void;
   onDeleteVoucher: (id: string) => Promise<void>;
+  onNavigateAdminTab?: (tabId: AdminWorkflowTabId, focusTargetId?: string) => void;
 }
 
 export const IcdfmisCashbookVouchersPanel: React.FC<CashbookVouchersProps> = ({
@@ -1381,6 +1457,7 @@ export const IcdfmisCashbookVouchersPanel: React.FC<CashbookVouchersProps> = ({
   onExecuteTreasuryGate,
   onClearFocusedVoucher,
   onDeleteVoucher,
+  onNavigateAdminTab,
 }) => {
   const [kindFilter, setKindFilter] = useState('ALL');
   const [entryKind, setEntryKind] = useState<CashbookVoucherRecord['entryKind']>('Payment Voucher');
@@ -1854,6 +1931,7 @@ export const IcdfmisCashbookVouchersPanel: React.FC<CashbookVouchersProps> = ({
               if (cashbookDebit) await onSaveVoucher(cashbookDebit);
             }
           }}
+          onNavigateAdminTab={onNavigateAdminTab}
           onClose={() => {
             setSelectedVoucherId(null);
             onClearFocusedVoucher?.();

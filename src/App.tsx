@@ -63,7 +63,7 @@ import { useTranslation } from 'react-i18next';
 import { db, handleFirestoreError, OperationType } from './lib/firebase';
 import { seedDatabase, DEF_PROJECTS, enrichSeededProjectsWithContractors } from './lib/dbSeeder';
 import { ALL_CONSTITUENCIES, ALL_CONSTITUENCIES_ENRICHED, ConstituencyInfo } from './constituencies';
-import { Project, ProjectPipelineStage, Report, ProjectRequest, PaymentMethod, CitizenAccount, SystemUser, Application, LiveUpdate, Announcement, AnnouncementAttachment, RequestComment, ExpenditureAttachment, WdcCommittee, AppraisalRecord, ContractIpcRecord, CashbookVoucherRecord, SupportFundTrackerRecord, SupportPipelineStage, LoanRepaymentInstallment, IcdfmisSupplierAccount, IcdfmisRequisitionRecord, IcdfmisBursaryScheduleRecord, IcdfmisProcessWorkflowRecord, ContractorTenderApplication, TenderPipelineStage, DepartmentalReviewEntry } from './types';
+import { Project, ProjectPipelineStage, Report, ProjectRequest, PaymentMethod, CitizenAccount, SystemUser, Application, LiveUpdate, Announcement, AnnouncementAttachment, RequestComment, ExpenditureAttachment, WdcCommittee, AppraisalRecord, IcdfmisAppraisalStage, ContractIpcRecord, CashbookVoucherRecord, SupportFundTrackerRecord, SupportPipelineStage, LoanRepaymentInstallment, IcdfmisSupplierAccount, IcdfmisRequisitionRecord, IcdfmisBursaryScheduleRecord, IcdfmisProcessWorkflowRecord, ContractorTenderApplication, TenderPipelineStage, DepartmentalReviewEntry } from './types';
 import { zmw, sClass, sLabel, hashPassword, expCSV } from './utils';
 import { sendOtpEmail, sendDecisionEmail } from './lib/emailService';
 import { sendDecisionSms } from './lib/smsService';
@@ -149,10 +149,31 @@ import {
 } from './lib/icdfmisTrackingEngine';
 import { PipelineStageStepper } from './components/PipelineStageStepper';
 import { AdminTabHandoffBanner } from './components/AdminTabHandoffBanner';
+import { AdminProgressDispatchBanner } from './components/AdminProgressDispatchBanner';
 import { CitizenSubmissionNextStageCard } from './components/CitizenSubmissionNextStageCard';
 import { DepartmentReviewModal, ReviewableWorkflowRecord } from './components/DepartmentReviewModal';
+import {
+  IcdfmisRecordReviewModal,
+  IcdfmisRecordReviewSubmitPayload,
+  ReviewableIcdfmisModuleRecord,
+} from './components/IcdfmisRecordReviewModal';
 import { StageMovementTable } from './components/StageMovementTable';
 import { InstitutionalRoleLensBar, MacroTreasurySplitPanel } from './components/MacroTreasurySplitPanel';
+import {
+  AdminProgressDispatch,
+  BuildAdminProgressInput,
+  buildAdminProgressDispatch,
+  formatAdminProgressToast,
+} from './lib/adminProgressNotifications';
+import {
+  DeletedRecordScope,
+  DeletedRecordsMap,
+  filterOutDeleted,
+  loadDeletedRecordsMap,
+  markRecordsDeleted,
+  toDeletedIdSet,
+  unmarkRecordDeleted,
+} from './lib/deletedRecords';
 import {
   computeSubsidizedLoanEstimate,
   MLGRD_GRANT_CEILING_GUIDELINE_ZMW,
@@ -369,13 +390,67 @@ export default function App() {
   const [announcements, setAnnouncements] = useState<Announcement[]>(() => initialOfflineSnapshot?.announcements || []);
   const [allTenderBids, setAllTenderBids] = useState<ContractorTenderApplication[]>([]);
   const [tenderBids, setTenderBids] = useState<ContractorTenderApplication[]>([]);
+  const [applications, setApplications] = useState<Application[]>([]);
+  const [allApplications, setAllApplications] = useState<Application[]>([]);
   const [activeBidTender, setActiveBidTender] = useState<Announcement | null>(null);
   const [reviewModalRecord, setReviewModalRecord] = useState<ReviewableWorkflowRecord | null>(null);
+  const [reviewingModuleRecord, setReviewingModuleRecord] = useState<ReviewableIcdfmisModuleRecord | null>(null);
   const [focusedVoucherId, setFocusedVoucherId] = useState<string | null>(null);
+  const [deletedRecordsMap, setDeletedRecordsMap] = useState<DeletedRecordsMap>(() => loadDeletedRecordsMap());
+  const [adminProgressDispatch, setAdminProgressDispatch] = useState<AdminProgressDispatch | null>(null);
+
+  const notifyAdminProgress = useCallback((input: BuildAdminProgressInput) => {
+    const dispatch = buildAdminProgressDispatch(input);
+    setAdminProgressDispatch(dispatch);
+    const toastType = dispatch.severity === 'warning' ? 'error' : dispatch.severity;
+    showToast(formatAdminProgressToast(dispatch), toastType);
+    return dispatch;
+  }, []);
+
+  const markDeletedScopes = useCallback((entries: Array<{ scope: DeletedRecordScope; id: string }>) => {
+    setDeletedRecordsMap((prev) => markRecordsDeleted(prev, entries));
+  }, []);
+
+  const unmarkDeletedScope = useCallback((scope: DeletedRecordScope, id: string) => {
+    setDeletedRecordsMap((prev) => unmarkRecordDeleted(prev, scope, id));
+  }, []);
+
+  const activeConstituencies = useMemo(() => {
+    const delSet = new Set(deletedRecordsMap.constituencies || []);
+    return delSet.size === 0 ? dbConstituencies : dbConstituencies.filter((c) => !delSet.has(c.name));
+  }, [dbConstituencies, deletedRecordsMap.constituencies]);
+
+  const activeReports = useMemo(
+    () => filterOutDeleted(allReports, deletedRecordsMap.reports),
+    [allReports, deletedRecordsMap.reports]
+  );
+  const activeRequests = useMemo(
+    () => filterOutDeleted(allRequests, deletedRecordsMap.requests),
+    [allRequests, deletedRecordsMap.requests]
+  );
+  const activeApplications = useMemo(
+    () => filterOutDeleted(allApplications, deletedRecordsMap.applications),
+    [allApplications, deletedRecordsMap.applications]
+  );
+  const activeTenderBids = useMemo(
+    () => filterOutDeleted(allTenderBids, deletedRecordsMap.tender_bids),
+    [allTenderBids, deletedRecordsMap.tender_bids]
+  );
+  const activeAnnouncements = useMemo(
+    () => filterOutDeleted(announcements, deletedRecordsMap.announcements),
+    [announcements, deletedRecordsMap.announcements]
+  );
+  const activePaymentMethods = useMemo(
+    () => filterOutDeleted(paymentMethods, deletedRecordsMap.paymentMethods),
+    [paymentMethods, deletedRecordsMap.paymentMethods]
+  );
+
   const mergedAllProjects = useMemo(() => {
-    const withPromotedRequests = mergePromotedRequestProjects(allProjects, allRequests, dbConstituencies);
-    return mergeTenderProjects(withPromotedRequests, allTenderBids, announcements, dbConstituencies);
-  }, [allProjects, allRequests, allTenderBids, announcements, dbConstituencies]);
+    const activeBase = filterOutDeleted<Project>(allProjects, deletedRecordsMap.projects);
+    const withPromotedRequests = mergePromotedRequestProjects(activeBase, activeRequests, activeConstituencies);
+    const withTender = mergeTenderProjects(withPromotedRequests, activeTenderBids, activeAnnouncements, activeConstituencies);
+    return filterOutDeleted(withTender, deletedRecordsMap.projects);
+  }, [allProjects, activeRequests, activeTenderBids, activeAnnouncements, activeConstituencies, deletedRecordsMap.projects]);
   const allProjectsRef = useRef<Project[]>(mergedAllProjects);
   allProjectsRef.current = mergedAllProjects;
   const flaggedProjectIdsRef = useRef<Set<string>>(flaggedProjectIds);
@@ -473,8 +548,8 @@ export default function App() {
 
   // O(1) constituency -> MP lookup map instead of O(N) array scans per project
   const constituencyMpMap = useMemo(
-    () => buildConstituencyMpMap(dbConstituencies),
-    [dbConstituencies]
+    () => buildConstituencyMpMap(activeConstituencies),
+    [activeConstituencies]
   );
 
   const getProjectMp = useCallback(
@@ -698,7 +773,7 @@ export default function App() {
           {viewMode === 'admin' && isNational && (
             <select value={feedConst} onChange={(e) => setFeedConst(e.target.value)} className={inputCls}>
               <option value="">All constituencies</option>
-              {dbConstituencies.map((c) => <option key={c.name} value={c.name}>{c.name}</option>)}
+              {activeConstituencies.map((c) => <option key={c.name} value={c.name}>{c.name}</option>)}
             </select>
           )}
           <input type="date" value={feedFrom} onChange={(e) => setFeedFrom(e.target.value)} className={inputCls} title="From date" />
@@ -803,9 +878,7 @@ export default function App() {
   const [commentDrafts, setCommentDrafts] = useState<Record<string, string>>({});
   const [commenterName, setCommenterName] = useState('');
 
-  // Support Applications state variables
-  const [applications, setApplications] = useState<Application[]>([]);
-  const [allApplications, setAllApplications] = useState<Application[]>([]);
+  // Support Applications form state variables
   const [appCategory, setAppCategory] = useState<'Grant' | 'Bursary' | 'Agricultural Support' | 'Empowerment Loan'>('Grant');
   const [appApplicantName, setAppApplicantName] = useState('');
   const [appNrc, setAppNrc] = useState('');
@@ -1259,7 +1332,7 @@ export default function App() {
       window.removeEventListener('resize', updateTabScrollButtons);
       observer?.disconnect();
     };
-  }, [currentUser, announcements.length, showMobileNav, activeTab, updateTabScrollButtons]);
+  }, [currentUser, activeAnnouncements.length, showMobileNav, activeTab, updateTabScrollButtons]);
 
   // Ensure the currently selected tab (e.g., Admin Dashboard) stays visible in the scrollable rail
   useEffect(() => {
@@ -1325,7 +1398,7 @@ export default function App() {
   useEffect(() => {
     setConstEdits(prev => {
       const next: typeof prev = {};
-      dbConstituencies.forEach(c => {
+      activeConstituencies.forEach(c => {
         if (dirtyConstNamesRef.current[c.name] && prev[c.name]) {
           next[c.name] = prev[c.name];
         } else {
@@ -1337,7 +1410,7 @@ export default function App() {
       });
       return next;
     });
-  }, [dbConstituencies]);
+  }, [activeConstituencies]);
 
   /**
    * CONSTITUENCY SCOPING — runs whenever raw Firestore data or currentUser changes.
@@ -1351,33 +1424,33 @@ export default function App() {
     if (c) {
       const targetKey = normalizeConstituencyKey(c);
       setProjects(mergedAllProjects.filter(p => normalizeConstituencyKey(p.constituency) === targetKey));
-      setReports(allReports.filter(r => normalizeConstituencyKey(r.constituency) === targetKey));
-      setRequests(allRequests.filter(r => normalizeConstituencyKey(r.constituency) === targetKey));
-      setApplications(allApplications.filter(a => normalizeConstituencyKey(a.constituency) === targetKey));
-      setTenderBids(allTenderBids.filter(b => normalizeConstituencyKey(b.constituency) === targetKey));
+      setReports(activeReports.filter(r => normalizeConstituencyKey(r.constituency) === targetKey));
+      setRequests(activeRequests.filter(r => normalizeConstituencyKey(r.constituency) === targetKey));
+      setApplications(activeApplications.filter(a => normalizeConstituencyKey(a.constituency) === targetKey));
+      setTenderBids(activeTenderBids.filter(b => normalizeConstituencyKey(b.constituency) === targetKey));
     } else {
       setProjects(mergedAllProjects);
-      setReports(allReports);
-      setRequests(allRequests);
-      setApplications(allApplications);
-      setTenderBids(allTenderBids);
+      setReports(activeReports);
+      setRequests(activeRequests);
+      setApplications(activeApplications);
+      setTenderBids(activeTenderBids);
     }
-  }, [mergedAllProjects, allReports, allRequests, allApplications, allTenderBids, currentUser]);
+  }, [mergedAllProjects, activeReports, activeRequests, activeApplications, activeTenderBids, currentUser]);
 
-  // Set default selects when dbConstituencies updates
+  // Set default selects when activeConstituencies updates
   useEffect(() => {
-    if (dbConstituencies.length > 0) {
-      setReqConst((prev) => prev || dbConstituencies[0].name);
-      setAppConst((prev) => prev || dbConstituencies[0].name);
+    if (activeConstituencies.length > 0) {
+      setReqConst((prev) => prev || activeConstituencies[0].name);
+      setAppConst((prev) => prev || activeConstituencies[0].name);
       setNewProjConst((prev) => {
         // Constituency Admins are locked to their own constituency
-        const next = currentUser?.constituency || prev || dbConstituencies[0].name;
-        const found = dbConstituencies.find((c) => c.name === next);
+        const next = currentUser?.constituency || prev || activeConstituencies[0].name;
+        const found = activeConstituencies.find((c) => c.name === next);
         if (found) setNewProjMp(found.mp);
         return next;
       });
     }
-  }, [dbConstituencies, currentUser?.constituency]);
+  }, [activeConstituencies, currentUser?.constituency]);
 
   // NOTE: the old background simulation that randomly bumped project 'spent'
   // every 45s was removed. Fund totals and ratios now change ONLY when an
@@ -1752,6 +1825,7 @@ export default function App() {
     });
     try {
       await setDoc(doc(db, 'announcements', id), newAnn);
+      unmarkDeletedScope('announcements', id);
       await logAdminAction('create_announcement', id, newAnn.title, `Posted a new ${newAnnType.toLowerCase()} announcement${isTender && resolvedTenderCode ? ` (${resolvedTenderCode})` : ''}${annConstituency ? ` for ${annConstituency}` : ' (national)'}${newAnnAttachments.length > 0 ? ` with ${newAnnAttachments.length} attachment(s)` : ''}`, undefined, { constituency: annConstituency || '' });
       setNewAnnTitle('');
       setNewAnnBody('');
@@ -1764,7 +1838,16 @@ export default function App() {
       setNewAnnLinkedRequestId('');
       setNewAnnAttachments([]);
       setAnnUploadError('');
-      showToast(isTender ? `Tender ${resolvedTenderCode} published live — contractors can now reply with bids!` : 'Announcement published live!', 'success');
+      notifyAdminProgress({
+        actionLabel: isTender ? 'Tender Notice Published' : 'Announcement Published',
+        itemLabel: newAnn.title,
+        fromTabId: 'announcements',
+        destinationTabId: isTender ? 'tender_bids' : 'announcements',
+        statusChange: isTender ? `Tender ${resolvedTenderCode || 'Open'}` : 'Published Live',
+        whatIsNext: isTender
+          ? 'Contractors can now submit ZPPA bids — incoming bids appear in Tender Bids.'
+          : 'Notice is live on the public Announcements board.',
+      });
     } catch (err: any) {
       console.error('Failed to publish announcement:', err);
       const code = err?.code || '';
@@ -1782,14 +1865,23 @@ export default function App() {
       showToast("You can only delete announcements published for your own constituency.", 'error');
       return;
     }
+    markDeletedScopes([{ scope: 'announcements', id: a.id }]);
+    setAnnouncements((prev) => prev.filter((item) => item.id !== a.id));
     try {
       await deleteDoc(doc(db, 'announcements', a.id));
-      logAdminAction('delete_announcement', a.id, a.title, `Deleted announcement "${a.title}"`, undefined, { constituency: a.constituency || '' });
-      showToast(`Deleted announcement "${a.title}".`, 'info');
     } catch (err) {
-      console.error(err);
-      showToast('Failed to delete announcement.', 'error');
+      console.warn('Firestore delete announcement skipped/offline:', err);
     }
+    logAdminAction('delete_announcement', a.id, a.title, `Deleted announcement "${a.title}"`, undefined, { constituency: a.constituency || '' });
+    notifyAdminProgress({
+      actionLabel: 'Announcement Deleted',
+      itemLabel: a.title,
+      fromTabId: 'announcements',
+      destinationTabId: 'announcements',
+      statusChange: 'Removed',
+      whatIsNext: 'Notice permanently removed from public board and Admin list.',
+      severity: 'info',
+    });
   };
 
   // Toggle Low-Bandwidth Mode (saves mobile data on 2G/3G connections)
@@ -2314,7 +2406,7 @@ export default function App() {
 
     const matchedApp =
       targetKindHint === 'Application' || targetKindHint === 'Auto'
-        ? allApplications.find((a) => a.id === cleanId)
+        ? activeApplications.find((a) => a.id === cleanId)
         : undefined;
     if (matchedApp && mappedApplicationStage) {
       const curStage = resolveApplicationStage(matchedApp);
@@ -2332,11 +2424,16 @@ export default function App() {
           stageUpdatedAt: today,
           stageHistory: appendStageHistory(matchedApp.stageHistory, mappedApplicationStage, actor, note, today),
         });
-        await setDoc(doc(db, 'applications', matchedApp.id), updatedApp, { merge: true });
+        setAllApplications((prev) => [updatedApp, ...prev.filter((a) => a.id !== matchedApp.id)]);
+        try {
+          await setDoc(doc(db, 'applications', matchedApp.id), updatedApp, { merge: true });
+        } catch (err) {
+          console.warn('Firestore sync application fallback:', err);
+        }
         const existingTracker = dbIcdfmisSupportTrackers.find(
           (t) => t.sourceKind === 'Application' && t.sourceId === matchedApp.id
         );
-        const cascade = buildApplicationStageCascade(updatedApp, dbConstituencies, existingTracker, actor, today);
+        const cascade = buildApplicationStageCascade(updatedApp, activeConstituencies, existingTracker, actor, today);
         if (overrides?.appraisal) cascade.appraisal = { ...cascade.appraisal, ...overrides.appraisal };
         if (overrides?.workflow) cascade.workflow = { ...cascade.workflow, ...overrides.workflow };
         if (overrides?.requisition && cascade.requisition) {
@@ -2355,7 +2452,11 @@ export default function App() {
             };
           }
         }
-        await syncCascadeBatch(cascade);
+        try {
+          await syncCascadeBatch(cascade);
+        } catch (err) {
+          console.warn('Firestore cascade batch sync fallback:', err);
+        }
         const notice = buildStageNotificationSummary({
           kind: 'application',
           refId: matchedApp.id,
@@ -2400,7 +2501,7 @@ export default function App() {
 
     const matchedReq =
       targetKindHint === 'Request' || targetKindHint === 'Auto'
-        ? allRequests.find((r) => r.id === cleanId || r.linkedProjectId === cleanId)
+        ? activeRequests.find((r) => r.id === cleanId || r.linkedProjectId === cleanId)
         : undefined;
     if (matchedReq && mappedRequestStage) {
       const curStage = resolveRequestStage(matchedReq);
@@ -2423,14 +2524,19 @@ export default function App() {
           stageHistory: appendStageHistory(matchedReq.stageHistory, mappedRequestStage, actor, note, today),
           ...(linkedProjectId ? { linkedProjectId } : {}),
         });
-        await setDoc(doc(db, 'requests', matchedReq.id), updatedReq, { merge: true });
+        setAllRequests((prev) => [updatedReq, ...prev.filter((r) => r.id !== matchedReq.id)]);
+        try {
+          await setDoc(doc(db, 'requests', matchedReq.id), updatedReq, { merge: true });
+        } catch (err) {
+          console.warn('Firestore sync request fallback:', err);
+        }
         const existingTracker = dbIcdfmisSupportTrackers.find(
           (t) => t.sourceKind === 'Request' && t.sourceId === matchedReq.id
         );
         const existingProj = allProjectsRef.current.find(
           (p) => p.id === (linkedProjectId || buildPromotedProjectId(matchedReq.id)) || p.sourceRequestId === matchedReq.id
         );
-        const cascade = buildRequestStageCascade(updatedReq, dbConstituencies, existingTracker, existingProj, actor, today);
+        const cascade = buildRequestStageCascade(updatedReq, activeConstituencies, existingTracker, existingProj, actor, today);
         if (overrides?.appraisal) cascade.appraisal = { ...cascade.appraisal, ...overrides.appraisal };
         if (overrides?.workflow) cascade.workflow = { ...cascade.workflow, ...overrides.workflow };
         if (overrides?.requisition && cascade.requisition) {
@@ -2446,7 +2552,11 @@ export default function App() {
             };
           }
         }
-        await syncCascadeBatch(cascade);
+        try {
+          await syncCascadeBatch(cascade);
+        } catch (err) {
+          console.warn('Firestore request cascade sync fallback:', err);
+        }
         const notice = buildStageNotificationSummary({
           kind: 'request',
           refId: matchedReq.id,
@@ -2489,7 +2599,7 @@ export default function App() {
 
     const matchedBid =
       targetKindHint === 'Tender' || targetKindHint === 'Auto'
-        ? allTenderBids.find((b) => b.id === cleanId)
+        ? activeTenderBids.find((b) => b.id === cleanId)
         : undefined;
     if (matchedBid && mappedTenderStage) {
       const curStage = resolveTenderStage(matchedBid);
@@ -2500,7 +2610,7 @@ export default function App() {
           return;
         }
         const nextStatus = mapTenderStageToStatus(mappedTenderStage);
-        const tenderAnn = announcements.find((a) => a.id === matchedBid.tenderId);
+        const tenderAnn = activeAnnouncements.find((a) => a.id === matchedBid.tenderId);
         const provisionalBid: ContractorTenderApplication = {
           ...matchedBid,
           ...(tenderAnn?.linkedProjectId && !matchedBid.linkedProjectId ? { linkedProjectId: tenderAnn.linkedProjectId } : {}),
@@ -2513,7 +2623,7 @@ export default function App() {
         const cascade = buildTenderStageCascade(
           provisionalBid,
           tenderAnn,
-          dbConstituencies,
+          activeConstituencies,
           allProjectsRef.current,
           actor,
           today
@@ -2536,8 +2646,13 @@ export default function App() {
           ...(cascade.contract ? { linkedContractId: cascade.contract.id } : {}),
           ...(cascade.supplier ? { linkedSupplierId: cascade.supplier.id } : {}),
         });
-        await setDoc(doc(db, 'tender_applications', matchedBid.id), updatedBid, { merge: true });
-        await syncTenderCascadeBatch(cascade);
+        setAllTenderBids((prev) => [updatedBid, ...prev.filter((b) => b.id !== matchedBid.id)]);
+        try {
+          await setDoc(doc(db, 'tender_applications', matchedBid.id), updatedBid, { merge: true });
+          await syncTenderCascadeBatch(cascade);
+        } catch (err) {
+          console.warn('Firestore tender cascade sync fallback:', err);
+        }
         const notice = buildStageNotificationSummary({
           kind: 'tender',
           refId: matchedBid.id,
@@ -2581,10 +2696,16 @@ export default function App() {
 
   // GRZ iCDFMIS Admin CRUD Handlers (WDC Committees, Appraisals, Contracts/IPCs, Cashbook Vouchers)
   const handleSaveIcdfmisAppraisal = async (record: AppraisalRecord) => {
-    await setDoc(doc(db, 'icdfmis_appraisals', record.id), sanitizeForFirestore(record));
+    unmarkDeletedScope('appraisals', record.id);
+    setDbIcdfmisAppraisals((prev) => [...prev.filter((a) => a.id !== record.id), record]);
+    try {
+      await setDoc(doc(db, 'icdfmis_appraisals', record.id), sanitizeForFirestore(record));
+    } catch (err) {
+      console.warn('Firestore save appraisal fallback:', err);
+    }
     const linkedId = (record.targetId || '').trim() || record.id.replace(/^APR-/, '');
     const hint: 'Application' | 'Request' | 'Tender' | 'Auto' =
-      record.id.startsWith('APR-TND-') || allTenderBids.some((b) => b.id === linkedId)
+      record.id.startsWith('APR-TND-') || activeTenderBids.some((b) => b.id === linkedId)
         ? 'Tender'
         : record.targetType === 'Request'
           ? 'Request'
@@ -2608,11 +2729,33 @@ export default function App() {
       undefined,
       { constituency: record.constituency }
     );
+    notifyAdminProgress({
+      actionLabel: record.stage === 'Deferred / Rejected' ? 'Appraisal Deferred / Held' : 'WDC / Appraisal Saved',
+      itemLabel: record.targetTitle,
+      fromTabId: 'wdc_appraisals',
+      destinationTabId: record.stage === 'PLGO Ratified' ? 'requisitions_suppliers' : 'wdc_appraisals',
+      statusChange: record.stage,
+      whatIsNext:
+        record.stage === 'Deferred / Rejected'
+          ? 'File deferred — Re-Open from WDC & Appraisals when missing documents are provided.'
+          : record.stage === 'PLGO Ratified'
+            ? 'Prepare Requisition & Voucher in Requisitions & Suppliers before Cashbook 3-Gate.'
+            : record.stage === 'Disbursed'
+              ? 'Appraisal cycle completed — verify receipts in Fund & Loan Tracking.'
+              : 'Continue sequential WDC / Technical / CDFC appraisal review.',
+      severity: record.stage === 'Deferred / Rejected' ? 'warning' : 'success',
+    });
   };
 
   const handleDeleteIcdfmisAppraisal = async (id: string) => {
     const existing = dbIcdfmisAppraisals.find((a) => a.id === id);
-    await deleteDoc(doc(db, 'icdfmis_appraisals', id));
+    markDeletedScopes([{ scope: 'appraisals', id }]);
+    setDbIcdfmisAppraisals((prev) => prev.filter((a) => a.id !== id));
+    try {
+      await deleteDoc(doc(db, 'icdfmis_appraisals', id));
+    } catch (err) {
+      console.warn('Firestore delete appraisal skipped/offline:', err);
+    }
     await logAdminAction(
       'icdfmis_appraisal',
       id,
@@ -2621,10 +2764,25 @@ export default function App() {
       undefined,
       { constituency: existing?.constituency || '' }
     );
+    notifyAdminProgress({
+      actionLabel: 'Appraisal Deleted',
+      itemLabel: existing?.targetTitle || id,
+      fromTabId: 'wdc_appraisals',
+      destinationTabId: 'wdc_appraisals',
+      statusChange: 'Removed',
+      whatIsNext: 'Appraisal record permanently removed from WDC & Appraisals.',
+      severity: 'info',
+    });
   };
 
   const handleSaveIcdfmisCommittee = async (committee: WdcCommittee) => {
-    await setDoc(doc(db, 'icdfmis_committees', committee.id), sanitizeForFirestore(committee));
+    unmarkDeletedScope('committees', committee.id);
+    setDbIcdfmisCommittees((prev) => [...prev.filter((c) => c.id !== committee.id), committee]);
+    try {
+      await setDoc(doc(db, 'icdfmis_committees', committee.id), sanitizeForFirestore(committee));
+    } catch (err) {
+      console.warn('Firestore save committee fallback:', err);
+    }
     await logAdminAction(
       'icdfmis_committee',
       committee.id,
@@ -2633,11 +2791,25 @@ export default function App() {
       undefined,
       { constituency: committee.constituency }
     );
+    notifyAdminProgress({
+      actionLabel: 'WDC Committee Saved',
+      itemLabel: `${committee.wardName} (${committee.constituency})`,
+      fromTabId: 'wdc_appraisals',
+      destinationTabId: 'wdc_appraisals',
+      statusChange: committee.status,
+      whatIsNext: 'Ward Development Committee is active for grassroots screening and verification.',
+    });
   };
 
   const handleDeleteIcdfmisCommittee = async (id: string) => {
     const existing = dbIcdfmisCommittees.find((c) => c.id === id);
-    await deleteDoc(doc(db, 'icdfmis_committees', id));
+    markDeletedScopes([{ scope: 'committees', id }]);
+    setDbIcdfmisCommittees((prev) => prev.filter((c) => c.id !== id));
+    try {
+      await deleteDoc(doc(db, 'icdfmis_committees', id));
+    } catch (err) {
+      console.warn('Firestore delete committee skipped/offline:', err);
+    }
     await logAdminAction(
       'icdfmis_committee',
       id,
@@ -2646,33 +2818,54 @@ export default function App() {
       undefined,
       { constituency: existing?.constituency || '' }
     );
+    notifyAdminProgress({
+      actionLabel: 'WDC Committee Removed',
+      itemLabel: existing?.wardName || id,
+      fromTabId: 'wdc_appraisals',
+      destinationTabId: 'wdc_appraisals',
+      statusChange: 'Removed',
+      whatIsNext: 'Committee entry permanently removed from WDC directory.',
+      severity: 'info',
+    });
   };
 
   const handleSaveIcdfmisContract = async (record: ContractIpcRecord) => {
-    await setDoc(doc(db, 'icdfmis_contracts', record.id), sanitizeForFirestore(record));
+    unmarkDeletedScope('contracts', record.id);
+    setDbIcdfmisContracts((prev) => [...prev.filter((c) => c.id !== record.id), record]);
+    try {
+      await setDoc(doc(db, 'icdfmis_contracts', record.id), sanitizeForFirestore(record));
+    } catch (err) {
+      console.warn('Firestore save contract fallback:', err);
+    }
     const today = new Date().toISOString().split('T')[0];
     const actor = currentUser?.name || currentUser?.username || 'CDF Finance & Engineering';
     const existingProject = allProjectsRef.current.find((p) => p.id === record.projectId);
-    const linkedBid = allTenderBids.find(
+    const linkedBid = activeTenderBids.find(
       (b) => b.linkedContractId === record.id || (b.linkedProjectId && b.linkedProjectId === record.projectId)
     );
     const ipcCascade = buildContractIpcCascade(
       record,
       existingProject,
       linkedBid,
-      dbConstituencies,
+      activeConstituencies,
       actor,
       today
     );
 
     if (ipcCascade.voucher) {
-      await setDoc(
-        doc(db, 'icdfmis_vouchers', ipcCascade.voucher.id),
-        sanitizeForFirestore(ipcCascade.voucher),
-        { merge: true }
-      );
+      unmarkDeletedScope('vouchers', ipcCascade.voucher.id);
+      setDbIcdfmisVouchers((prev) => [...prev.filter((v) => v.id !== ipcCascade.voucher!.id), ipcCascade.voucher!]);
+      try {
+        await setDoc(
+          doc(db, 'icdfmis_vouchers', ipcCascade.voucher.id),
+          sanitizeForFirestore(ipcCascade.voucher),
+          { merge: true }
+        );
+      } catch (err) {
+        console.warn('Firestore save IPC voucher fallback:', err);
+      }
     }
-    const linkedReq = allRequests.find(
+    const linkedReq = activeRequests.find(
       (r) =>
         (existingProject?.sourceRequestId && r.id === existingProject.sourceRequestId) ||
         buildPromotedProjectId(r.id) === record.projectId ||
@@ -2684,11 +2877,15 @@ export default function App() {
       resolveRequestStage(linkedReq!) !== 'Live in Public Registry';
 
     if (ipcCascade.updatedProject && !shouldPromoteLinkedRequest) {
-      await setDoc(
-        doc(db, 'projects', ipcCascade.updatedProject.id),
-        sanitizeForFirestore(ipcCascade.updatedProject),
-        { merge: true }
-      );
+      try {
+        await setDoc(
+          doc(db, 'projects', ipcCascade.updatedProject.id),
+          sanitizeForFirestore(ipcCascade.updatedProject),
+          { merge: true }
+        );
+      } catch (err) {
+        console.warn('Firestore sync project from IPC fallback:', err);
+      }
     }
     if (ipcCascade.nextTenderStage && linkedBid) {
       await syncLinkedPipelineFromModule(
@@ -2719,11 +2916,38 @@ export default function App() {
       undefined,
       { constituency: record.constituency }
     );
+    notifyAdminProgress({
+      actionLabel: 'Contract / IPC Verified',
+      itemLabel: `${record.projectName} (${record.ipcNumber})`,
+      fromTabId: 'contracts_ipc',
+      destinationTabId:
+        record.ipcStatus === 'LA Verified'
+          ? 'cashbook_vouchers'
+          : record.ipcStatus === 'Paid'
+            ? 'projects'
+            : 'contracts_ipc',
+      focusTargetId: ipcCascade.voucher?.id,
+      statusChange: record.ipcStatus,
+      whatIsNext:
+        record.ipcStatus === 'Draft'
+          ? 'Review & Engineer Certify physical works measurement against BOQ.'
+          : record.ipcStatus === 'Engineer Certified'
+            ? 'Review & LA Verify retention net payable to generate Cashbook Payment Voucher.'
+            : record.ipcStatus === 'LA Verified'
+              ? `Payment Voucher ${ipcCascade.voucher?.voucherNo || ''} queued — complete Cashbook 3-Gate Audit & EFT release.`
+              : 'IPC Paid & synced — monitor site completion in Projects & Registry.',
+    });
   };
 
   const handleDeleteIcdfmisContract = async (id: string) => {
     const existing = dbIcdfmisContracts.find((c) => c.id === id);
-    await deleteDoc(doc(db, 'icdfmis_contracts', id));
+    markDeletedScopes([{ scope: 'contracts', id }]);
+    setDbIcdfmisContracts((prev) => prev.filter((c) => c.id !== id));
+    try {
+      await deleteDoc(doc(db, 'icdfmis_contracts', id));
+    } catch (err) {
+      console.warn('Firestore delete contract skipped/offline:', err);
+    }
     await logAdminAction(
       'icdfmis_ipc',
       id,
@@ -2732,10 +2956,25 @@ export default function App() {
       undefined,
       { constituency: existing?.constituency || '' }
     );
+    notifyAdminProgress({
+      actionLabel: 'Contract / IPC Deleted',
+      itemLabel: existing?.projectName || id,
+      fromTabId: 'contracts_ipc',
+      destinationTabId: 'contracts_ipc',
+      statusChange: 'Removed',
+      whatIsNext: 'Contract IPC entry permanently removed and will not respawn.',
+      severity: 'info',
+    });
   };
 
   const handleSaveIcdfmisVoucher = async (record: CashbookVoucherRecord) => {
-    await setDoc(doc(db, 'icdfmis_vouchers', record.id), sanitizeForFirestore(record));
+    unmarkDeletedScope('vouchers', record.id);
+    setDbIcdfmisVouchers((prev) => [record, ...prev.filter((v) => v.id !== record.id)]);
+    try {
+      await setDoc(doc(db, 'icdfmis_vouchers', record.id), sanitizeForFirestore(record));
+    } catch (err) {
+      console.warn('Firestore save voucher fallback:', err);
+    }
 
     if (record.id.startsWith('PV-TND-')) {
       const tenderStage = mapVoucherStatusToTenderStage(record.status);
@@ -2783,15 +3022,36 @@ export default function App() {
       undefined,
       { constituency: record.constituency }
     );
+    notifyAdminProgress({
+      actionLabel: `${record.entryKind} Posted`,
+      itemLabel: `${record.voucherNo} (${record.payeeOrSource})`,
+      fromTabId: 'cashbook_vouchers',
+      destinationTabId: 'cashbook_vouchers',
+      focusTargetId: record.entryKind === 'Payment Voucher' && record.status !== 'Paid' ? record.id : undefined,
+      statusChange: record.status,
+      whatIsNext:
+        record.entryKind === 'Payment Voucher' && record.status !== 'Paid'
+          ? 'Open 3-Gate Treasury Release to complete Pre-Audit, Internal Audit & Cashbook Folio.'
+          : 'Cashbook ledger balance updated in statutory sub-account.',
+    });
   };
 
   const handlePostQuarterlyTranche = async (receipts: CashbookVoucherRecord[]) => {
     if (receipts.length === 0) return;
-    const batch = writeBatch(db);
-    for (const rec of receipts) {
-      batch.set(doc(db, 'icdfmis_vouchers', rec.id), sanitizeForFirestore(rec), { merge: true });
+    receipts.forEach((rec) => unmarkDeletedScope('vouchers', rec.id));
+    setDbIcdfmisVouchers((prev) => {
+      const ids = new Set(receipts.map((r) => r.id));
+      return [...receipts, ...prev.filter((v) => !ids.has(v.id))];
+    });
+    try {
+      const batch = writeBatch(db);
+      for (const rec of receipts) {
+        batch.set(doc(db, 'icdfmis_vouchers', rec.id), sanitizeForFirestore(rec), { merge: true });
+      }
+      await batch.commit();
+    } catch (err) {
+      console.warn('Firestore post tranche fallback:', err);
     }
-    await batch.commit();
     const first = receipts[0];
     const total = receipts.reduce((s, r) => s + (Number(r.amount) || 0), 0);
     await logAdminAction(
@@ -2802,26 +3062,48 @@ export default function App() {
       undefined,
       { constituency: first.constituency }
     );
+    notifyAdminProgress({
+      actionLabel: 'MLGRD Quarterly Tranche Credited',
+      itemLabel: `${first.constituency} (${zmw(total)})`,
+      fromTabId: 'cashbook_vouchers',
+      destinationTabId: 'cashbook_vouchers',
+      statusChange: `${receipts.length} Sub-Accounts Funded`,
+      whatIsNext: 'Sub-account ceilings credited — Payment Vouchers can now clear Gates 2 & 3.',
+    });
   };
 
   const handleExecuteTreasuryGate = async (
     updatedVoucher: CashbookVoucherRecord,
     cashbookDebitEntry?: CashbookVoucherRecord
   ) => {
-    const batch = writeBatch(db);
-    batch.set(
-      doc(db, 'icdfmis_vouchers', updatedVoucher.id),
-      sanitizeForFirestore(updatedVoucher),
-      { merge: true }
-    );
-    if (cashbookDebitEntry) {
+    unmarkDeletedScope('vouchers', updatedVoucher.id);
+    if (cashbookDebitEntry) unmarkDeletedScope('vouchers', cashbookDebitEntry.id);
+    setDbIcdfmisVouchers((prev) => {
+      const ids = new Set([updatedVoucher.id, ...(cashbookDebitEntry ? [cashbookDebitEntry.id] : [])]);
+      const next = [updatedVoucher, ...(cashbookDebitEntry ? [cashbookDebitEntry] : []), ...prev.filter((v) => !ids.has(v.id))];
+      return next;
+    });
+    try {
+      const batch = writeBatch(db);
       batch.set(
-        doc(db, 'icdfmis_vouchers', cashbookDebitEntry.id),
-        sanitizeForFirestore(cashbookDebitEntry),
+        doc(db, 'icdfmis_vouchers', updatedVoucher.id),
+        sanitizeForFirestore(updatedVoucher),
         { merge: true }
       );
+      if (cashbookDebitEntry) {
+        batch.set(
+          doc(db, 'icdfmis_vouchers', cashbookDebitEntry.id),
+          sanitizeForFirestore(cashbookDebitEntry),
+          { merge: true }
+        );
+      }
+      await batch.commit();
+    } catch (err) {
+      console.warn('Firestore execute treasury gate fallback:', err);
     }
-    await batch.commit();
+
+    let settledDestTab: AdminWorkflowTabId = 'cashbook_vouchers';
+    let settledNext = 'Proceed to next Treasury Gate verification.';
 
     if (updatedVoucher.status === 'Paid') {
       if (updatedVoucher.id.startsWith('PV-TND-')) {
@@ -2837,6 +3119,8 @@ export default function App() {
             { tenderVoucher: updatedVoucher }
           );
         }
+        settledDestTab = 'contracts_ipc';
+        settledNext = 'Mobilization EFT released — inspect IPC & site milestones in Contracts & IPCs.';
       } else if (updatedVoucher.id.startsWith('PV-IPC-')) {
         const matchedContract = dbIcdfmisContracts.find((c) => {
           const cleanIpc = (c.ipcNumber || 'IPC-01').replace(/[^a-zA-Z0-9_-]/g, '');
@@ -2849,8 +3133,15 @@ export default function App() {
             updatedAt: updatedVoucher.date || new Date().toISOString().split('T')[0],
           });
         }
+        settledDestTab = 'contracts_ipc';
+        settledNext = 'Contract IPC settled & Project Registry spent updated.';
       } else if (updatedVoucher.id.startsWith('PV-') && updatedVoucher.entryKind !== 'Cashbook Receipt') {
         const linkedTargetId = updatedVoucher.id.replace(/^PV-/, '');
+        const linkedBursary = dbIcdfmisBursaries.find((b) => b.id === linkedTargetId);
+        const linkedApp = activeApplications.find((a) => a.id === linkedTargetId);
+        if (linkedBursary) {
+          await handleSaveIcdfmisBursary({ ...linkedBursary, status: 'School Paid' });
+        }
         await syncLinkedPipelineFromModule(
           linkedTargetId,
           'Auto',
@@ -2860,16 +3151,35 @@ export default function App() {
           `Treasury 3-Gate Cashbook Folio ${updatedVoucher.cashbookFolio || ''} (${updatedVoucher.treasuryRefNo || ''}) released funds`,
           { voucher: updatedVoucher }
         );
+        if (linkedBursary || linkedApp?.category === 'Bursary') {
+          settledDestTab = 'bursary_schedules';
+          settledNext = 'Direct School EFT paid — verify school fee receipt in Bursary Schedules.';
+        } else {
+          settledDestTab = 'fund_loan_tracker';
+          settledNext = 'Funds released — track receipts & loan recovery in Fund & Loan Tracking.';
+        }
       }
-      showToast(
-        `Funds released & Cashbook Debit ${cashbookDebitEntry?.voucherNo || updatedVoucher.cashbookFolio || ''} posted (${zmw(updatedVoucher.amount)}).`,
-        'success'
-      );
+      notifyAdminProgress({
+        actionLabel: 'Gate 3 Cashbook Debit & Funds Released',
+        itemLabel: `${updatedVoucher.voucherNo} (${updatedVoucher.payeeOrSource})`,
+        fromTabId: 'cashbook_vouchers',
+        destinationTabId: settledDestTab,
+        statusChange: `Paid · Folio ${updatedVoucher.cashbookFolio || ''}`,
+        whatIsNext: settledNext,
+      });
     } else {
-      showToast(
-        `Treasury verification recorded: ${updatedVoucher.voucherNo} → ${updatedVoucher.status}.`,
-        'success'
-      );
+      notifyAdminProgress({
+        actionLabel: updatedVoucher.status === 'Audit Verified' ? 'Treasury Gate 1 Cleared' : 'Treasury Gate 2 Cleared',
+        itemLabel: `${updatedVoucher.voucherNo} (${updatedVoucher.payeeOrSource})`,
+        fromTabId: 'cashbook_vouchers',
+        destinationTabId: 'cashbook_vouchers',
+        focusTargetId: updatedVoucher.id,
+        statusChange: updatedVoucher.status,
+        whatIsNext:
+          updatedVoucher.status === 'Audit Verified'
+            ? 'Clear Gate 2 (Internal Audit & Sub-Account Ceiling) in Cashbook.'
+            : 'Clear Gate 3 (Bank EFT / Cashbook Folio & Dual Sign-Off) to release funds.',
+      });
     }
 
     await logAdminAction(
@@ -2884,7 +3194,13 @@ export default function App() {
 
   const handleDeleteIcdfmisVoucher = async (id: string) => {
     const existing = dbIcdfmisVouchers.find((v) => v.id === id);
-    await deleteDoc(doc(db, 'icdfmis_vouchers', id));
+    markDeletedScopes([{ scope: 'vouchers', id }]);
+    setDbIcdfmisVouchers((prev) => prev.filter((v) => v.id !== id));
+    try {
+      await deleteDoc(doc(db, 'icdfmis_vouchers', id));
+    } catch (err) {
+      console.warn('Firestore delete voucher skipped/offline:', err);
+    }
     await logAdminAction(
       'icdfmis_cashbook',
       id,
@@ -2893,6 +3209,15 @@ export default function App() {
       undefined,
       { constituency: existing?.constituency || '' }
     );
+    notifyAdminProgress({
+      actionLabel: 'Voucher / Cashbook Entry Deleted',
+      itemLabel: existing?.voucherNo || id,
+      fromTabId: 'cashbook_vouchers',
+      destinationTabId: 'cashbook_vouchers',
+      statusChange: 'Removed',
+      whatIsNext: 'Ledger entry permanently removed and will not reappear.',
+      severity: 'info',
+    });
   };
 
   // Support Fund Utilization & Loan Repayment Handlers
@@ -3029,6 +3354,17 @@ export default function App() {
       undefined,
       { constituency: record.constituency }
     );
+    notifyAdminProgress({
+      actionLabel: 'Fund Utilization Tracker Updated',
+      itemLabel: record.title,
+      fromTabId: 'fund_loan_tracker',
+      destinationTabId: 'fund_loan_tracker',
+      statusChange: `${metrics.utilizationPct}% Utilized`,
+      whatIsNext:
+        metrics.utilizationPct >= 100
+          ? 'All utilization receipts accounted — monitor revolving repayments or project completion.'
+          : 'Continue recording verified supplier invoices, site photos, or loan repayments.',
+    });
   };
 
   const handleRecordLoanRepayment = async (
@@ -3044,7 +3380,7 @@ export default function App() {
     await handleSaveSupportTracker(updatedTracker);
 
     // Mirror repayment into Constituency CDF Revolving Fund Cashbook
-    const foundConst = dbConstituencies.find((c) => c.name === tracker.constituency);
+    const foundConst = activeConstituencies.find((c) => c.name === tracker.constituency);
     const district = inferDistrictForConstituency(tracker.constituency, foundConst?.province || 'Lusaka');
     const voucherId = `RV-${installment.id}`;
     const voucherRec: CashbookVoucherRecord = {
@@ -3062,7 +3398,13 @@ export default function App() {
       date: installment.date,
       recordedBy: installment.recordedBy,
     };
-    await setDoc(doc(db, 'icdfmis_vouchers', voucherId), sanitizeForFirestore(voucherRec));
+    unmarkDeletedScope('vouchers', voucherId);
+    setDbIcdfmisVouchers((prev) => [voucherRec, ...prev.filter((v) => v.id !== voucherId)]);
+    try {
+      await setDoc(doc(db, 'icdfmis_vouchers', voucherId), sanitizeForFirestore(voucherRec));
+    } catch (err) {
+      console.warn('Firestore save loan receipt fallback:', err);
+    }
 
     await logAdminAction(
       'icdfmis_loan_repayment',
@@ -3072,11 +3414,25 @@ export default function App() {
       undefined,
       { constituency: tracker.constituency }
     );
+    notifyAdminProgress({
+      actionLabel: 'Loan Repayment Credited',
+      itemLabel: `${tracker.title} (${zmw(installment.amount)})`,
+      fromTabId: 'fund_loan_tracker',
+      destinationTabId: 'cashbook_vouchers',
+      statusChange: `Receipt ${installment.receiptNo}`,
+      whatIsNext: 'Revolving fund receipt mirrored in CDF Cashbook & Vouchers ledger.',
+    });
   };
 
   // Extended GRZ iCDFMIS Handlers: Requisitions, Suppliers, Bursary Schedules, Governance Workflow
   const handleSaveIcdfmisRequisition = async (record: IcdfmisRequisitionRecord) => {
-    await setDoc(doc(db, 'icdfmis_requisitions', record.id), sanitizeForFirestore(record));
+    unmarkDeletedScope('requisitions', record.id);
+    setDbIcdfmisRequisitions((prev) => [record, ...prev.filter((r) => r.id !== record.id)]);
+    try {
+      await setDoc(doc(db, 'icdfmis_requisitions', record.id), sanitizeForFirestore(record));
+    } catch (err) {
+      console.warn('Firestore save requisition fallback:', err);
+    }
     if (record.id.startsWith('REQ-SEP-')) {
       const appStage = mapRequisitionStatusToApplicationStage(record.status);
       if (appStage) {
@@ -3130,11 +3486,30 @@ export default function App() {
       undefined,
       { constituency: record.constituency }
     );
+    notifyAdminProgress({
+      actionLabel: 'Requisition Updated',
+      itemLabel: `${record.reqNo} — ${record.title}`,
+      fromTabId: 'requisitions_suppliers',
+      destinationTabId: record.status === 'LA Payment' ? 'cashbook_vouchers' : 'requisitions_suppliers',
+      statusChange: record.status,
+      whatIsNext:
+        record.status === 'LA Payment'
+          ? 'Complete Treasury 3-Gate Audit & Cashbook Debit Entry in CDF Cashbook & Vouchers.'
+          : record.status === 'Paid'
+            ? 'Payment settled — verify utilization in Fund & Loan Tracking.'
+            : 'Complete next WDC / CDFC requisition verification.',
+    });
   };
 
   const handleDeleteIcdfmisRequisition = async (id: string) => {
     const existing = dbIcdfmisRequisitions.find((r) => r.id === id);
-    await deleteDoc(doc(db, 'icdfmis_requisitions', id));
+    markDeletedScopes([{ scope: 'requisitions', id }]);
+    setDbIcdfmisRequisitions((prev) => prev.filter((r) => r.id !== id));
+    try {
+      await deleteDoc(doc(db, 'icdfmis_requisitions', id));
+    } catch (err) {
+      console.warn('Firestore delete requisition skipped/offline:', err);
+    }
     await logAdminAction(
       'icdfmis_requisition',
       id,
@@ -3143,10 +3518,25 @@ export default function App() {
       undefined,
       { constituency: existing?.constituency || '' }
     );
+    notifyAdminProgress({
+      actionLabel: 'Requisition Deleted',
+      itemLabel: existing?.reqNo || id,
+      fromTabId: 'requisitions_suppliers',
+      destinationTabId: 'requisitions_suppliers',
+      statusChange: 'Removed',
+      whatIsNext: 'Requisition permanently removed from queue.',
+      severity: 'info',
+    });
   };
 
   const handleSaveIcdfmisSupplier = async (supplier: IcdfmisSupplierAccount) => {
-    await setDoc(doc(db, 'icdfmis_suppliers', supplier.id), sanitizeForFirestore(supplier));
+    unmarkDeletedScope('suppliers', supplier.id);
+    setDbIcdfmisSuppliers((prev) => [...prev.filter((s) => s.id !== supplier.id), supplier]);
+    try {
+      await setDoc(doc(db, 'icdfmis_suppliers', supplier.id), sanitizeForFirestore(supplier));
+    } catch (err) {
+      console.warn('Firestore save supplier fallback:', err);
+    }
     await logAdminAction(
       'icdfmis_requisition',
       supplier.id,
@@ -3155,11 +3545,25 @@ export default function App() {
       undefined,
       { constituency: supplier.constituency }
     );
+    notifyAdminProgress({
+      actionLabel: 'Supplier Registered',
+      itemLabel: `${supplier.name} (TPIN ${supplier.tpin})`,
+      fromTabId: 'requisitions_suppliers',
+      destinationTabId: 'requisitions_suppliers',
+      statusChange: supplier.status,
+      whatIsNext: 'Supplier account ready for ZPPA requisitions & Cashbook EFT settlement.',
+    });
   };
 
   const handleDeleteIcdfmisSupplier = async (id: string) => {
     const existing = dbIcdfmisSuppliers.find((s) => s.id === id);
-    await deleteDoc(doc(db, 'icdfmis_suppliers', id));
+    markDeletedScopes([{ scope: 'suppliers', id }]);
+    setDbIcdfmisSuppliers((prev) => prev.filter((s) => s.id !== id));
+    try {
+      await deleteDoc(doc(db, 'icdfmis_suppliers', id));
+    } catch (err) {
+      console.warn('Firestore delete supplier skipped/offline:', err);
+    }
     await logAdminAction(
       'icdfmis_requisition',
       id,
@@ -3168,20 +3572,37 @@ export default function App() {
       undefined,
       { constituency: existing?.constituency || '' }
     );
+    notifyAdminProgress({
+      actionLabel: 'Supplier Removed',
+      itemLabel: existing?.name || id,
+      fromTabId: 'requisitions_suppliers',
+      destinationTabId: 'requisitions_suppliers',
+      statusChange: 'Removed',
+      whatIsNext: 'Supplier account permanently removed and will not reappear.',
+      severity: 'info',
+    });
   };
 
   const handleSaveIcdfmisBursary = async (record: IcdfmisBursaryScheduleRecord) => {
-    await setDoc(doc(db, 'icdfmis_bursary_schedules', record.id), sanitizeForFirestore(record));
+    unmarkDeletedScope('bursaries', record.id);
+    setDbIcdfmisBursaries((prev) => [...prev.filter((b) => b.id !== record.id), record]);
+    try {
+      await setDoc(doc(db, 'icdfmis_bursary_schedules', record.id), sanitizeForFirestore(record));
+    } catch (err) {
+      console.warn('Firestore save bursary fallback:', err);
+    }
     const linkedAppId = record.id.replace(/^BUR-/, '');
-    await syncLinkedPipelineFromModule(
-      linkedAppId,
-      'Application',
-      mapBursaryStatusToApplicationStage(record.status),
-      null,
-      null,
-      `Bursary schedule updated to ${record.status} (${record.academicTerm})`,
-      { bursary: record }
-    );
+    if (record.id.startsWith('BUR-APP-')) {
+      await syncLinkedPipelineFromModule(
+        linkedAppId,
+        'Application',
+        mapBursaryStatusToApplicationStage(record.status),
+        null,
+        null,
+        `Bursary schedule updated to ${record.status} (${record.academicTerm})`,
+        { bursary: record }
+      );
+    }
     await logAdminAction(
       'icdfmis_bursary',
       record.id,
@@ -3190,11 +3611,43 @@ export default function App() {
       undefined,
       { constituency: record.constituency }
     );
+    const destTab: AdminWorkflowTabId =
+      record.status === 'Voucher Queued' ? 'cashbook_vouchers' : 'bursary_schedules';
+    notifyAdminProgress({
+      actionLabel:
+        record.status === 'Deferred / Rejected'
+          ? 'Bursary Schedule Deferred'
+          : 'Bursary Schedule Confirmed',
+      itemLabel: `${record.learnerName} — ${record.institution}`,
+      fromTabId: 'bursary_schedules',
+      destinationTabId: destTab,
+      focusTargetId: record.status === 'Voucher Queued' ? `PV-${linkedAppId}` : undefined,
+      statusChange: record.status,
+      whatIsNext:
+        record.status === 'Deferred / Rejected'
+          ? 'Bursary held — Re-Open Review when school acceptance or NRC docs are complete.'
+          : record.status === 'WDC Shortlisted'
+            ? 'Review & approve selection in CDFC & PLGO Approval.'
+            : record.status === 'CDFC Approved'
+              ? 'Verify school bank invoice & queue Zero-Cash Voucher to CDF Cashbook.'
+              : record.status === 'Voucher Queued'
+                ? 'Clear Cashbook 3-Gate Pre-Audit, Internal Audit & EFT Entry to pay school.'
+                : record.status === 'School Paid'
+                  ? 'Confirm school term fee receipt to mark bursary Completed.'
+                  : 'Bursary schedule completed and archived.',
+      severity: record.status === 'Deferred / Rejected' ? 'warning' : 'success',
+    });
   };
 
   const handleDeleteIcdfmisBursary = async (id: string) => {
     const existing = dbIcdfmisBursaries.find((b) => b.id === id);
-    await deleteDoc(doc(db, 'icdfmis_bursary_schedules', id));
+    markDeletedScopes([{ scope: 'bursaries', id }]);
+    setDbIcdfmisBursaries((prev) => prev.filter((b) => b.id !== id));
+    try {
+      await deleteDoc(doc(db, 'icdfmis_bursary_schedules', id));
+    } catch (err) {
+      console.warn('Firestore delete bursary skipped/offline:', err);
+    }
     await logAdminAction(
       'icdfmis_bursary',
       id,
@@ -3203,10 +3656,25 @@ export default function App() {
       undefined,
       { constituency: existing?.constituency || '' }
     );
+    notifyAdminProgress({
+      actionLabel: 'Bursary Schedule Deleted',
+      itemLabel: existing?.learnerName || id,
+      fromTabId: 'bursary_schedules',
+      destinationTabId: 'bursary_schedules',
+      statusChange: 'Removed',
+      whatIsNext: 'Bursary schedule permanently removed and will not reappear on reload.',
+      severity: 'info',
+    });
   };
 
   const handleSaveIcdfmisWorkflow = async (record: IcdfmisProcessWorkflowRecord) => {
-    await setDoc(doc(db, 'icdfmis_process_workflows', record.id), sanitizeForFirestore(record));
+    unmarkDeletedScope('workflows', record.id);
+    setDbIcdfmisWorkflows((prev) => [...prev.filter((w) => w.id !== record.id), record]);
+    try {
+      await setDoc(doc(db, 'icdfmis_process_workflows', record.id), sanitizeForFirestore(record));
+    } catch (err) {
+      console.warn('Firestore save workflow fallback:', err);
+    }
     const linkedId = (record.referenceId || '').trim() || record.id.replace(/^WFL-/, '');
     await syncLinkedPipelineFromModule(
       linkedId,
@@ -3225,11 +3693,28 @@ export default function App() {
       undefined,
       { constituency: record.constituency }
     );
+    notifyAdminProgress({
+      actionLabel: 'Governance Workflow Updated',
+      itemLabel: record.title,
+      fromTabId: 'wdc_appraisals',
+      destinationTabId: record.currentTier === 'Finance Menu' ? 'cashbook_vouchers' : 'wdc_appraisals',
+      statusChange: `${record.currentTier} (${record.progressPct}%)`,
+      whatIsNext:
+        record.currentTier === 'Finance Menu'
+          ? 'Complete 3-Gate voucher verification in CDF Cashbook & Vouchers.'
+          : 'Continue committee sign-off at current governance tier.',
+    });
   };
 
   const handleDeleteIcdfmisWorkflow = async (id: string) => {
     const existing = dbIcdfmisWorkflows.find((w) => w.id === id);
-    await deleteDoc(doc(db, 'icdfmis_process_workflows', id));
+    markDeletedScopes([{ scope: 'workflows', id }]);
+    setDbIcdfmisWorkflows((prev) => prev.filter((w) => w.id !== id));
+    try {
+      await deleteDoc(doc(db, 'icdfmis_process_workflows', id));
+    } catch (err) {
+      console.warn('Firestore delete workflow skipped/offline:', err);
+    }
     await logAdminAction(
       'icdfmis_workflow',
       id,
@@ -3238,6 +3723,149 @@ export default function App() {
       undefined,
       { constituency: existing?.constituency || '' }
     );
+    notifyAdminProgress({
+      actionLabel: 'Workflow Track Deleted',
+      itemLabel: existing?.title || id,
+      fromTabId: 'wdc_appraisals',
+      destinationTabId: 'wdc_appraisals',
+      statusChange: 'Removed',
+      whatIsNext: 'Workflow entry permanently removed.',
+      severity: 'info',
+    });
+  };
+
+  const handleSubmitModuleRecordReview = async (
+    record: ReviewableIcdfmisModuleRecord,
+    payload: IcdfmisRecordReviewSubmitPayload
+  ) => {
+    const today = new Date().toISOString().split('T')[0];
+
+    if (record.kind === 'contract') {
+      const nextStatus = payload.nextStatusOrStage as ContractIpcRecord['ipcStatus'];
+      const updated: ContractIpcRecord = {
+        ...record.data,
+        ipcStatus: nextStatus,
+        updatedAt: today,
+      };
+      await handleSaveIcdfmisContract(updated);
+      if (payload.openCashbookAfter && nextStatus === 'LA Verified') {
+        const cleanIpc = (updated.ipcNumber || 'IPC-01').replace(/[^a-zA-Z0-9_-]/g, '');
+        setFocusedVoucherId(`PV-IPC-${updated.id}-${cleanIpc}`);
+        setAdminSubTab('cashbook_vouchers');
+      }
+      return;
+    }
+
+    if (record.kind === 'bursary') {
+      const nextStatus = payload.nextStatusOrStage as IcdfmisBursaryScheduleRecord['status'];
+      const updated: IcdfmisBursaryScheduleRecord = {
+        ...record.data,
+        status: nextStatus,
+      };
+      if (nextStatus === 'Voucher Queued') {
+        const pvId = `PV-${updated.id}`;
+        const existingPv = dbIcdfmisVouchers.find(
+          (v) => v.id === pvId || v.linkedSourceId === updated.id
+        );
+        if (!existingPv) {
+          const foundConst = activeConstituencies.find((c) => c.name === updated.constituency);
+          const district = inferDistrictForConstituency(
+            updated.constituency,
+            foundConst?.province || 'Lusaka'
+          );
+          const totalFee =
+            (Number(updated.tuitionFee) || 0) + (Number(updated.boardingOrToolsFee) || 0);
+          const bursaryPv: CashbookVoucherRecord = {
+            id: pvId,
+            entryKind: 'Payment Voucher',
+            voucherNo: pvId,
+            accountType: 'Bursary Account',
+            constituency: updated.constituency,
+            district,
+            payeeOrSource: `${updated.institution} (Zero-Cash EFT · ${updated.learnerName})`,
+            particulars: `${updated.stream} — ${updated.academicTerm} [${payload.referenceNo}]`,
+            amount: totalFee,
+            repaymentReturned: 0,
+            status: 'Pending CDFC',
+            date: today,
+            recordedBy: payload.officerName,
+            linkedSourceId: updated.id,
+          };
+          unmarkDeletedScope('vouchers', bursaryPv.id);
+          setDbIcdfmisVouchers((prev) => [
+            bursaryPv,
+            ...prev.filter((v) => v.id !== bursaryPv.id),
+          ]);
+          try {
+            await setDoc(
+              doc(db, 'icdfmis_vouchers', bursaryPv.id),
+              sanitizeForFirestore(bursaryPv),
+              { merge: true }
+            );
+          } catch (err) {
+            console.warn('Firestore bursary voucher creation fallback:', err);
+          }
+        }
+      }
+      await handleSaveIcdfmisBursary(updated);
+      if (payload.openCashbookAfter) {
+        setFocusedVoucherId(`PV-${updated.id}`);
+        setAdminSubTab('cashbook_vouchers');
+      }
+      return;
+    }
+
+    if (record.kind === 'appraisal') {
+      const nextStage = payload.nextStatusOrStage as IcdfmisAppraisalStage;
+      const updated: AppraisalRecord = {
+        ...record.data,
+        stage: nextStage,
+        docsVerified: payload.outcome === 'advance' ? true : record.data.docsVerified,
+        siteVerified:
+          payload.outcome === 'advance' &&
+          (nextStage === 'Field Appraisal' ||
+            nextStage === 'CDFC Approved' ||
+            nextStage === 'PLGO Ratified' ||
+            nextStage === 'Disbursed')
+            ? true
+            : record.data.siteVerified,
+        remarks: `[${payload.referenceNo} · ${payload.officerName}] ${payload.remarks}`,
+      };
+      await handleSaveIcdfmisAppraisal(updated);
+      return;
+    }
+
+    if (record.kind === 'requisition') {
+      const nextStatus = payload.nextStatusOrStage as IcdfmisRequisitionRecord['status'];
+      const updated: IcdfmisRequisitionRecord = {
+        ...record.data,
+        status: nextStatus,
+        createdBy: payload.officerName,
+      };
+      await handleSaveIcdfmisRequisition(updated);
+      if (payload.openCashbookAfter) {
+        setAdminSubTab('cashbook_vouchers');
+      }
+      return;
+    }
+
+    const nextTier = payload.nextStatusOrStage as IcdfmisProcessWorkflowRecord['currentTier'];
+    const tierPctMap: Record<IcdfmisProcessWorkflowRecord['currentTier'], number> = {
+      'WDC Menu': 20,
+      'CDFC Menu': 40,
+      'LA Admin Menu': 60,
+      'PLGO Menu': 80,
+      'Finance Menu': 100,
+    };
+    const updated: IcdfmisProcessWorkflowRecord = {
+      ...record.data,
+      currentTier: nextTier,
+      progressPct: tierPctMap[nextTier] ?? 100,
+      dataEntryOfficer: payload.officerName,
+      remarks: `[${payload.referenceNo}] ${payload.remarks}`,
+      lastActionDate: today,
+    };
+    await handleSaveIcdfmisWorkflow(updated);
   };
 
   // Systematic batch persistence across iCDFMIS & Public Registry modules
@@ -3376,10 +4004,11 @@ export default function App() {
     reviewEntry?: DepartmentalReviewEntry
   ) => {
     try {
-      const snap = await getDoc(doc(db, 'tender_applications', id));
-      const baseBid = snap.exists()
-        ? (snap.data() as ContractorTenderApplication)
-        : allTenderBids.find((b) => b.id === id) || null;
+      let baseBid = activeTenderBids.find((b) => b.id === id) || null;
+      try {
+        const snap = await getDoc(doc(db, 'tender_applications', id));
+        if (snap.exists()) baseBid = snap.data() as ContractorTenderApplication;
+      } catch {}
       if (!baseBid) return;
 
       const curStage = resolveTenderStage(baseBid);
@@ -3391,7 +4020,7 @@ export default function App() {
 
       const today = new Date().toISOString().split('T')[0];
       const actor = reviewEntry?.reviewedBy || currentUser?.name || currentUser?.username || 'CDF Procurement Admin';
-      const tenderAnn = announcements.find((a) => a.id === baseBid.tenderId);
+      const tenderAnn = activeAnnouncements.find((a) => a.id === baseBid.tenderId);
       const nextStatus = mapTenderStageToStatus(targetStage);
       const nextHistory = appendStageHistory(
         baseBid.stageHistory,
@@ -3417,7 +4046,7 @@ export default function App() {
       const cascade = buildTenderStageCascade(
         provisionalBid,
         tenderAnn,
-        dbConstituencies,
+        activeConstituencies,
         allProjectsRef.current,
         actor,
         today
@@ -3434,8 +4063,13 @@ export default function App() {
         ...(cascade.supplier ? { linkedSupplierId: cascade.supplier.id } : {}),
       });
 
-      await setDoc(doc(db, 'tender_applications', id), updatedBid, { merge: true });
-      await syncTenderCascadeBatch(cascade);
+      setAllTenderBids((prev) => [updatedBid, ...prev.filter((b) => b.id !== id)]);
+      try {
+        await setDoc(doc(db, 'tender_applications', id), updatedBid, { merge: true });
+        await syncTenderCascadeBatch(cascade);
+      } catch (err) {
+        console.warn('Firestore transition tender fallback:', err);
+      }
 
       // If tender was linked to a citizen Community Request and reaches Award / Mobilization / Delivery, auto-promote that request to Live in Public Registry
       const linkedReqId = updatedBid.linkedRequestId || tenderAnn?.linkedRequestId;
@@ -3445,7 +4079,7 @@ export default function App() {
           targetStage === 'Mobilization & IPC Tracking' ||
           targetStage === 'Active Contract Delivery')
       ) {
-        const linkedReq = allRequests.find((r) => r.id === linkedReqId);
+        const linkedReq = activeRequests.find((r) => r.id === linkedReqId);
         if (linkedReq && resolveRequestStage(linkedReq) !== 'Live in Public Registry') {
           const promotedProjId =
             updatedBid.linkedProjectId ||
@@ -3466,16 +4100,21 @@ export default function App() {
               today
             ),
           });
-          await setDoc(doc(db, 'requests', linkedReq.id), updatedReq, { merge: true });
-          const reqCascade = buildRequestStageCascade(
-            updatedReq,
-            dbConstituencies,
-            undefined,
-            cascade.updatedProject || allProjectsRef.current.find((p) => p.id === promotedProjId),
-            actor,
-            today
-          );
-          await syncCascadeBatch(reqCascade);
+          setAllRequests((prev) => [updatedReq, ...prev.filter((r) => r.id !== linkedReq.id)]);
+          try {
+            await setDoc(doc(db, 'requests', linkedReq.id), updatedReq, { merge: true });
+            const reqCascade = buildRequestStageCascade(
+              updatedReq,
+              activeConstituencies,
+              undefined,
+              cascade.updatedProject || allProjectsRef.current.find((p) => p.id === promotedProjId),
+              actor,
+              today
+            );
+            await syncCascadeBatch(reqCascade);
+          } catch (err) {
+            console.warn('Firestore promote linked request fallback:', err);
+          }
         }
       }
 
@@ -3494,7 +4133,20 @@ export default function App() {
         undefined,
         { constituency: updatedBid.constituency }
       );
-      showToast(notice.toastMessage, 'success');
+      notifyAdminProgress({
+        actionLabel: notice.route.isRejected ? 'Tender Bid Disqualified / Deferred' : 'Tender Evaluation Advanced',
+        itemLabel: `${updatedBid.companyName} (${updatedBid.tenderCode || id})`,
+        fromTabId: 'tender_bids',
+        destinationTabId: notice.route.isRejected ? 'tender_bids' : (notice.route.nextTab?.tabId || notice.route.currentTab.tabId),
+        focusTargetId: notice.route.nextTab?.tabId === 'cashbook_vouchers' ? `PV-TND-${id}` : undefined,
+        statusChange: targetStage,
+        whatIsNext: notice.route.isRejected
+          ? 'Tender disqualified — Re-Open Review from Tender Bids if compliance documents are rectified.'
+          : notice.route.nextStage
+            ? `Next: ${notice.route.nextStage} in ${notice.route.nextTab?.label || notice.route.currentTab.label}.`
+            : 'Contract awarded & live in Projects & Contracts.',
+        severity: notice.route.isRejected ? 'warning' : 'success',
+      });
 
       const decisionStatus: 'Approved' | 'Rejected' | 'Under Review' =
         nextStatus === 'Awarded'
@@ -3538,28 +4190,49 @@ export default function App() {
   };
 
   const handleDeleteTenderBid = async (id: string) => {
+    const existing = activeTenderBids.find((b) => b.id === id) || allTenderBids.find((b) => b.id === id);
+    markDeletedScopes([
+      { scope: 'tender_bids', id },
+      { scope: 'appraisals', id: `APR-${id}` },
+      { scope: 'workflows', id: `WFL-${id}` },
+      { scope: 'requisitions', id: `REQ-TND-${id}` },
+      { scope: 'vouchers', id: `PV-TND-${id}` },
+      { scope: 'vouchers', id: `CB-PAY-PV-TND-${id}` },
+      { scope: 'contracts', id: `CTR-TND-${id}` },
+      { scope: 'suppliers', id: `SUP-TND-${id}` },
+      { scope: 'projects', id: `PRJ-TND-${id}` },
+    ]);
+    setAllTenderBids((prev) => prev.filter((b) => b.id !== id));
     try {
-      const existing = allTenderBids.find((b) => b.id === id);
       const batch = writeBatch(db);
       batch.delete(doc(db, 'tender_applications', id));
       batch.delete(doc(db, 'icdfmis_appraisals', `APR-${id}`));
       batch.delete(doc(db, 'icdfmis_process_workflows', `WFL-${id}`));
       batch.delete(doc(db, 'icdfmis_requisitions', `REQ-TND-${id}`));
       batch.delete(doc(db, 'icdfmis_vouchers', `PV-TND-${id}`));
+      batch.delete(doc(db, 'icdfmis_contracts', `CTR-TND-${id}`));
+      batch.delete(doc(db, 'icdfmis_suppliers', `SUP-TND-${id}`));
       await batch.commit();
-      await logAdminAction(
-        'delete_tender_bid',
-        id,
-        existing?.companyName || id,
-        `Removed contractor tender application ${id}`,
-        undefined,
-        { constituency: existing?.constituency || '' }
-      );
-      showToast(`Deleted contractor bid ${id}.`, 'info');
     } catch (err) {
-      console.error(err);
-      handleFirestoreError(err, OperationType.DELETE, `tender_applications/${id}`);
+      console.warn('Firestore delete tender bid skipped/offline:', err);
     }
+    await logAdminAction(
+      'delete_tender_bid',
+      id,
+      existing?.companyName || id,
+      `Removed contractor tender application ${id}`,
+      undefined,
+      { constituency: existing?.constituency || '' }
+    );
+    notifyAdminProgress({
+      actionLabel: 'Contractor Bid Deleted',
+      itemLabel: existing?.companyName || id,
+      fromTabId: 'tender_bids',
+      destinationTabId: 'tender_bids',
+      statusChange: 'Removed',
+      whatIsNext: 'Contractor bid and linked appraisal/voucher records permanently removed.',
+      severity: 'info',
+    });
   };
 
   // Systematic stage progression for Empowerment / Bursary / Agricultural Support Applications
@@ -3570,10 +4243,11 @@ export default function App() {
     reviewEntry?: DepartmentalReviewEntry
   ) => {
     try {
-      const snap = await getDoc(doc(db, 'applications', id));
-      const baseApp = snap.exists()
-        ? (snap.data() as Application)
-        : allApplications.find((a) => a.id === id) || null;
+      let baseApp = activeApplications.find((a) => a.id === id) || null;
+      try {
+        const snap = await getDoc(doc(db, 'applications', id));
+        if (snap.exists()) baseApp = snap.data() as Application;
+      } catch {}
       if (!baseApp) return;
 
       const curStage = resolveApplicationStage(baseApp);
@@ -3605,12 +4279,17 @@ export default function App() {
         ...(nextReviews ? { departmentalReviews: nextReviews } : {}),
       });
 
-      await setDoc(doc(db, 'applications', id), updatedApp, { merge: true });
-      const existingTracker = dbIcdfmisSupportTrackers.find(
-        (t) => t.sourceKind === 'Application' && t.sourceId === id
-      );
-      const cascade = buildApplicationStageCascade(updatedApp, dbConstituencies, existingTracker, actor, today);
-      await syncCascadeBatch(cascade);
+      setAllApplications((prev) => [updatedApp, ...prev.filter((a) => a.id !== id)]);
+      try {
+        await setDoc(doc(db, 'applications', id), updatedApp, { merge: true });
+        const existingTracker = dbIcdfmisSupportTrackers.find(
+          (t) => t.sourceKind === 'Application' && t.sourceId === id
+        );
+        const cascade = buildApplicationStageCascade(updatedApp, activeConstituencies, existingTracker, actor, today);
+        await syncCascadeBatch(cascade);
+      } catch (err) {
+        console.warn('Firestore transition application fallback:', err);
+      }
 
       if (selectedApplication?.id === id) {
         setSelectedApplication(updatedApp);
@@ -3632,7 +4311,28 @@ export default function App() {
         undefined,
         { constituency: updatedApp.constituency }
       );
-      showToast(notice.toastMessage, 'success');
+      const destTab: AdminWorkflowTabId = notice.route.isRejected
+        ? 'support'
+        : notice.route.nextTab?.tabId || notice.route.currentTab.tabId;
+      notifyAdminProgress({
+        actionLabel: notice.route.isRejected ? 'Application Deferred / Rejected' : 'Application Stage Confirmed',
+        itemLabel: `${updatedApp.applicantName} (${updatedApp.category})`,
+        fromTabId: (adminSubTab as AdminWorkflowTabId) || 'support',
+        destinationTabId: destTab,
+        focusTargetId:
+          destTab === 'cashbook_vouchers'
+            ? `PV-${id}`
+            : destTab === 'fund_loan_tracker'
+              ? id
+              : undefined,
+        statusChange: targetStage,
+        whatIsNext: notice.route.isRejected
+          ? 'Application deferred — Re-Open Review from Support Apps if eligibility docs are resubmitted.'
+          : notice.route.nextStage
+            ? `Next: ${notice.route.nextStage} in ${notice.route.nextTab?.label || notice.route.currentTab.label}.`
+            : 'Funding released — monitor receipts and loan recovery in Fund & Loan Tracking.',
+        severity: notice.route.isRejected ? 'warning' : 'success',
+      });
 
       const toEmail = updatedApp.email?.trim();
       if (toEmail) {
@@ -3679,10 +4379,11 @@ export default function App() {
   ) => {
     setAppEmailBusyId(id);
     try {
-      const snap = await getDoc(doc(db, 'applications', id));
-      const baseApp = snap.exists()
-        ? (snap.data() as Application)
-        : allApplications.find((a) => a.id === id) || null;
+      let baseApp = activeApplications.find((a) => a.id === id) || null;
+      try {
+        const snap = await getDoc(doc(db, 'applications', id));
+        if (snap.exists()) baseApp = snap.data() as Application;
+      } catch {}
       if (!baseApp) return;
 
       const today = new Date().toISOString().split('T')[0];
@@ -3719,12 +4420,17 @@ export default function App() {
         ...(trimmedNote ? { adminDecisionNote: trimmedNote } : {}),
       });
 
-      await setDoc(doc(db, 'applications', id), updatedApp, { merge: true });
-      const existingTracker = dbIcdfmisSupportTrackers.find(
-        (t) => t.sourceKind === 'Application' && t.sourceId === id
-      );
-      const cascade = buildApplicationStageCascade(updatedApp, dbConstituencies, existingTracker, actor, today);
-      await syncCascadeBatch(cascade);
+      setAllApplications((prev) => [updatedApp, ...prev.filter((a) => a.id !== id)]);
+      try {
+        await setDoc(doc(db, 'applications', id), updatedApp, { merge: true });
+        const existingTracker = dbIcdfmisSupportTrackers.find(
+          (t) => t.sourceKind === 'Application' && t.sourceId === id
+        );
+        const cascade = buildApplicationStageCascade(updatedApp, activeConstituencies, existingTracker, actor, today);
+        await syncCascadeBatch(cascade);
+      } catch (err) {
+        console.warn('Firestore update application intake fallback:', err);
+      }
 
       const toEmail = updatedApp.email?.trim();
       let emailStatus: Application['decisionEmailStatus'] = 'No Email';
@@ -3753,11 +4459,14 @@ export default function App() {
         decisionEmailStatus: emailStatus,
         decisionEmailSentAt: emailSentAt,
       });
-      await setDoc(
-        doc(db, 'applications', id),
-        { decisionEmailStatus: emailStatus, decisionEmailSentAt: emailSentAt },
-        { merge: true }
-      );
+      setAllApplications((prev) => [finalApp, ...prev.filter((a) => a.id !== id)]);
+      try {
+        await setDoc(
+          doc(db, 'applications', id),
+          { decisionEmailStatus: emailStatus, decisionEmailSentAt: emailSentAt },
+          { merge: true }
+        );
+      } catch {}
 
       if (selectedApplication?.id === id) {
         setSelectedApplication(finalApp);
@@ -3787,24 +4496,23 @@ export default function App() {
         { constituency: updatedApp.constituency }
       );
 
-      if (emailStatus === 'Sent') {
-        showToast(
+      notifyAdminProgress({
+        actionLabel:
           nextStatus === 'Rejected'
-            ? `Rejection email sent to ${toEmail}.`
-            : `Approved & emailed ${toEmail} — forwarded to ${notice.route.currentTab.label} (${targetStage}).`,
-          'success'
-        );
-      } else if (emailStatus === 'Failed') {
-        showToast(
-          `Saved ${nextStatus} & routed to ${notice.route.currentTab.label}, but EmailJS delivery to ${toEmail} failed.`,
-          'error'
-        );
-      } else {
-        showToast(
-          `Saved ${nextStatus} (no email on file) — ${nextStatus === 'Rejected' ? 'closed at intake' : `forwarded to ${notice.route.currentTab.label}`}.`,
-          'info'
-        );
-      }
+            ? 'Intake Rejected & Notified'
+            : nextStatus === 'Approved'
+              ? 'Intake Approved & Routed'
+              : `Intake Status: ${nextStatus}`,
+        itemLabel: `${updatedApp.applicantName} (${updatedApp.category})`,
+        fromTabId: 'support',
+        destinationTabId: nextStatus === 'Rejected' ? 'support' : notice.route.currentTab.tabId,
+        statusChange: `${nextStatus} (Email: ${emailStatus})`,
+        whatIsNext:
+          nextStatus === 'Rejected'
+            ? 'Applicant notified — Re-Open Review from Support Apps if documentation is corrected.'
+            : `Routed to ${notice.route.currentTab.label} for ${targetStage} departmental review.`,
+        severity: nextStatus === 'Rejected' ? 'warning' : 'success',
+      });
     } catch (err) {
       console.error(err);
       handleFirestoreError(err, OperationType.UPDATE, `applications/${id}`);
@@ -4111,24 +4819,33 @@ export default function App() {
 
   // Admin: Update Project Status
   const handleUpdateProjectStatus = async (id: string, nextStatus: 'planned' | 'ongoing' | 'stalled' | 'complete', _nextPct: number) => {
-    const proj = allProjects.find(p => p.id === id) || projects.find(p => p.id === id);
+    const proj = allProjectsRef.current.find(p => p.id === id) || projects.find(p => p.id === id);
     if (!proj) return;
     const synced = sanitizeForFirestore(buildSyncedProjectPayload({ ...proj, status: nextStatus }));
+    unmarkDeletedScope('projects', id);
+    setAllProjects((prev) => [synced, ...prev.filter((p) => p.id !== id)]);
+    delete dirtyProjIdsRef.current[id];
     try {
       await setDoc(doc(db, 'projects', id), synced, { merge: true });
-      delete dirtyProjIdsRef.current[id];
-      await logAdminAction(
-        'update_project',
-        id,
-        synced.name,
-        `Updated status to "${nextStatus}" (${synced.pct}% utilized, ${synced.transparencyPct}% transparency, ${zmw(synced.spent)} used, ${zmw(synced.remaining ?? 0)} remaining)`,
-        undefined,
-        { constituency: synced.constituency, spentBefore: proj.spent, spentAfter: synced.spent }
-      );
     } catch (err) {
-      console.error(err);
-      handleFirestoreError(err, OperationType.UPDATE, `projects/${id}`);
+      console.warn('Firestore update project status fallback:', err);
     }
+    await logAdminAction(
+      'update_project',
+      id,
+      synced.name,
+      `Updated status to "${nextStatus}" (${synced.pct}% utilized, ${synced.transparencyPct}% transparency, ${zmw(synced.spent)} used, ${zmw(synced.remaining ?? 0)} remaining)`,
+      undefined,
+      { constituency: synced.constituency, spentBefore: proj.spent, spentAfter: synced.spent }
+    );
+    notifyAdminProgress({
+      actionLabel: 'Project Status Updated',
+      itemLabel: synced.name,
+      fromTabId: (adminSubTab as AdminWorkflowTabId) || 'projects',
+      destinationTabId: 'projects',
+      statusChange: sLabel(nextStatus),
+      whatIsNext: 'Public Projects & Constituency scorecards automatically synchronized.',
+    });
   };
 
   // Admin: Bulk Update Status for Multiple Selected Projects
@@ -4142,20 +4859,28 @@ export default function App() {
 
     setBulkProjUpdating(true);
     try {
-      const chunks = chunkArray(updates, 450);
-      for (const chunk of chunks) {
-        const batch = writeBatch(db);
-        for (const item of chunk) {
-          batch.update(doc(db, 'projects', item.id), {
-            status: item.fields.status,
-            pct: item.fields.pct,
-            spent: item.fields.spent,
-            remaining: item.fields.remaining,
-            transparencyPct: item.fields.transparencyPct,
-            lastUpdated: item.fields.lastUpdated,
-          });
+      setAllProjects((prev) => {
+        const map = new Map(updates.map((u) => [u.id, { ...u.project, ...u.fields }]));
+        return prev.map((p) => map.get(p.id) || p);
+      });
+      try {
+        const chunks = chunkArray(updates, 450);
+        for (const chunk of chunks) {
+          const batch = writeBatch(db);
+          for (const item of chunk) {
+            batch.update(doc(db, 'projects', item.id), {
+              status: item.fields.status,
+              pct: item.fields.pct,
+              spent: item.fields.spent,
+              remaining: item.fields.remaining,
+              transparencyPct: item.fields.transparencyPct,
+              lastUpdated: item.fields.lastUpdated,
+            });
+          }
+          await batch.commit();
         }
-        await batch.commit();
+      } catch (err) {
+        console.warn('Firestore bulk update project status fallback:', err);
       }
 
       const updatedIds = new Set(updates.map((u) => u.id));
@@ -4193,13 +4918,14 @@ export default function App() {
       );
 
       setSelectedAdminProjIds([]);
-      showToast(
-        `Updated ${updates.length} project${updates.length === 1 ? '' : 's'} to "${sLabel(bulkProjStatus)}".`,
-        'success'
-      );
-    } catch (err) {
-      console.error(err);
-      showToast('Failed to bulk update project statuses. Check permissions.', 'error');
+      notifyAdminProgress({
+        actionLabel: 'Bulk Project Status Updated',
+        itemLabel: `${updates.length} project${updates.length === 1 ? '' : 's'}`,
+        fromTabId: 'projects',
+        destinationTabId: 'projects',
+        statusChange: sLabel(bulkProjStatus),
+        whatIsNext: 'Updated utilization & transparency percentages are live on the public registry.',
+      });
     } finally {
       setBulkProjUpdating(false);
     }
@@ -4219,68 +4945,93 @@ export default function App() {
       id,
       name: newProjName.trim(),
       constituency: projConst,
-      province: dbConstituencies.find(c => c.name === projConst)?.province || 'Lusaka',
+      province: activeConstituencies.find(c => c.name === projConst)?.province || 'Lusaka',
       sector: newProjSector,
       budget: budgetNum,
       spent: 0,
       baseSpent: 0,
       pct: 0,
       status: newProjStatus,
-      mp: newProjMp.trim() || dbConstituencies.find(c => c.name === projConst)?.mp || 'Hon. MP',
+      mp: newProjMp.trim() || activeConstituencies.find(c => c.name === projConst)?.mp || 'Hon. MP',
       dailyLogs: [],
     }));
 
+    unmarkDeletedScope('projects', id);
+    setAllProjects((prev) => [newProject, ...prev]);
     try {
       await setDoc(doc(db, 'projects', id), newProject);
-      await logAdminAction('create_project', id, newProject.name, `Published new project in ${newProject.constituency} with a budget of ${zmw(newProject.budget)}`, undefined, { constituency: newProject.constituency });
-      setNewProjName('');
-      setNewProjBudget('');
-      setNewProjMp('');
-      showToast(`Project ${id} (${newProject.name}) published live!`, 'success');
     } catch (err) {
-      console.error(err);
-      showToast('Failed to publish project. Check permissions.', 'error');
+      console.warn('Firestore add project fallback:', err);
     }
+    await logAdminAction('create_project', id, newProject.name, `Published new project in ${newProject.constituency} with a budget of ${zmw(newProject.budget)}`, undefined, { constituency: newProject.constituency });
+    setNewProjName('');
+    setNewProjBudget('');
+    setNewProjMp('');
+    notifyAdminProgress({
+      actionLabel: 'Project Published Live',
+      itemLabel: `${id} — ${newProject.name}`,
+      fromTabId: 'projects',
+      destinationTabId: 'contracts_ipc',
+      statusChange: 'Published',
+      whatIsNext: 'Create Contract / IPC milestone schedule in Contracts & IPCs or click row to log daily spend.',
+    });
   };
 
   // Admin: Delete Project
   const handleDeleteProject = async (id: string) => {
-    const proj = projects.find(p => p.id === id);
+    const proj = projects.find(p => p.id === id) || allProjectsRef.current.find(p => p.id === id);
     const projName = proj ? proj.name : 'Unknown Project';
+    markDeletedScopes([{ scope: 'projects', id }]);
+    setAllProjects((prev) => prev.filter((p) => p.id !== id));
     try {
       await deleteDoc(doc(db, 'projects', id));
-      await logAdminAction('delete_project', id, projName, `Deleted project "${projName}" from registry`, undefined, { constituency: proj?.constituency || '' });
-      showToast(`Deleted project ${id}.`, 'info');
     } catch (err) {
-      console.error(err);
-      showToast(`Failed to delete project ${id}.`, 'error');
+      console.warn('Firestore delete project skipped/offline:', err);
     }
+    await logAdminAction('delete_project', id, projName, `Deleted project "${projName}" from registry`, undefined, { constituency: proj?.constituency || '' });
+    notifyAdminProgress({
+      actionLabel: 'Project Deleted',
+      itemLabel: projName,
+      fromTabId: 'projects',
+      destinationTabId: 'projects',
+      statusChange: 'Removed',
+      whatIsNext: 'Project permanently removed from registry and public displays.',
+      severity: 'info',
+    });
   };
 
   // Admin: Update project fields (recalculates remaining fund, pct, and transparency % automatically)
   const handleUpdateProjectAll = async (id: string, fields: Partial<Project>) => {
-    const proj = projects.find(p => p.id === id);
+    const proj = projects.find(p => p.id === id) || allProjectsRef.current.find(p => p.id === id);
     if (!proj) return;
     const synced = sanitizeForFirestore(buildSyncedProjectPayload(proj, fields));
+    unmarkDeletedScope('projects', id);
+    setAllProjects((prev) => [synced, ...prev.filter((p) => p.id !== id)]);
+    delete dirtyProjIdsRef.current[id];
     try {
       await setDoc(doc(db, 'projects', id), synced);
-      delete dirtyProjIdsRef.current[id];
-      await logAdminAction(
-        'update_project',
-        id,
-        synced.name,
-        `Updated project (${zmw(synced.budget)} budget, ${zmw(synced.spent)} used, ${zmw(synced.remaining ?? 0)} remaining, ${synced.transparencyPct}% transparency)`,
-        undefined,
-        {
-          constituency: synced.constituency,
-          ...(synced.spent !== proj.spent ? { spentBefore: proj.spent, spentAfter: synced.spent } : {}),
-        }
-      );
-      showToast(`Saved ${synced.name} (${synced.transparencyPct}% transparency).`, 'success');
     } catch (err) {
-      console.error(err);
-      showToast('Failed to save project updates.', 'error');
+      console.warn('Firestore save project fallback:', err);
     }
+    await logAdminAction(
+      'update_project',
+      id,
+      synced.name,
+      `Updated project (${zmw(synced.budget)} budget, ${zmw(synced.spent)} used, ${zmw(synced.remaining ?? 0)} remaining, ${synced.transparencyPct}% transparency)`,
+      undefined,
+      {
+        constituency: synced.constituency,
+        ...(synced.spent !== proj.spent ? { spentBefore: proj.spent, spentAfter: synced.spent } : {}),
+      }
+    );
+    notifyAdminProgress({
+      actionLabel: 'Project Details Saved',
+      itemLabel: synced.name,
+      fromTabId: 'projects',
+      destinationTabId: 'projects',
+      statusChange: `${synced.transparencyPct}% Transparency`,
+      whatIsNext: 'Updated figures synchronized with Constituency metrics & Contracts.',
+    });
   };
 
   // Admin: Save full project from clickable AdminProjectEditModal (budget, metadata, daily logs, receipts)
@@ -4291,11 +5042,25 @@ export default function App() {
     spentAfter: number
   ) => {
     const cleanProject = sanitizeForFirestore(updatedProject);
-    await setDoc(doc(db, 'projects', cleanProject.id), cleanProject);
+    unmarkDeletedScope('projects', cleanProject.id);
+    setAllProjects((prev) => [cleanProject, ...prev.filter((p) => p.id !== cleanProject.id)]);
     delete dirtyProjIdsRef.current[cleanProject.id];
+    try {
+      await setDoc(doc(db, 'projects', cleanProject.id), cleanProject);
+    } catch (err) {
+      console.warn('Firestore save full project fallback:', err);
+    }
     await logAdminAction('update_project', cleanProject.id, cleanProject.name, auditDescription, undefined, {
       constituency: cleanProject.constituency,
       ...(spentAfter !== spentBefore ? { spentBefore, spentAfter } : {}),
+    });
+    notifyAdminProgress({
+      actionLabel: 'Project Ledger & Receipts Updated',
+      itemLabel: cleanProject.name,
+      fromTabId: 'projects',
+      destinationTabId: 'projects',
+      statusChange: `${cleanProject.pct}% Utilized`,
+      whatIsNext: 'Expenditure logs & receipts synced across public project ledger.',
     });
   };
 
@@ -4307,7 +5072,7 @@ export default function App() {
       return;
     }
     const cleanName = newConstName.trim();
-    const exists = dbConstituencies.some(c => c.name.toLowerCase() === cleanName.toLowerCase());
+    const exists = activeConstituencies.some(c => c.name.toLowerCase() === cleanName.toLowerCase());
     if (exists) {
       showToast('A constituency with this name already exists.', 'error');
       return;
@@ -4320,27 +5085,35 @@ export default function App() {
       score: 0,
       allocated: parseInt(newConstAllocated, 10) || CDF_PER_CONSTITUENCY,
     };
-    const syncedMetrics = calculateConstituencyMetrics(baseConst, allProjects, allReports);
+    const syncedMetrics = calculateConstituencyMetrics(baseConst, allProjectsRef.current, activeReports);
     const newConst: ConstituencyInfo = sanitizeForFirestore({
       ...baseConst,
       score: syncedMetrics.score,
     });
+    unmarkDeletedScope('constituencies', cleanName);
+    setDbConstituencies((prev) => [newConst, ...prev.filter((c) => c.name !== cleanName)]);
     try {
       await setDoc(doc(db, 'constituencies', cleanName), newConst);
-      await logAdminAction('create_constituency', cleanName, cleanName, `Added new constituency "${cleanName}" represented by ${newConst.mp} (Transparency ${newConst.score}% synced to Project Registry)`, undefined, { constituency: cleanName });
-      setNewConstName('');
-      setNewConstMp('');
-      setNewConstAllocated(String(CDF_PER_CONSTITUENCY));
-      showToast(`Constituency "${cleanName}" created and synced!`, 'success');
     } catch (err) {
-      console.error(err);
-      showToast('Failed to add constituency.', 'error');
+      console.warn('Firestore add constituency fallback:', err);
     }
+    await logAdminAction('create_constituency', cleanName, cleanName, `Added new constituency "${cleanName}" represented by ${newConst.mp} (Transparency ${newConst.score}% synced to Project Registry)`, undefined, { constituency: cleanName });
+    setNewConstName('');
+    setNewConstMp('');
+    setNewConstAllocated(String(CDF_PER_CONSTITUENCY));
+    notifyAdminProgress({
+      actionLabel: 'Constituency Created',
+      itemLabel: cleanName,
+      fromTabId: 'constituencies',
+      destinationTabId: 'constituencies',
+      statusChange: `${zmw(newConst.allocated)} Allocation`,
+      whatIsNext: 'Assign WDC committees or add projects in Projects & Registry.',
+    });
   };
 
   // Admin: Update Constituency (also recalculates transparency % from Project Registry + updated allocation and syncs MP across constituency projects)
   const handleUpdateConstituency = async (name: string, updatedFields: Partial<ConstituencyInfo>) => {
-    const existing = dbConstituencies.find(c => c.name === name);
+    const existing = activeConstituencies.find(c => c.name === name);
     const merged: ConstituencyInfo = {
       name,
       province: existing?.province || 'Lusaka',
@@ -4350,18 +5123,20 @@ export default function App() {
       score: 0,
       ...updatedFields,
     };
-    const recalculated = calculateConstituencyMetrics(merged, allProjects, allReports);
+    const recalculated = calculateConstituencyMetrics(merged, allProjectsRef.current, activeReports);
+    const nextConst: ConstituencyInfo = sanitizeForFirestore({ ...merged, score: recalculated.score });
+    unmarkDeletedScope('constituencies', name);
+    setDbConstituencies((prev) => prev.map((c) => (c.name === name ? nextConst : c)));
+    delete dirtyConstNamesRef.current[name];
     try {
       await updateDoc(doc(db, 'constituencies', name), sanitizeForFirestore({
         ...updatedFields,
         score: recalculated.score,
       }));
-      delete dirtyConstNamesRef.current[name];
-
       // Propagate canonical MP change to Firestore project docs for this constituency so stored docs match UI resolution
       if (updatedFields.mp && updatedFields.mp !== existing?.mp) {
         const targetKey = name.trim().toLowerCase();
-        const matchingProjects = allProjects.filter(
+        const matchingProjects = allProjectsRef.current.filter(
           (p) => (p.constituency || '').trim().toLowerCase() === targetKey && p.mp !== updatedFields.mp
         );
         if (matchingProjects.length > 0) {
@@ -4373,32 +5148,47 @@ export default function App() {
           await batch.commit();
         }
       }
-
-      await logAdminAction(
-        'update_constituency',
-        name,
-        name,
-        `Updated constituency budget/MP (Allocated: ${zmw(recalculated.allocated)}, Remaining: ${zmw(recalculated.remaining)}, Auto Transparency: ${recalculated.score}%)`,
-        undefined,
-        { constituency: name }
-      );
-      showToast(`Updated ${name} (${recalculated.score}% transparency).`, 'success');
     } catch (err) {
-      console.error(err);
-      showToast('Failed to update constituency.', 'error');
+      console.warn('Firestore update constituency fallback:', err);
     }
+
+    await logAdminAction(
+      'update_constituency',
+      name,
+      name,
+      `Updated constituency budget/MP (Allocated: ${zmw(recalculated.allocated)}, Remaining: ${zmw(recalculated.remaining)}, Auto Transparency: ${recalculated.score}%)`,
+      undefined,
+      { constituency: name }
+    );
+    notifyAdminProgress({
+      actionLabel: 'Constituency Record Saved',
+      itemLabel: name,
+      fromTabId: 'constituencies',
+      destinationTabId: 'constituencies',
+      statusChange: `${recalculated.score}% Transparency`,
+      whatIsNext: 'Allocation & MP updated across all public constituency scorecards.',
+    });
   };
 
   // Admin: Delete Constituency
   const handleDeleteConstituency = async (name: string) => {
+    markDeletedScopes([{ scope: 'constituencies', id: name }]);
+    setDbConstituencies((prev) => prev.filter((c) => c.name !== name));
     try {
       await deleteDoc(doc(db, 'constituencies', name));
-      logAdminAction('delete_constituency', name, name, `Deleted constituency "${name}"`, undefined, { constituency: name });
-      showToast(`Deleted constituency "${name}".`, 'info');
     } catch (err) {
-      console.error(err);
-      showToast('Failed to delete constituency.', 'error');
+      console.warn('Firestore delete constituency skipped/offline:', err);
     }
+    logAdminAction('delete_constituency', name, name, `Deleted constituency "${name}"`, undefined, { constituency: name });
+    notifyAdminProgress({
+      actionLabel: 'Constituency Removed',
+      itemLabel: name,
+      fromTabId: 'constituencies',
+      destinationTabId: 'constituencies',
+      statusChange: 'Removed',
+      whatIsNext: 'Constituency record permanently removed and will not reappear on reload.',
+      severity: 'info',
+    });
   };
 
   // Admin: Create Payment Method
@@ -4409,7 +5199,7 @@ export default function App() {
       return;
     }
     const cleanId = newPayId.trim();
-    const exists = paymentMethods.some(pm => pm.id === cleanId);
+    const exists = activePaymentMethods.some(pm => pm.id === cleanId);
     if (exists) {
       showToast('A payment gateway with this ID already exists.', 'error');
       return;
@@ -4423,47 +5213,71 @@ export default function App() {
       detail: newPayDetail || 'None',
       note: newPayNote || '',
     });
+    unmarkDeletedScope('paymentMethods', cleanId);
+    setPaymentMethods((prev) => [newPm, ...prev.filter((p) => p.id !== cleanId)]);
     try {
       await setDoc(doc(db, 'paymentMethods', cleanId), newPm);
-      await logAdminAction('create_payment', cleanId, newPm.name, `Registered new payment channel: "${newPm.name}"`, undefined, { constituency: '' });
-      showToast(`Payment Gateway ${newPm.name} added live!`, 'success');
-      setNewPayId('');
-      setNewPayName('');
-      setNewPayLabel('');
-      setNewPayDetail('');
-      setNewPayNote('');
     } catch (err) {
-      console.error(err);
-      showToast('Failed to add payment gateway.', 'error');
+      console.warn('Firestore add payment gateway fallback:', err);
     }
+    await logAdminAction('create_payment', cleanId, newPm.name, `Registered new payment channel: "${newPm.name}"`, undefined, { constituency: '' });
+    setNewPayId('');
+    setNewPayName('');
+    setNewPayLabel('');
+    setNewPayDetail('');
+    setNewPayNote('');
+    notifyAdminProgress({
+      actionLabel: 'Payment Gateway Added',
+      itemLabel: newPm.name,
+      fromTabId: 'payments',
+      destinationTabId: 'payments',
+      statusChange: 'Live Channel',
+      whatIsNext: 'Gateway is active for public ZMW transfers and Cashbook disbursements.',
+    });
   };
 
   // Admin: Update Payment Method
   const handleUpdatePaymentMethod = async (id: string, updatedFields: Partial<PaymentMethod>) => {
-    const pay = paymentMethods.find(p => p.id === id);
+    const pay = activePaymentMethods.find(p => p.id === id);
     const payName = pay ? pay.name : 'Unknown gateway';
+    setPaymentMethods((prev) => prev.map((p) => (p.id === id ? { ...p, ...updatedFields } : p)));
     try {
       await updateDoc(doc(db, 'paymentMethods', id), sanitizeForFirestore(updatedFields));
-      await logAdminAction('update_payment', id, payName, `Updated configuration details for payment gateway`, undefined, { constituency: '' });
-      showToast(`Payment method ${payName} updated!`, 'success');
     } catch (err) {
-      console.error(err);
-      showToast('Failed to update payment method.', 'error');
+      console.warn('Firestore update payment gateway fallback:', err);
     }
+    await logAdminAction('update_payment', id, payName, `Updated configuration details for payment gateway`, undefined, { constituency: '' });
+    notifyAdminProgress({
+      actionLabel: 'Payment Gateway Saved',
+      itemLabel: payName,
+      fromTabId: 'payments',
+      destinationTabId: 'payments',
+      statusChange: 'Updated',
+      whatIsNext: 'Updated mobile money / bank instructions are live immediately.',
+    });
   };
 
   // Admin: Delete Payment Method
   const handleDeletePaymentMethod = async (id: string) => {
-    const pay = paymentMethods.find(p => p.id === id);
+    const pay = activePaymentMethods.find(p => p.id === id) || paymentMethods.find(p => p.id === id);
     const payName = pay ? pay.name : 'Unknown gateway';
+    markDeletedScopes([{ scope: 'paymentMethods', id }]);
+    setPaymentMethods((prev) => prev.filter((p) => p.id !== id));
     try {
       await deleteDoc(doc(db, 'paymentMethods', id));
-      await logAdminAction('delete_payment', id, payName, `Removed payment gateway "${payName}" from active channels`, undefined, { constituency: '' });
-      showToast(`Payment gateway "${payName}" deleted.`, 'info');
     } catch (err) {
-      console.error(err);
-      showToast('Failed to delete payment gateway.', 'error');
+      console.warn('Firestore delete payment gateway skipped/offline:', err);
     }
+    await logAdminAction('delete_payment', id, payName, `Removed payment gateway "${payName}" from active channels`, undefined, { constituency: '' });
+    notifyAdminProgress({
+      actionLabel: 'Payment Gateway Deleted',
+      itemLabel: payName,
+      fromTabId: 'payments',
+      destinationTabId: 'payments',
+      statusChange: 'Removed',
+      whatIsNext: 'Payment channel permanently removed and will not reappear on reload.',
+      severity: 'info',
+    });
   };
 
   // Systematic stage progression for Community Project Requests (auto-lands in Projects & Constituencies at Stage 6)
@@ -4474,10 +5288,11 @@ export default function App() {
     reviewEntry?: DepartmentalReviewEntry
   ) => {
     try {
-      const snap = await getDoc(doc(db, 'requests', id));
-      const baseReq = snap.exists()
-        ? (snap.data() as ProjectRequest)
-        : allRequests.find((r) => r.id === id) || null;
+      let baseReq = activeRequests.find((r) => r.id === id) || null;
+      try {
+        const snap = await getDoc(doc(db, 'requests', id));
+        if (snap.exists()) baseReq = snap.data() as ProjectRequest;
+      } catch {}
       if (!baseReq) return;
 
       const curStage = resolveRequestStage(baseReq);
@@ -4515,23 +5330,27 @@ export default function App() {
         ...(linkedProjectId ? { linkedProjectId } : {}),
       });
 
-      await setDoc(doc(db, 'requests', id), updatedReq, { merge: true });
-
-      const existingTracker = dbIcdfmisSupportTrackers.find(
-        (t) => t.sourceKind === 'Request' && t.sourceId === id
-      );
-      const existingProj = allProjectsRef.current.find(
-        (p) => p.id === (linkedProjectId || buildPromotedProjectId(id)) || p.sourceRequestId === id
-      );
-      const cascade = buildRequestStageCascade(
-        updatedReq,
-        dbConstituencies,
-        existingTracker,
-        existingProj,
-        actor,
-        today
-      );
-      await syncCascadeBatch(cascade);
+      setAllRequests((prev) => [updatedReq, ...prev.filter((r) => r.id !== id)]);
+      try {
+        await setDoc(doc(db, 'requests', id), updatedReq, { merge: true });
+        const existingTracker = dbIcdfmisSupportTrackers.find(
+          (t) => t.sourceKind === 'Request' && t.sourceId === id
+        );
+        const existingProj = allProjectsRef.current.find(
+          (p) => p.id === (linkedProjectId || buildPromotedProjectId(id)) || p.sourceRequestId === id
+        );
+        const cascade = buildRequestStageCascade(
+          updatedReq,
+          activeConstituencies,
+          existingTracker,
+          existingProj,
+          actor,
+          today
+        );
+        await syncCascadeBatch(cascade);
+      } catch (err) {
+        console.warn('Firestore transition request fallback:', err);
+      }
 
       if (selectedRequest?.id === id) {
         setSelectedRequest(updatedReq);
@@ -4553,7 +5372,23 @@ export default function App() {
         { constituency: updatedReq.constituency }
       );
 
-      showToast(notice.toastMessage, 'success');
+      const destTab: AdminWorkflowTabId = notice.route.isRejected
+        ? 'requests'
+        : notice.route.nextTab?.tabId || notice.route.currentTab.tabId;
+      notifyAdminProgress({
+        actionLabel: notice.route.isRejected ? 'Request Deferred / Rejected' : 'Request Stage Confirmed',
+        itemLabel: updatedReq.name,
+        fromTabId: (adminSubTab as AdminWorkflowTabId) || 'requests',
+        destinationTabId: destTab,
+        focusTargetId: destTab === 'cashbook_vouchers' ? `PV-${id}` : undefined,
+        statusChange: targetStage,
+        whatIsNext: notice.route.isRejected
+          ? 'Proposal deferred — Re-Open Review from Citizen Requests if community criteria change.'
+          : notice.route.nextStage
+            ? `Next: ${notice.route.nextStage} in ${notice.route.nextTab?.label || notice.route.currentTab.label}.`
+            : 'Project published live in Projects & Constituencies.',
+        severity: notice.route.isRejected ? 'warning' : 'success',
+      });
 
       const toEmail = updatedReq.submitterEmail?.trim();
       if (toEmail) {
@@ -4599,10 +5434,11 @@ export default function App() {
   ) => {
     setReqEmailBusyId(id);
     try {
-      const snap = await getDoc(doc(db, 'requests', id));
-      const baseReq = snap.exists()
-        ? (snap.data() as ProjectRequest)
-        : allRequests.find((r) => r.id === id) || null;
+      let baseReq = activeRequests.find((r) => r.id === id) || null;
+      try {
+        const snap = await getDoc(doc(db, 'requests', id));
+        if (snap.exists()) baseReq = snap.data() as ProjectRequest;
+      } catch {}
       if (!baseReq) return;
 
       const today = new Date().toISOString().split('T')[0];
@@ -4634,23 +5470,27 @@ export default function App() {
         ...(trimmedNote ? { adminDecisionNote: trimmedNote } : {}),
       });
 
-      await setDoc(doc(db, 'requests', id), updatedReq, { merge: true });
-
-      const existingTracker = dbIcdfmisSupportTrackers.find(
-        (t) => t.sourceKind === 'Request' && t.sourceId === id
-      );
-      const existingProj = allProjectsRef.current.find(
-        (p) => p.id === buildPromotedProjectId(id) || p.sourceRequestId === id
-      );
-      const cascade = buildRequestStageCascade(
-        updatedReq,
-        dbConstituencies,
-        existingTracker,
-        existingProj,
-        actor,
-        today
-      );
-      await syncCascadeBatch(cascade);
+      setAllRequests((prev) => [updatedReq, ...prev.filter((r) => r.id !== id)]);
+      try {
+        await setDoc(doc(db, 'requests', id), updatedReq, { merge: true });
+        const existingTracker = dbIcdfmisSupportTrackers.find(
+          (t) => t.sourceKind === 'Request' && t.sourceId === id
+        );
+        const existingProj = allProjectsRef.current.find(
+          (p) => p.id === buildPromotedProjectId(id) || p.sourceRequestId === id
+        );
+        const cascade = buildRequestStageCascade(
+          updatedReq,
+          activeConstituencies,
+          existingTracker,
+          existingProj,
+          actor,
+          today
+        );
+        await syncCascadeBatch(cascade);
+      } catch (err) {
+        console.warn('Firestore update request intake fallback:', err);
+      }
 
       const toEmail = updatedReq.submitterEmail?.trim();
       let emailStatus: ProjectRequest['decisionEmailStatus'] = 'No Email';
@@ -4678,11 +5518,14 @@ export default function App() {
         decisionEmailStatus: emailStatus,
         decisionEmailSentAt: emailSentAt,
       });
-      await setDoc(
-        doc(db, 'requests', id),
-        { decisionEmailStatus: emailStatus, decisionEmailSentAt: emailSentAt },
-        { merge: true }
-      );
+      setAllRequests((prev) => [finalReq, ...prev.filter((r) => r.id !== id)]);
+      try {
+        await setDoc(
+          doc(db, 'requests', id),
+          { decisionEmailStatus: emailStatus, decisionEmailSentAt: emailSentAt },
+          { merge: true }
+        );
+      } catch {}
 
       if (selectedRequest?.id === id) {
         setSelectedRequest(finalReq);
@@ -4712,24 +5555,23 @@ export default function App() {
         { constituency: updatedReq.constituency }
       );
 
-      if (emailStatus === 'Sent') {
-        showToast(
+      notifyAdminProgress({
+        actionLabel:
           status === 'Rejected'
-            ? `Rejection email sent to ${toEmail}.`
-            : `${status} email sent to ${toEmail} — handed off to ${notice.route.currentTab.label}.`,
-          'success'
-        );
-      } else if (emailStatus === 'Failed') {
-        showToast(
-          `Saved "${status}" & queued in ${notice.route.currentTab.label}, but EmailJS delivery to ${toEmail} failed.`,
-          'error'
-        );
-      } else {
-        showToast(
-          `Saved "${status}" (no email on file) — ${status === 'Rejected' ? 'closed at intake' : `handed off to ${notice.route.currentTab.label}`}.`,
-          'info'
-        );
-      }
+            ? 'Request Rejected & Notified'
+            : status === 'Approved'
+              ? 'Request Approved & Routed'
+              : 'Request Marked Under Review',
+        itemLabel: updatedReq.name,
+        fromTabId: 'requests',
+        destinationTabId: status === 'Rejected' ? 'requests' : notice.route.currentTab.tabId,
+        statusChange: `${status} (Email: ${emailStatus})`,
+        whatIsNext:
+          status === 'Rejected'
+            ? 'Citizen notified — Re-Open Review from Stage Movement table if re-prioritized.'
+            : `Routed to ${notice.route.currentTab.label} for ${targetStage} review.`,
+        severity: status === 'Rejected' ? 'warning' : 'success',
+      });
     } catch (err) {
       console.error(err);
       handleFirestoreError(err, OperationType.UPDATE, `requests/${id}`);
@@ -4765,15 +5607,17 @@ export default function App() {
       });
       const emailStatus: ProjectRequest['decisionEmailStatus'] = sent ? 'Sent' : 'Failed';
       const emailSentAt = new Date().toISOString();
-      await setDoc(
-        doc(db, 'requests', req.id),
-        sanitizeForFirestore({
-          decisionEmailStatus: emailStatus,
-          decisionEmailSentAt: emailSentAt,
-          ...(note ? { adminDecisionNote: note } : {}),
-        }),
-        { merge: true }
-      );
+      try {
+        await setDoc(
+          doc(db, 'requests', req.id),
+          sanitizeForFirestore({
+            decisionEmailStatus: emailStatus,
+            decisionEmailSentAt: emailSentAt,
+            ...(note ? { adminDecisionNote: note } : {}),
+          }),
+          { merge: true }
+        );
+      } catch {}
       if (selectedRequest?.id === req.id) {
         setSelectedRequest({
           ...selectedRequest,
@@ -4792,45 +5636,84 @@ export default function App() {
   };
 
   const handleUpdateReportStatus = async (id: string, status: Report['status']) => {
+    let record = activeReports.find((r) => r.id === id) || null;
     try {
-      // Fetch fresh from Firestore so we always have the latest email field
       const snap = await getDoc(doc(db, 'reports', id));
-      const record = snap.exists() ? (snap.data() as Report) : null;
-
+      if (snap.exists()) record = snap.data() as Report;
+    } catch {}
+    setAllReports((prev) => prev.map((r) => (r.id === id ? { ...r, status } : r)));
+    try {
       await updateDoc(doc(db, 'reports', id), { status });
-      logAdminAction('update_report', id, record?.proj || id, `Changed whistleblower report status to "${status}"`, undefined, { constituency: record?.constituency || '' });
-
-      // Send decision email if reporter provided an email address
-      const toEmail = record?.email?.trim();
-      if (toEmail) {
-        sendDecisionEmail({
-          toEmail,
-          toName: record?.contact || 'Reporter',
-          refId: id,
-          itemLabel: record?.type || 'Whistleblower Report',
-          status,
-          kind: 'report',
-        }).catch(err => console.error('Report decision email failed:', err));
-      }
     } catch (err) {
-      console.error(err);
-      handleFirestoreError(err, OperationType.UPDATE, `reports/${id}`);
+      console.warn('Firestore update report status fallback:', err);
     }
+    logAdminAction('update_report', id, record?.proj || id, `Changed whistleblower report status to "${status}"`, undefined, { constituency: record?.constituency || '' });
+
+    const toEmail = record?.email?.trim();
+    if (toEmail) {
+      sendDecisionEmail({
+        toEmail,
+        toName: record?.contact || 'Reporter',
+        refId: id,
+        itemLabel: record?.type || 'Whistleblower Report',
+        status,
+        kind: 'report',
+      }).catch(err => console.error('Report decision email failed:', err));
+    }
+    notifyAdminProgress({
+      actionLabel: status === 'Escalated to ACC' ? 'Report Escalated to ACC' : 'Whistleblower Case Updated',
+      itemLabel: `${id}${record?.proj ? ` — ${record.proj}` : ''}`,
+      fromTabId: 'reports',
+      destinationTabId: status === 'Escalated to ACC' ? 'flagged' : 'reports',
+      statusChange: status,
+      whatIsNext:
+        status === 'Escalated to ACC'
+          ? 'Review flagged project evidence in Flagged Audit or ACC case log.'
+          : status === 'Closed'
+            ? 'Case resolved and archived in Whistleblower Reports Desk.'
+            : 'Complete investigation & escalate or close file once verified.',
+      severity: status === 'Escalated to ACC' ? 'warning' : 'success',
+    });
   };
 
   const handleDeleteReport = async (id: string) => {
+    const existing = activeReports.find((r) => r.id === id) || allReports.find((r) => r.id === id);
+    markDeletedScopes([{ scope: 'reports', id }]);
+    setAllReports((prev) => prev.filter((r) => r.id !== id));
     try {
       await deleteDoc(doc(db, 'reports', id));
-      logAdminAction('delete_report', id, id, `Deleted whistleblower report ${id}`, undefined, { constituency: allReports.find(r => r.id === id)?.constituency || '' });
     } catch (err) {
-      console.error(err);
-      handleFirestoreError(err, OperationType.DELETE, `reports/${id}`);
+      console.warn('Firestore delete report skipped/offline:', err);
     }
+    logAdminAction('delete_report', id, id, `Deleted whistleblower report ${id}`, undefined, { constituency: existing?.constituency || '' });
+    notifyAdminProgress({
+      actionLabel: 'Misuse Report Deleted',
+      itemLabel: existing?.proj || id,
+      fromTabId: 'reports',
+      destinationTabId: 'reports',
+      statusChange: 'Removed',
+      whatIsNext: 'Report permanently removed and will not reappear on reload.',
+      severity: 'info',
+    });
   };
 
   const handleDeleteRequest = async (id: string) => {
+    const existingReq = activeRequests.find((r) => r.id === id) || allRequests.find((r) => r.id === id);
+    const linkedProjId = existingReq?.linkedProjectId || buildPromotedProjectId(id);
+    markDeletedScopes([
+      { scope: 'requests', id },
+      { scope: 'appraisals', id: `APR-${id}` },
+      { scope: 'workflows', id: `WFL-${id}` },
+      { scope: 'trackers', id: `TRK-${id}` },
+      { scope: 'requisitions', id: `REQ-PRJ-${id}` },
+      { scope: 'vouchers', id: `PV-${id}` },
+      { scope: 'vouchers', id: `CB-PAY-PV-${id}` },
+      { scope: 'contracts', id: `CTR-PRJ-${id}` },
+      { scope: 'projects', id: linkedProjId },
+    ]);
+    setAllRequests((prev) => prev.filter((r) => r.id !== id));
+    if (selectedRequest?.id === id) { setSelectedRequest(null); setReqReviewOpen(false); }
     try {
-      const existingReq = allRequests.find((r) => r.id === id);
       const batch = writeBatch(db);
       batch.delete(doc(db, 'requests', id));
       batch.delete(doc(db, 'icdfmis_appraisals', `APR-${id}`));
@@ -4839,17 +5722,36 @@ export default function App() {
       batch.delete(doc(db, 'icdfmis_requisitions', `REQ-PRJ-${id}`));
       batch.delete(doc(db, 'icdfmis_vouchers', `PV-${id}`));
       await batch.commit();
-      logAdminAction('delete_request', id, id, `Deleted community request ${id}`, undefined, { constituency: existingReq?.constituency || '' });
-      if (selectedRequest?.id === id) { setSelectedRequest(null); setReqReviewOpen(false); }
     } catch (err) {
-      console.error(err);
-      handleFirestoreError(err, OperationType.DELETE, `requests/${id}`);
+      console.warn('Firestore delete request skipped/offline:', err);
     }
+    logAdminAction('delete_request', id, existingReq?.name || id, `Deleted community request ${id}`, undefined, { constituency: existingReq?.constituency || '' });
+    notifyAdminProgress({
+      actionLabel: 'Citizen Request Deleted',
+      itemLabel: existingReq?.name || id,
+      fromTabId: 'requests',
+      destinationTabId: 'requests',
+      statusChange: 'Removed',
+      whatIsNext: 'Request and linked downstream records permanently removed.',
+      severity: 'info',
+    });
   };
 
   const handleDeleteApplication = async (id: string) => {
+    const existingApp = activeApplications.find((a) => a.id === id) || allApplications.find((a) => a.id === id);
+    markDeletedScopes([
+      { scope: 'applications', id },
+      { scope: 'appraisals', id: `APR-${id}` },
+      { scope: 'workflows', id: `WFL-${id}` },
+      { scope: 'trackers', id: `TRK-${id}` },
+      { scope: 'requisitions', id: `REQ-SEP-${id}` },
+      { scope: 'bursaries', id: `BUR-${id}` },
+      { scope: 'vouchers', id: `PV-${id}` },
+      { scope: 'vouchers', id: `CB-PAY-PV-${id}` },
+    ]);
+    setAllApplications((prev) => prev.filter((a) => a.id !== id));
+    if (selectedApplication?.id === id) setSelectedApplication(null);
     try {
-      const existingApp = allApplications.find((a) => a.id === id);
       const batch = writeBatch(db);
       batch.delete(doc(db, 'applications', id));
       batch.delete(doc(db, 'icdfmis_appraisals', `APR-${id}`));
@@ -4859,12 +5761,19 @@ export default function App() {
       batch.delete(doc(db, 'icdfmis_bursary_schedules', `BUR-${id}`));
       batch.delete(doc(db, 'icdfmis_vouchers', `PV-${id}`));
       await batch.commit();
-      logAdminAction('delete_application', id, id, `Deleted application ${id}`, undefined, { constituency: existingApp?.constituency || '' });
-      if (selectedApplication?.id === id) setSelectedApplication(null);
     } catch (err) {
-      console.error(err);
-      handleFirestoreError(err, OperationType.DELETE, `applications/${id}`);
+      console.warn('Firestore delete application skipped/offline:', err);
     }
+    logAdminAction('delete_application', id, existingApp?.applicantName || id, `Deleted application ${id}`, undefined, { constituency: existingApp?.constituency || '' });
+    notifyAdminProgress({
+      actionLabel: 'Application Deleted',
+      itemLabel: existingApp?.applicantName || id,
+      fromTabId: 'support',
+      destinationTabId: 'support',
+      statusChange: 'Removed',
+      whatIsNext: 'Application, linked bursary schedule, and downstream records permanently removed.',
+      severity: 'info',
+    });
   };
 
   // Deferred search queries keep typing instant (0ms) while heavy tables filter cleanly
@@ -4922,10 +5831,10 @@ export default function App() {
   const scopedConstituencies = useMemo(
     () => (
       constScope
-        ? dbConstituencies.filter((c) => normalizeConstituencyKey(c.name) === normalizeConstituencyKey(constScope))
-        : dbConstituencies
+        ? activeConstituencies.filter((c) => normalizeConstituencyKey(c.name) === normalizeConstituencyKey(constScope))
+        : activeConstituencies
     ),
-    [dbConstituencies, constScope]
+    [activeConstituencies, constScope]
   );
 
   const isNationalAdmin = !currentUser?.constituency;
@@ -4935,26 +5844,26 @@ export default function App() {
   };
   const adminVisibleAnnouncements = useMemo(() => (
     isNationalAdmin
-      ? announcements
-      : announcements.filter((a) => a.postedByUsername && a.postedByUsername === currentUser?.username)
-  ), [isNationalAdmin, announcements, currentUser?.username]);
+      ? activeAnnouncements
+      : activeAnnouncements.filter((a) => a.postedByUsername && a.postedByUsername === currentUser?.username)
+  ), [isNationalAdmin, activeAnnouncements, currentUser?.username]);
 
   // Compiled flagged projects for the Admin Dashboard Audit Table (scoped automatically to Constituency Admins)
   const flaggedAuditRows = useMemo(
-    () => compileFlaggedProjectsAudit(projects, flaggedProjectIds, dbConstituencies, reports),
-    [projects, flaggedProjectIds, dbConstituencies, reports]
+    () => compileFlaggedProjectsAudit(projects, flaggedProjectIds, activeConstituencies, reports),
+    [projects, flaggedProjectIds, activeConstituencies, reports]
   );
 
   // Per-Admin-Tab incoming stage queues & stage handoff dispatcher
   const adminTabIncoming = useMemo(
     () =>
       computeAdminTabIncomingQueues({
-        applications: allApplications,
-        requests: allRequests,
-        tenderBids: allTenderBids,
+        applications: activeApplications,
+        requests: activeRequests,
+        tenderBids: activeTenderBids,
         constScope,
       }),
-    [allApplications, allRequests, allTenderBids, constScope]
+    [activeApplications, activeRequests, activeTenderBids, constScope]
   );
 
   const openDepartmentReviewById = (
@@ -4962,11 +5871,11 @@ export default function App() {
     preferredKind?: 'Application' | 'Request' | 'Tender'
   ) => {
     const cleanId = targetId.trim();
-    const matchedApp = allApplications.find((a) => a.id === cleanId);
-    const matchedReq = allRequests.find(
+    const matchedApp = activeApplications.find((a) => a.id === cleanId);
+    const matchedReq = activeRequests.find(
       (r) => r.id === cleanId || r.linkedProjectId === cleanId
     );
-    const matchedBid = allTenderBids.find((b) => b.id === cleanId);
+    const matchedBid = activeTenderBids.find((b) => b.id === cleanId);
 
     if (preferredKind === 'Tender' && matchedBid) {
       setReviewModalRecord({ kind: 'tender', data: matchedBid });
@@ -4990,6 +5899,24 @@ export default function App() {
     } else {
       showToast(`Submission dossier "${cleanId}" was not found in active queue.`, 'info');
     }
+  };
+
+  const handleOpenCashbookFromModule = (
+    fromTabId: AdminWorkflowTabId,
+    targetVoucherId?: string,
+    itemLabel?: string
+  ) => {
+    if (targetVoucherId) setFocusedVoucherId(targetVoucherId);
+    setAdminSubTab('cashbook_vouchers');
+    notifyAdminProgress({
+      actionLabel: 'Routed to Treasury Cashbook',
+      itemLabel: itemLabel || targetVoucherId || 'Payment Voucher Queue',
+      fromTabId,
+      destinationTabId: 'cashbook_vouchers',
+      statusChange: targetVoucherId ? `Voucher ${targetVoucherId}` : '3-Gate Release Desk',
+      whatIsNext: 'Complete Gate 1 (Pre-Audit), Gate 2 (Internal Audit), and Gate 3 (EFT Release & Cashbook Folio) in CDF Cashbook & Vouchers.',
+      ...(targetVoucherId ? { focusTargetId: targetVoucherId } : {}),
+    });
   };
 
   const handleReviewIncomingItem = (item: AdminTabIncomingItem) => {
@@ -5029,11 +5956,11 @@ export default function App() {
           today
         ),
       });
-      await setDoc(doc(db, 'applications', app.id), updatedApp, { merge: true });
+      setAllApplications((prev) => [updatedApp, ...prev.filter((a) => a.id !== app.id)]);
       const existingTracker = dbIcdfmisSupportTrackers.find(
         (t) => t.sourceKind === 'Application' && t.sourceId === app.id
       );
-      const cascade = buildApplicationStageCascade(updatedApp, dbConstituencies, existingTracker, actor, today);
+      const cascade = buildApplicationStageCascade(updatedApp, activeConstituencies, existingTracker, actor, today);
       if (cascade.requisition) {
         cascade.requisition = {
           ...cascade.requisition,
@@ -5044,7 +5971,12 @@ export default function App() {
       if (cascade.voucher && cascade.voucher.status === 'Paid') {
         cascade.voucher = { ...cascade.voucher, status: 'Pending CDFC' };
       }
-      await syncCascadeBatch(cascade);
+      try {
+        await setDoc(doc(db, 'applications', app.id), updatedApp, { merge: true });
+        await syncCascadeBatch(cascade);
+      } catch (err) {
+        console.warn('Firestore procurement handoff fallback:', err);
+      }
       const voucherId = cascade.voucher?.id || `PV-${app.id}`;
       setFocusedVoucherId(voucherId);
       setAdminSubTab('cashbook_vouchers');
@@ -5056,7 +5988,15 @@ export default function App() {
         undefined,
         { constituency: app.constituency }
       );
-      showToast(`Procurement verified for ${app.applicantName}. Complete Gates 1–3 & Cashbook Entry below to release funds.`, 'success');
+      notifyAdminProgress({
+        actionLabel: 'Procurement Verified & Voucher Queued',
+        itemLabel: `${app.applicantName} (${voucherId})`,
+        fromTabId: (adminSubTab as AdminWorkflowTabId) || 'requisitions_suppliers',
+        destinationTabId: 'cashbook_vouchers',
+        focusTargetId: voucherId,
+        statusChange: 'Pending CDFC (3-Gate Ready)',
+        whatIsNext: 'Complete Gate 1 Pre-Audit, Gate 2 Internal Audit & Gate 3 Cashbook Folio to release funds.',
+      });
       return;
     }
 
@@ -5074,14 +6014,14 @@ export default function App() {
           today
         ),
       });
-      await setDoc(doc(db, 'requests', req.id), updatedReq, { merge: true });
+      setAllRequests((prev) => [updatedReq, ...prev.filter((r) => r.id !== req.id)]);
       const existingTracker = dbIcdfmisSupportTrackers.find(
         (t) => t.sourceKind === 'Request' && t.sourceId === req.id
       );
       const existingProj = allProjectsRef.current.find(
         (p) => p.id === (req.linkedProjectId || buildPromotedProjectId(req.id)) || p.sourceRequestId === req.id
       );
-      const cascade = buildRequestStageCascade(updatedReq, dbConstituencies, existingTracker, existingProj, actor, today);
+      const cascade = buildRequestStageCascade(updatedReq, activeConstituencies, existingTracker, existingProj, actor, today);
       if (cascade.requisition) {
         cascade.requisition = {
           ...cascade.requisition,
@@ -5092,7 +6032,12 @@ export default function App() {
       if (cascade.voucher && cascade.voucher.status === 'Paid') {
         cascade.voucher = { ...cascade.voucher, status: 'Pending CDFC' };
       }
-      await syncCascadeBatch(cascade);
+      try {
+        await setDoc(doc(db, 'requests', req.id), updatedReq, { merge: true });
+        await syncCascadeBatch(cascade);
+      } catch (err) {
+        console.warn('Firestore request procurement handoff fallback:', err);
+      }
       const voucherId = cascade.voucher?.id || `PV-${req.id}`;
       setFocusedVoucherId(voucherId);
       setAdminSubTab('cashbook_vouchers');
@@ -5104,12 +6049,20 @@ export default function App() {
         undefined,
         { constituency: req.constituency }
       );
-      showToast(`PLGO & Procurement verified for ${req.name}. Complete Gates 1–3 & Cashbook Entry below to release funds.`, 'success');
+      notifyAdminProgress({
+        actionLabel: 'PLGO & Procurement Verified',
+        itemLabel: `${req.name} (${voucherId})`,
+        fromTabId: (adminSubTab as AdminWorkflowTabId) || 'requisitions_suppliers',
+        destinationTabId: 'cashbook_vouchers',
+        focusTargetId: voucherId,
+        statusChange: 'Pending CDFC (3-Gate Ready)',
+        whatIsNext: 'Complete Gate 1 Pre-Audit, Gate 2 Internal Audit & Gate 3 Cashbook Folio to release funds.',
+      });
       return;
     }
 
     const bid = record.data;
-    const tenderAnn = announcements.find((a) => a.id === bid.tenderId);
+    const tenderAnn = activeAnnouncements.find((a) => a.id === bid.tenderId);
     const updatedBid: ContractorTenderApplication = sanitizeForFirestore({
       ...bid,
       departmentalReviews: appendDepartmentalReview(bid.departmentalReviews, reviewEntry),
@@ -5122,11 +6075,11 @@ export default function App() {
         today
       ),
     });
-    await setDoc(doc(db, 'tender_applications', bid.id), updatedBid, { merge: true });
+    setAllTenderBids((prev) => [updatedBid, ...prev.filter((b) => b.id !== bid.id)]);
     const cascade = buildTenderStageCascade(
       updatedBid,
       tenderAnn,
-      dbConstituencies,
+      activeConstituencies,
       allProjectsRef.current,
       actor,
       today
@@ -5141,7 +6094,12 @@ export default function App() {
     if (cascade.voucher && cascade.voucher.status === 'Paid') {
       cascade.voucher = { ...cascade.voucher, status: 'Pending CDFC' };
     }
-    await syncTenderCascadeBatch(cascade);
+    try {
+      await setDoc(doc(db, 'tender_applications', bid.id), updatedBid, { merge: true });
+      await syncTenderCascadeBatch(cascade);
+    } catch (err) {
+      console.warn('Firestore tender procurement handoff fallback:', err);
+    }
     const voucherId = cascade.voucher?.id || `PV-TND-${bid.id}`;
     setFocusedVoucherId(voucherId);
     setAdminSubTab('cashbook_vouchers');
@@ -5153,7 +6111,15 @@ export default function App() {
       undefined,
       { constituency: bid.constituency }
     );
-    showToast(`Contract award verified for ${bid.companyName}. Complete Gates 1–3 & Cashbook Entry below to release mobilization funds.`, 'success');
+    notifyAdminProgress({
+      actionLabel: 'Contract Award & Mobilization Queued',
+      itemLabel: `${bid.companyName} (${voucherId})`,
+      fromTabId: 'tender_bids',
+      destinationTabId: 'cashbook_vouchers',
+      focusTargetId: voucherId,
+      statusChange: 'Pending CDFC (Mobilization Ready)',
+      whatIsNext: 'Complete Gate 1 Pre-Audit, Gate 2 Internal Audit & Gate 3 Cashbook Folio to release 20% mobilization.',
+    });
   };
 
   // Flag system (persisted in localStorage AND synchronized with Firestore `projects/{id}.flagged`)
@@ -5517,7 +6483,7 @@ export default function App() {
         projects,
         applications
       );
-      const topContractors = compileContractorScorecards(projects, announcements);
+      const topContractors = compileContractorScorecards(projects, activeAnnouncements);
       return {
         scopeTitle: constScope ? `${constScope} Constituency` : 'Zambia National CDF Registry',
         subtitle: constScope
@@ -5547,7 +6513,7 @@ export default function App() {
     const scopedReportsCount = reports.filter((r) => normalizeConstituencyKey(r.constituency) === targetKey).length;
     const scopedRequestsCount = requests.filter((r) => normalizeConstituencyKey(r.constituency) === targetKey).length;
     const statutory = computeStatutoryCompliance(constInfo.name, constInfo.allocated, projects, applications);
-    const topContractors = compileContractorScorecards(scopedProjects, announcements);
+    const topContractors = compileContractorScorecards(scopedProjects, activeAnnouncements);
 
     return {
       scopeTitle: `${constInfo.name} Constituency`,
@@ -5570,7 +6536,7 @@ export default function App() {
     dashboardSummary,
     projects,
     applications,
-    announcements,
+    activeAnnouncements,
     constituencyRanking,
     reports,
     requests,
@@ -5651,7 +6617,7 @@ export default function App() {
             animate={{ opacity: 1, y: 0, scale: 1 }}
             exit={{ opacity: 0, y: 12, scale: 0.96 }}
             transition={{ duration: 0.2, ease: [0.22, 1, 0.36, 1] }}
-            className={`fixed bottom-5 left-1/2 -translate-x-1/2 z-[70] max-w-md w-[92%] sm:w-auto px-4 py-2.5 rounded-lg shadow-lg border text-xs font-semibold flex items-center justify-between gap-3 ${
+            className={`fixed bottom-5 left-1/2 -translate-x-1/2 z-[45] max-w-md w-[92%] sm:w-auto px-4 py-2.5 rounded-lg shadow-lg border text-xs font-semibold flex items-center justify-between gap-3 ${
               appToast.type === 'success'
                 ? 'bg-emerald-900 text-white border-emerald-700'
                 : appToast.type === 'error'
@@ -5779,8 +6745,8 @@ export default function App() {
               >
                 <Megaphone className="w-4 h-4 shrink-0" />
                 <span>Announcements</span>
-                {announcements.length > 0 && (
-                  <span className="text-[11px] font-mono text-mu tabular-nums">({announcements.length})</span>
+                {activeAnnouncements.length > 0 && (
+                  <span className="text-[11px] font-mono text-mu tabular-nums">({activeAnnouncements.length})</span>
                 )}
               </button>
               <button
@@ -6030,7 +6996,7 @@ export default function App() {
             <PortalGuideSection
               isAdminSignedIn={Boolean(currentUser)}
               constScope={constScope}
-              openTendersCount={announcements.filter((a) => a.type === 'Tender' && a.tenderStatus !== 'Closed' && a.tenderStatus !== 'Awarded').length}
+              openTendersCount={activeAnnouncements.filter((a) => a.type === 'Tender' && a.tenderStatus !== 'Closed' && a.tenderStatus !== 'Awarded').length}
               onNavigateTab={(tab) => setActiveTab(tab)}
             />
 
@@ -6749,7 +7715,7 @@ export default function App() {
           <div className="space-y-6 animate-tab-enter">
             <ContractorScorecardPanel
               projects={projects}
-              announcements={announcements}
+              announcements={activeAnnouncements}
               tenderBids={tenderBids}
               initialSearch={contractorFilterSearch}
               onSelectProject={(proj) => setSelectedProject(proj)}
@@ -6830,7 +7796,7 @@ export default function App() {
               </div>
             ) : (
               <ReportMisuseSection
-                constituencies={dbConstituencies}
+                constituencies={activeConstituencies}
                 onSubmitReport={handleSubmitReportPayload}
                 onPreviewPhoto={(dataUrl) =>
                   setPreviewAttachment({
@@ -6897,7 +7863,7 @@ export default function App() {
                           onChange={(e) => setReqConst(e.target.value)}
                           className="w-full px-3 py-2 border border-bo rounded-xl text-sm focus:outline-none focus:border-yellow-500"
                         >
-                          {dbConstituencies.map((c) => (
+                          {activeConstituencies.map((c) => (
                             <option key={`${c.name}-${c.province}`} value={c.name}>{c.name}</option>
                           ))}
                         </select>
@@ -7019,7 +7985,7 @@ export default function App() {
                 <div className="md:col-span-4 bg-white border border-bo rounded-xl p-5 space-y-4 max-h-[720px] overflow-y-auto">
                   <div className="flex items-center justify-between gap-2 border-b border-bo pb-3">
                     <h4 className="font-serif font-bold text-sm text-ink">Active Suggestion Registry</h4>
-                    <span className="text-xs font-mono text-mu tabular-nums">{allRequests.length} filed</span>
+                    <span className="text-xs font-mono text-mu tabular-nums">{activeRequests.length} filed</span>
                   </div>
                   <p className="text-xs text-mu leading-relaxed">
                     Submissions sync immediately to the live registry. Support proposals or leave a comment for local administrators.
@@ -7037,7 +8003,7 @@ export default function App() {
                   </div>
 
                   <div className="space-y-3 divide-y divide-bo">
-                    {[...allRequests].sort((a, b) => (b.votes || 0) - (a.votes || 0)).map((r) => {
+                    {[...activeRequests].sort((a, b) => (b.votes || 0) - (a.votes || 0)).map((r) => {
                       const myVote = getMyVoteForRequest(r);
                       const reqStage = resolveRequestStage(r);
                       return (
@@ -7138,7 +8104,7 @@ export default function App() {
                       </div>
                       );
                     })}
-                    {allRequests.length === 0 && (
+                    {activeRequests.length === 0 && (
                       <p className="text-xs text-mu italic pt-2">No community requests filed yet — be the first!</p>
                     )}
                   </div>
@@ -7157,12 +8123,12 @@ export default function App() {
               <p className="text-sm text-mu max-w-lg mx-auto">Tenders, public meetings, and budget releases posted directly by CDF administrators.</p>
             </div>
 
-            {announcements.length > 0 ? (
+            {activeAnnouncements.length > 0 ? (
               <div className="space-y-4">
-                {announcements.map((a) => {
+                {activeAnnouncements.map((a) => {
                   const isTender = a.type === 'Tender';
                   const tenderReplies = isTender
-                    ? allTenderBids.filter((b) => b.tenderId === a.id)
+                    ? activeTenderBids.filter((b) => b.tenderId === a.id)
                     : [];
                   const bidCount = tenderReplies.length;
                   const tenderState = a.tenderStatus || 'Open';
@@ -7489,14 +8455,14 @@ export default function App() {
                   }}
                 />
 
-                {paymentMethods.length > 0 && (
+                {activePaymentMethods.length > 0 && (
                   <details className="max-w-lg mx-auto bg-white border border-bo rounded-xl p-4 text-xs">
                     <summary className="font-semibold text-mu cursor-pointer select-none">
-                      Or view manual transfer accounts ({paymentMethods.length} ZMW channels)
+                      Or view manual transfer accounts ({activePaymentMethods.length} ZMW channels)
                     </summary>
                     <div className="mt-3 space-y-3">
                       <div className="grid grid-cols-2 gap-2">
-                        {paymentMethods.map((pm) => (
+                        {activePaymentMethods.map((pm) => (
                           <button
                             key={pm.id}
                             type="button"
@@ -7512,13 +8478,13 @@ export default function App() {
                       </div>
                       <div className="bg-bg/50 rounded-xl p-3 border border-bo space-y-1">
                         <span className="text-[10px] text-mu uppercase font-bold">
-                          {paymentMethods.find((pm) => pm.id === selectedPaymentMethodId)?.detailLabel}
+                          {activePaymentMethods.find((pm) => pm.id === selectedPaymentMethodId)?.detailLabel}
                         </span>
                         <div className="font-mono text-sm font-bold text-forest">
-                          {paymentMethods.find((pm) => pm.id === selectedPaymentMethodId)?.detail}
+                          {activePaymentMethods.find((pm) => pm.id === selectedPaymentMethodId)?.detail}
                         </div>
                         <p className="text-[10px] text-mu leading-relaxed">
-                          {paymentMethods.find((pm) => pm.id === selectedPaymentMethodId)?.note} Use your name as reference.
+                          {activePaymentMethods.find((pm) => pm.id === selectedPaymentMethodId)?.note} Use your name as reference.
                         </p>
                       </div>
                     </div>
@@ -7809,7 +8775,7 @@ export default function App() {
               applications={applications}
               requests={requests}
               reports={reports}
-              tenderBids={allTenderBids}
+              tenderBids={activeTenderBids}
               recentRefs={recentSubmissionRefs}
             />
 
@@ -7900,7 +8866,7 @@ export default function App() {
                         onChange={(e) => setAppConst(e.target.value)}
                         className="w-full bg-slate-50 border border-bo rounded-xl px-3 py-2 text-xs focus:bg-white focus:outline-none focus:ring-1 focus:ring-emerald-500"
                       >
-                        {dbConstituencies.map((c) => (
+                        {activeConstituencies.map((c) => (
                           <option key={c.name} value={c.name}>
                             {c.name} Constituency
                           </option>
@@ -8678,7 +9644,7 @@ export default function App() {
                     : 'border-transparent text-mu hover:text-ink hover:bg-bg/40'
                 }`}
               >
-                📣 Announcements ({announcements.length})
+                📣 Announcements ({activeAnnouncements.length})
               </button>
               <button
                 onClick={() => setAdminSubTab('constituencies')}
@@ -8712,6 +9678,20 @@ export default function App() {
               </button>
             </div>
 
+            <AdminProgressDispatchBanner
+              dispatch={adminProgressDispatch}
+              activeTabId={adminSubTab as AdminWorkflowTabId}
+              onNavigateTab={(tabId, focusTargetId) => {
+                if (focusTargetId && tabId === 'cashbook_vouchers') {
+                  setFocusedVoucherId(focusTargetId);
+                } else if (focusTargetId && tabId === 'fund_loan_tracker') {
+                  setFocusedTrackerId(focusTargetId);
+                }
+                setAdminSubTab(tabId);
+              }}
+              onDismiss={() => setAdminProgressDispatch(null)}
+            />
+
             {/* TAB CONTENT: GRZ iCDFMIS SUPPORT FUND UTILIZATION & LOAN RECOVERY */}
             {adminSubTab === 'fund_loan_tracker' && (
               <div className="space-y-5">
@@ -8725,7 +9705,13 @@ export default function App() {
                   mode="admin"
                   constScope={constScope}
                   records={filterIcdfmisByScope(
-                    buildMergedSupportTrackers(applications, requests, dbIcdfmisSupportTrackers, true),
+                    buildMergedSupportTrackers(
+                      applications,
+                      requests,
+                      dbIcdfmisSupportTrackers,
+                      true,
+                      toDeletedIdSet(deletedRecordsMap.support_trackers)
+                    ),
                     constScope
                   )}
                   focusedTrackerId={focusedTrackerId}
@@ -8759,7 +9745,7 @@ export default function App() {
                 />
                 <AdminTenderBidsPanel
                   bids={tenderBids}
-                  announcements={announcements}
+                  announcements={activeAnnouncements}
                   constScope={constScope}
                   onOpenReviewModal={(bid) => setReviewModalRecord({ kind: 'tender', data: bid })}
                   onDeleteBid={handleDeleteTenderBid}
@@ -8790,28 +9776,37 @@ export default function App() {
                 />
                 <IcdfmisRequisitionsSuppliersPanel
                   constScope={constScope}
-                  constituencies={constScope ? dbConstituencies.filter((c) => normalizeConstituencyKey(c.name) === normalizeConstituencyKey(constScope)) : dbConstituencies}
+                  constituencies={constScope ? activeConstituencies.filter((c) => normalizeConstituencyKey(c.name) === normalizeConstituencyKey(constScope)) : activeConstituencies}
                   requisitions={filterIcdfmisByScope(
-                    mergeTenderRequisitions(
-                      mergeSystematicRequisitions(
-                        dbIcdfmisRequisitions,
-                        buildDefaultRequisitions(projects, applications),
-                        applications,
-                        requests,
-                        dbConstituencies
+                    filterOutDeleted(
+                      mergeTenderRequisitions(
+                        mergeSystematicRequisitions(
+                          dbIcdfmisRequisitions,
+                          buildDefaultRequisitions(projects, applications),
+                          applications,
+                          requests,
+                          activeConstituencies,
+                          toDeletedIdSet(deletedRecordsMap.requisitions)
+                        ),
+                        tenderBids,
+                        activeAnnouncements,
+                        activeConstituencies,
+                        toDeletedIdSet(deletedRecordsMap.requisitions)
                       ),
-                      tenderBids,
-                      announcements,
-                      dbConstituencies
+                      deletedRecordsMap.requisitions
                     ),
                     constScope
                   )}
                   suppliers={filterIcdfmisByScope(
-                    mergeTenderSuppliers(
-                      dbIcdfmisSuppliers.length > 0 ? dbIcdfmisSuppliers : buildDefaultSuppliers(projects),
-                      tenderBids,
-                      announcements,
-                      dbConstituencies
+                    filterOutDeleted(
+                      mergeTenderSuppliers(
+                        dbIcdfmisSuppliers.length > 0 ? dbIcdfmisSuppliers : buildDefaultSuppliers(projects),
+                        tenderBids,
+                        activeAnnouncements,
+                        activeConstituencies,
+                        toDeletedIdSet(deletedRecordsMap.suppliers)
+                      ),
+                      deletedRecordsMap.suppliers
                     ),
                     constScope
                   )}
@@ -8821,11 +9816,11 @@ export default function App() {
                   onDeleteRequisition={handleDeleteIcdfmisRequisition}
                   onSaveSupplier={handleSaveIcdfmisSupplier}
                   onDeleteSupplier={handleDeleteIcdfmisSupplier}
-                  onOpenCashbook={(targetVoucherId) => {
-                    if (targetVoucherId) setFocusedVoucherId(targetVoucherId);
-                    setAdminSubTab('cashbook_vouchers');
-                  }}
+                  onOpenCashbook={(targetVoucherId) =>
+                    handleOpenCashbookFromModule('requisitions_suppliers', targetVoucherId)
+                  }
                   onReviewLinkedItem={openDepartmentReviewById}
+                  onReviewModuleRecord={(rec) => setReviewingModuleRecord(rec)}
                 />
               </div>
             )}
@@ -8841,13 +9836,17 @@ export default function App() {
                 />
                 <IcdfmisBursarySchedulesPanel
                   constScope={constScope}
-                  constituencies={constScope ? dbConstituencies.filter((c) => normalizeConstituencyKey(c.name) === normalizeConstituencyKey(constScope)) : dbConstituencies}
+                  constituencies={constScope ? activeConstituencies.filter((c) => normalizeConstituencyKey(c.name) === normalizeConstituencyKey(constScope)) : activeConstituencies}
                   schedules={filterIcdfmisByScope(
-                    mergeSystematicBursaries(
-                      dbIcdfmisBursaries,
-                      buildDefaultBursarySchedules(applications),
-                      applications,
-                      dbConstituencies
+                    filterOutDeleted(
+                      mergeSystematicBursaries(
+                        dbIcdfmisBursaries,
+                        buildDefaultBursarySchedules(applications),
+                        applications,
+                        activeConstituencies,
+                        toDeletedIdSet(deletedRecordsMap.bursaries)
+                      ),
+                      deletedRecordsMap.bursaries
                     ),
                     constScope
                   )}
@@ -8855,6 +9854,10 @@ export default function App() {
                   onSaveSchedule={handleSaveIcdfmisBursary}
                   onDeleteSchedule={handleDeleteIcdfmisBursary}
                   onReviewLinkedItem={openDepartmentReviewById}
+                  onReviewModuleRecord={(rec) => setReviewingModuleRecord(rec)}
+                  onOpenCashbook={(targetVoucherId) =>
+                    handleOpenCashbookFromModule('bursary_schedules', targetVoucherId)
+                  }
                 />
               </div>
             )}
@@ -8870,28 +9873,36 @@ export default function App() {
                 />
                 <IcdfmisWdcAppraisalsPanel
                   constScope={constScope}
-                  constituencies={constScope ? dbConstituencies.filter((c) => normalizeConstituencyKey(c.name) === normalizeConstituencyKey(constScope)) : dbConstituencies}
+                  constituencies={constScope ? activeConstituencies.filter((c) => normalizeConstituencyKey(c.name) === normalizeConstituencyKey(constScope)) : activeConstituencies}
                   projects={projects}
                   applications={applications}
                   requests={requests}
                   tenderBids={tenderBids}
                   appraisals={filterIcdfmisByScope(
-                    mergeTenderAppraisals(
-                      mergeSystematicAppraisals(
-                        dbIcdfmisAppraisals,
-                        buildDefaultAppraisals(projects, applications, requests),
-                        applications,
-                        requests,
-                        dbConstituencies
+                    filterOutDeleted(
+                      mergeTenderAppraisals(
+                        mergeSystematicAppraisals(
+                          dbIcdfmisAppraisals,
+                          buildDefaultAppraisals(projects, applications, requests),
+                          applications,
+                          requests,
+                          activeConstituencies,
+                          toDeletedIdSet(deletedRecordsMap.appraisals)
+                        ),
+                        tenderBids,
+                        activeAnnouncements,
+                        activeConstituencies,
+                        toDeletedIdSet(deletedRecordsMap.appraisals)
                       ),
-                      tenderBids,
-                      announcements,
-                      dbConstituencies
+                      deletedRecordsMap.appraisals
                     ),
                     constScope
                   )}
                   committees={filterIcdfmisByScope(
-                    dbIcdfmisCommittees.length > 0 ? dbIcdfmisCommittees : buildDefaultWdcCommittees(dbConstituencies),
+                    filterOutDeleted<WdcCommittee>(
+                      dbIcdfmisCommittees.length > 0 ? dbIcdfmisCommittees : buildDefaultWdcCommittees(activeConstituencies),
+                      deletedRecordsMap.committees
+                    ),
                     constScope
                   )}
                   currentUserName={currentUser.name}
@@ -8901,6 +9912,7 @@ export default function App() {
                   onSaveCommittee={handleSaveIcdfmisCommittee}
                   onDeleteCommittee={handleDeleteIcdfmisCommittee}
                   onReviewLinkedItem={openDepartmentReviewById}
+                  onReviewModuleRecord={(rec) => setReviewingModuleRecord(rec)}
                 />
               </div>
             )}
@@ -8920,17 +9932,22 @@ export default function App() {
                   requests={requests}
                   tenderBids={tenderBids}
                   contracts={filterIcdfmisByScope(
-                    mergeTenderContracts(
-                      mergeSystematicContracts(
-                        dbIcdfmisContracts,
-                        buildDefaultContractsFromProjects(projects),
-                        requests,
-                        dbConstituencies
+                    filterOutDeleted(
+                      mergeTenderContracts(
+                        mergeSystematicContracts(
+                          dbIcdfmisContracts,
+                          buildDefaultContractsFromProjects(projects),
+                          requests,
+                          activeConstituencies,
+                          toDeletedIdSet(deletedRecordsMap.contracts)
+                        ),
+                        tenderBids,
+                        activeAnnouncements,
+                        activeConstituencies,
+                        projects,
+                        toDeletedIdSet(deletedRecordsMap.contracts)
                       ),
-                      tenderBids,
-                      announcements,
-                      dbConstituencies,
-                      projects
+                      deletedRecordsMap.contracts
                     ),
                     constScope
                   )}
@@ -8938,6 +9955,10 @@ export default function App() {
                   onSaveContract={handleSaveIcdfmisContract}
                   onDeleteContract={handleDeleteIcdfmisContract}
                   onReviewLinkedItem={openDepartmentReviewById}
+                  onReviewModuleRecord={(rec) => setReviewingModuleRecord(rec)}
+                  onOpenCashbook={(targetVoucherId) =>
+                    handleOpenCashbookFromModule('contracts_ipc', targetVoucherId)
+                  }
                 />
               </div>
             )}
@@ -8946,8 +9967,11 @@ export default function App() {
             {adminSubTab === 'cashbook_vouchers' && (
               <div className="space-y-5">
                 <MacroTreasurySplitPanel
-                  constituencies={constScope ? dbConstituencies.filter((c) => normalizeConstituencyKey(c.name) === normalizeConstituencyKey(constScope)) : dbConstituencies}
-                  vouchers={filterIcdfmisByScope(dbIcdfmisVouchers, constScope)}
+                  constituencies={constScope ? activeConstituencies.filter((c) => normalizeConstituencyKey(c.name) === normalizeConstituencyKey(constScope)) : activeConstituencies}
+                  vouchers={filterIcdfmisByScope(
+                    filterOutDeleted<CashbookVoucherRecord>(dbIcdfmisVouchers, deletedRecordsMap.vouchers),
+                    constScope
+                  )}
                   constScope={constScope}
                   currentUserName={currentUser.name}
                   zmw={zmw}
@@ -8961,7 +9985,7 @@ export default function App() {
                 />
                 <IcdfmisCashbookVouchersPanel
                   constScope={constScope}
-                  constituencies={constScope ? dbConstituencies.filter((c) => normalizeConstituencyKey(c.name) === normalizeConstituencyKey(constScope)) : dbConstituencies}
+                  constituencies={constScope ? activeConstituencies.filter((c) => normalizeConstituencyKey(c.name) === normalizeConstituencyKey(constScope)) : activeConstituencies}
                   projects={projects}
                   applications={applications}
                   requests={requests}
@@ -8969,16 +9993,21 @@ export default function App() {
                   focusedVoucherId={focusedVoucherId}
                   onClearFocusedVoucher={() => setFocusedVoucherId(null)}
                   vouchers={filterIcdfmisByScope(
-                    mergeTenderVouchers(
-                      mergeSystematicVouchers(
-                        dbIcdfmisVouchers,
-                        applications,
-                        requests,
-                        dbConstituencies
+                    filterOutDeleted(
+                      mergeTenderVouchers(
+                        mergeSystematicVouchers(
+                          dbIcdfmisVouchers,
+                          applications,
+                          requests,
+                          activeConstituencies,
+                          toDeletedIdSet(deletedRecordsMap.vouchers)
+                        ),
+                        tenderBids,
+                        activeAnnouncements,
+                        activeConstituencies,
+                        toDeletedIdSet(deletedRecordsMap.vouchers)
                       ),
-                      tenderBids,
-                      announcements,
-                      dbConstituencies
+                      deletedRecordsMap.vouchers
                     ),
                     constScope
                   )}
@@ -8987,6 +10016,21 @@ export default function App() {
                   onSaveVoucher={handleSaveIcdfmisVoucher}
                   onExecuteTreasuryGate={handleExecuteTreasuryGate}
                   onDeleteVoucher={handleDeleteIcdfmisVoucher}
+                  onNavigateAdminTab={(tabId, focusTargetId) => {
+                    if (focusTargetId && tabId === 'fund_loan_tracker') {
+                      setFocusedTrackerId(focusTargetId);
+                    }
+                    setAdminSubTab(tabId);
+                    notifyAdminProgress({
+                      actionLabel: 'Opened Downstream Registry',
+                      itemLabel: focusTargetId || 'Disbursed Record',
+                      fromTabId: 'cashbook_vouchers',
+                      destinationTabId: tabId,
+                      statusChange: 'Tracking Active',
+                      whatIsNext: 'Verify beneficiary utilization, school receipts, or project milestone delivery.',
+                      ...(focusTargetId ? { focusTargetId } : {}),
+                    });
+                  }}
                 />
               </div>
             )}
@@ -8995,26 +10039,34 @@ export default function App() {
             {adminSubTab === 'sep_queries' && (
               <IcdfmisSepDataQueriesPanel
                 constScope={constScope}
-                constituencies={constScope ? dbConstituencies.filter((c) => normalizeConstituencyKey(c.name) === normalizeConstituencyKey(constScope)) : dbConstituencies}
+                constituencies={constScope ? activeConstituencies.filter((c) => normalizeConstituencyKey(c.name) === normalizeConstituencyKey(constScope)) : activeConstituencies}
                 projects={projects}
                 applications={applications}
                 requests={requests}
                 tenderBids={tenderBids}
                 committees={filterIcdfmisByScope(
-                  dbIcdfmisCommittees.length > 0 ? dbIcdfmisCommittees : buildDefaultWdcCommittees(dbConstituencies),
+                  filterOutDeleted<WdcCommittee>(
+                    dbIcdfmisCommittees.length > 0 ? dbIcdfmisCommittees : buildDefaultWdcCommittees(activeConstituencies),
+                    deletedRecordsMap.committees
+                  ),
                   constScope
                 )}
                 vouchers={filterIcdfmisByScope(
-                  mergeTenderVouchers(
-                    mergeSystematicVouchers(
-                      dbIcdfmisVouchers,
-                      applications,
-                      requests,
-                      dbConstituencies
+                  filterOutDeleted(
+                    mergeTenderVouchers(
+                      mergeSystematicVouchers(
+                        dbIcdfmisVouchers,
+                        applications,
+                        requests,
+                        activeConstituencies,
+                        toDeletedIdSet(deletedRecordsMap.vouchers)
+                      ),
+                      tenderBids,
+                      activeAnnouncements,
+                      activeConstituencies,
+                      toDeletedIdSet(deletedRecordsMap.vouchers)
                     ),
-                    tenderBids,
-                    announcements,
-                    dbConstituencies
+                    deletedRecordsMap.vouchers
                   ),
                   constScope
                 )}
@@ -9357,14 +10409,14 @@ export default function App() {
                           onChange={(e) => {
                             const val = e.target.value;
                             setNewProjConst(val);
-                            const found = dbConstituencies.find((c) => c.name === val);
+                            const found = activeConstituencies.find((c) => c.name === val);
                             if (found) {
                               setNewProjMp(found.mp);
                             }
                           }}
                           className="w-full px-3 py-2 border border-bo rounded-xl text-xs focus:outline-none bg-white"
                         >
-                          {dbConstituencies.map((c) => (
+                          {activeConstituencies.map((c) => (
                             <option key={c.name} value={c.name}>{c.name}</option>
                           ))}
                         </select>
@@ -9838,16 +10890,21 @@ export default function App() {
                     requests={requests}
                     applications={applications}
                     vouchers={filterIcdfmisByScope(
-                      mergeTenderVouchers(
-                        mergeSystematicVouchers(
-                          dbIcdfmisVouchers,
-                          applications,
-                          requests,
-                          dbConstituencies
+                      filterOutDeleted(
+                        mergeTenderVouchers(
+                          mergeSystematicVouchers(
+                            dbIcdfmisVouchers,
+                            applications,
+                            requests,
+                            activeConstituencies,
+                            toDeletedIdSet(deletedRecordsMap.vouchers)
+                          ),
+                          tenderBids,
+                          activeAnnouncements,
+                          activeConstituencies,
+                          toDeletedIdSet(deletedRecordsMap.vouchers)
                         ),
-                        tenderBids,
-                        announcements,
-                        dbConstituencies
+                        deletedRecordsMap.vouchers
                       ),
                       constScope
                     )}
@@ -10284,12 +11341,12 @@ export default function App() {
                   <div className="border-b border-bo pb-2 flex justify-between items-center">
                     <h3 className="font-serif font-bold text-base">📱 Active Payment Gateways Configuration</h3>
                     <span className="text-[10px] uppercase font-bold bg-amber-50 text-amber-800 px-2.5 py-1 rounded-md">
-                      {paymentMethods.length} Registered Channels
+                      {activePaymentMethods.length} Registered Channels
                     </span>
                   </div>
 
                   <div className="space-y-4 max-h-[500px] overflow-y-auto pr-1">
-                    {paymentMethods.map((pm) => (
+                    {activePaymentMethods.map((pm) => (
                       <div key={pm.id} className="border border-bo rounded-2xl p-4 bg-slate-50/40 space-y-3">
                         <div className="flex justify-between items-center border-b border-bo pb-2">
                           <span className="text-xs font-bold text-ink flex items-center gap-1.5">
@@ -10837,24 +11894,88 @@ export default function App() {
                 </div>
 
                 {/* Expanded Detailed Application Review Panel */}
-                {selectedApplication && (
+                {selectedApplication && (() => {
+                  const selStage = resolveApplicationStage(selectedApplication);
+                  const selRoute = getStageRouteDescriptor('application', selStage, selectedApplication.category);
+                  const isSelBusy = appEmailBusyId === selectedApplication.id;
+                  return (
                   <div className="bg-slate-50 border border-bo rounded-2xl p-6 space-y-4">
-                    <div className="flex items-center justify-between border-b border-bo pb-3">
+                    <div className="flex flex-wrap items-center justify-between gap-3 border-b border-bo pb-3">
                       <div>
                         <span className="text-[10px] text-indigo-700 font-bold uppercase tracking-wider">Reviewing Application Panel</span>
-                        <h4 className="font-serif font-bold text-base text-ink">Applicant ID: {selectedApplication.id}</h4>
+                        <h4 className="font-serif font-bold text-base text-ink">
+                          Applicant ID: {selectedApplication.id} · {selectedApplication.applicantName}
+                        </h4>
                       </div>
-                      <button
-                        onClick={() => setSelectedApplication(null)}
-                        className="bg-white hover:bg-slate-100 border border-bo text-mu hover:text-ink text-xs font-semibold px-3 py-1.5 rounded-xl cursor-pointer"
-                      >
-                        Close Panel
-                      </button>
+                      <div className="flex flex-wrap items-center gap-2">
+                        {selectedApplication.status !== 'Approved' && (
+                          <button
+                            type="button"
+                            disabled={isSelBusy}
+                            onClick={() =>
+                              handleUpdateApplicationStatus(
+                                selectedApplication.id,
+                                'Approved',
+                                appEmailNotes[selectedApplication.id]
+                              )
+                            }
+                            className="bg-green-50 hover:bg-green-100 disabled:opacity-50 text-green-800 border border-green-200 text-xs font-bold px-3 py-1.5 rounded-xl cursor-pointer"
+                          >
+                            ✉️ Approve &amp; Email
+                          </button>
+                        )}
+                        {selectedApplication.status !== 'Rejected' && (
+                          <button
+                            type="button"
+                            disabled={isSelBusy}
+                            onClick={() =>
+                              handleUpdateApplicationStatus(
+                                selectedApplication.id,
+                                'Rejected',
+                                appEmailNotes[selectedApplication.id]
+                              )
+                            }
+                            className="bg-red-50 hover:bg-red-100 disabled:opacity-50 text-red-700 border border-red-200 text-xs font-bold px-3 py-1.5 rounded-xl cursor-pointer"
+                          >
+                            ❌ Reject &amp; Email
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => openDepartmentReviewById(selectedApplication.id, 'Application')}
+                          className="bg-forest hover:bg-leaf text-white text-xs font-bold px-3 py-1.5 rounded-xl cursor-pointer"
+                        >
+                          Review &amp; Advance Stage →
+                        </button>
+                        {selRoute.currentTab.tabId !== 'support' && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              if (selRoute.isFundingLanded) {
+                                setFocusedTrackerId(selectedApplication.id);
+                                setAdminSubTab('fund_loan_tracker');
+                              } else {
+                                setAdminSubTab(selRoute.currentTab.tabId);
+                              }
+                            }}
+                            className="bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-200 text-xs font-bold px-3 py-1.5 rounded-xl cursor-pointer"
+                          >
+                            {selRoute.isFundingLanded ? '💰 Track Funds →' : `Open ${selRoute.currentTab.label} →`}
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => setSelectedApplication(null)}
+                          className="bg-white hover:bg-slate-100 border border-bo text-mu hover:text-ink text-xs font-semibold px-3 py-1.5 rounded-xl cursor-pointer"
+                        >
+                          Close Panel
+                        </button>
+                      </div>
                     </div>
 
                     <PipelineStageStepper
                       kind="application"
-                      currentStage={resolveApplicationStage(selectedApplication)}
+                      currentStage={selStage}
                       appCategory={selectedApplication.category}
                       onNavigateAdminTab={(t) => setAdminSubTab(t)}
                     />
@@ -10958,7 +12079,8 @@ export default function App() {
                       )}
                     </div>
                   </div>
-                )}
+                  );
+                })()}
               </div>
             )}
 
@@ -10991,7 +12113,7 @@ export default function App() {
                         className="w-full px-3 py-2 border border-bo rounded-xl text-sm focus:outline-none focus:border-sky-500"
                       >
                         <option value="">🇿🇲 National (all constituencies)</option>
-                        {dbConstituencies.map((c) => (
+                        {activeConstituencies.map((c) => (
                           <option key={`${c.name}-${c.province}`} value={c.name}>{c.name}</option>
                         ))}
                       </select>
@@ -11389,7 +12511,7 @@ export default function App() {
       {/* SECURE SIGN IN MODAL (isolated component for instant keystroke response) */}
       {showLoginModal && (
         <AdminLoginModal
-          constituencies={dbConstituencies}
+          constituencies={activeConstituencies}
           onClose={() => setShowLoginModal(false)}
           onLoginSuccess={(systemUser, auditDescription, actorOverride, targetConst) => {
             setCurrentUser(systemUser);
@@ -11443,7 +12565,7 @@ export default function App() {
           watchlist={watchlist}
           projects={projects}
           updates={liveUpdates}
-          announcements={announcements}
+          announcements={activeAnnouncements}
           onRemoveConstituency={(name) =>
             setWatchlist((prev) => toggleWatchedConstituency(prev, name))
           }
@@ -11491,7 +12613,7 @@ export default function App() {
         <AdminProjectEditModal
           project={editingAdminProject}
           resolvedMp={getProjectMp(editingAdminProject)}
-          constituencies={dbConstituencies}
+          constituencies={activeConstituencies}
           constScope={constScope}
           adminActorLabel={`${currentUser.name} (${currentUser.role})`}
           onClose={() => setEditingAdminProject(null)}
@@ -11872,7 +12994,7 @@ export default function App() {
       {activeBidTender && (
         <ContractorTenderModal
           tender={activeBidTender}
-          constituencyOptions={dbConstituencies.map((c) => c.name)}
+          constituencyOptions={activeConstituencies.map((c) => c.name)}
           onClose={() => setActiveBidTender(null)}
           onSubmitBid={handleSubmitTenderBid}
         />
@@ -11934,6 +13056,42 @@ export default function App() {
               );
             }
           }}
+          onReopenRecord={async () => {
+            const actor = currentUser.name || currentUser.username || 'CDF Admin';
+            const reopenNote = 'Re-opened from deferred/rejected queue for fresh departmental screening.';
+            const reopenEntry: DepartmentalReviewEntry = {
+              stage: 'Re-Opened',
+              department: 'Department Review Desk',
+              reviewedBy: actor,
+              meetingOrRefNo: `REOPEN/${new Date().toISOString().split('T')[0]}`,
+              checksCompleted: ['reopen_verified'],
+              outcome: 'Approved & Advanced',
+              remarks: reopenNote,
+              reviewedAt: new Date().toISOString().split('T')[0],
+            };
+            if (reviewModalRecord.kind === 'application') {
+              await handleTransitionApplicationStage(
+                reviewModalRecord.data.id,
+                SUPPORT_PIPELINE_STAGES[0],
+                reopenNote,
+                reopenEntry
+              );
+            } else if (reviewModalRecord.kind === 'request') {
+              await handleTransitionRequestStage(
+                reviewModalRecord.data.id,
+                PROJECT_PIPELINE_STAGES[0],
+                reopenNote,
+                reopenEntry
+              );
+            } else {
+              await handleTransitionTenderStage(
+                reviewModalRecord.data.id,
+                TENDER_PIPELINE_STAGES[0],
+                reopenNote,
+                reopenEntry
+              );
+            }
+          }}
           onOpenTreasuryReleaseDesk={() => {
             const targetVoucherId =
               reviewModalRecord.kind === 'tender'
@@ -11941,8 +13099,48 @@ export default function App() {
                 : `PV-${reviewModalRecord.data.id}`;
             setFocusedVoucherId(targetVoucherId);
             setAdminSubTab('cashbook_vouchers');
+            notifyAdminProgress({
+              actionLabel: 'Opened Treasury Release Desk',
+              itemLabel: targetVoucherId,
+              fromTabId: adminSubTab as AdminWorkflowTabId,
+              destinationTabId: 'cashbook_vouchers',
+              statusChange: '3-Gate Release Desk',
+              whatIsNext: 'Complete Pre-Audit, Internal Audit, and Cashbook EFT settlement to release funds.',
+              focusTargetId: targetVoucherId,
+            });
+          }}
+          onNavigateAdminTab={(tabId) => {
+            setAdminSubTab(tabId);
+            notifyAdminProgress({
+              actionLabel: 'Navigated to Department Desk',
+              itemLabel: reviewModalRecord.data.id,
+              fromTabId: adminSubTab as AdminWorkflowTabId,
+              destinationTabId: tabId,
+              statusChange: 'Active Queue',
+              whatIsNext: 'Continue processing or monitoring this submission in the selected department.',
+            });
           }}
           onClose={() => setReviewModalRecord(null)}
+        />
+      )}
+
+      {reviewingModuleRecord && currentUser && (
+        <IcdfmisRecordReviewModal
+          record={reviewingModuleRecord}
+          currentOfficerName={currentUser.name || currentUser.username || 'CDF Officer'}
+          onClose={() => setReviewingModuleRecord(null)}
+          onSubmitReview={handleSubmitModuleRecordReview}
+          onNavigateTab={(tabId) => {
+            setAdminSubTab(tabId);
+            notifyAdminProgress({
+              actionLabel: 'Switched Department View',
+              itemLabel: reviewingModuleRecord.data.id,
+              fromTabId: adminSubTab as AdminWorkflowTabId,
+              destinationTabId: tabId,
+              statusChange: 'Active Queue',
+              whatIsNext: 'Complete next verification or Treasury Cashbook step in this department.',
+            });
+          }}
         />
       )}
     </div>

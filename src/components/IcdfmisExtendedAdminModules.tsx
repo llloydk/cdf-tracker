@@ -19,6 +19,7 @@ import {
 import { ConstituencyInfo } from '../constituencies';
 import { ICDFMIS_CDF_PURPOSES, inferDistrictForConstituency } from '../lib/icdfmisData';
 import { exportIcdfmisCsv } from '../lib/icdfmisEngine';
+import type { ReviewableIcdfmisModuleRecord } from './IcdfmisRecordReviewModal';
 
 function downloadCsv(filename: string, csvText: string) {
   const blob = new Blob([csvText], { type: 'text/csv;charset=utf-8;' });
@@ -52,6 +53,7 @@ interface RequisitionsSuppliersProps {
     targetId: string,
     preferredKind?: 'Application' | 'Request' | 'Tender'
   ) => void;
+  onReviewModuleRecord?: (record: ReviewableIcdfmisModuleRecord) => void;
 }
 
 export const IcdfmisRequisitionsSuppliersPanel: React.FC<RequisitionsSuppliersProps> = ({
@@ -67,6 +69,7 @@ export const IcdfmisRequisitionsSuppliersPanel: React.FC<RequisitionsSuppliersPr
   onDeleteSupplier,
   onOpenCashbook,
   onReviewLinkedItem,
+  onReviewModuleRecord,
 }) => {
   const [viewMode, setViewMode] = useState<'requisitions' | 'suppliers'>('requisitions');
   const [streamFilter, setStreamFilter] = useState('ALL');
@@ -360,9 +363,21 @@ export const IcdfmisRequisitionsSuppliersPanel: React.FC<RequisitionsSuppliersPr
                             <button
                               type="button"
                               onClick={() => onOpenCashbook()}
-                              className="bg-indigo-50 hover:bg-indigo-100 text-indigo-800 border border-indigo-200 text-[10px] font-bold px-2.5 py-1 rounded-lg cursor-pointer whitespace-nowrap"
+                              className="bg-indigo-700 hover:bg-indigo-800 text-white text-[10px] font-bold px-2.5 py-1 rounded-lg cursor-pointer whitespace-nowrap"
                             >
                               Pay in Cashbook →
+                            </button>
+                          ) : onReviewModuleRecord ? (
+                            <button
+                              type="button"
+                              onClick={() => onReviewModuleRecord({ kind: 'requisition', data: r })}
+                              className="bg-forest hover:bg-leaf text-white text-[10px] font-bold px-2.5 py-1 rounded-lg cursor-pointer whitespace-nowrap"
+                            >
+                              {r.status === 'Draft'
+                                ? 'Review & WDC Verify →'
+                                : r.status === 'WDC Verified'
+                                  ? 'Review & CDFC Approve →'
+                                  : 'Verify & Queue Cashbook →'}
                             </button>
                           ) : (
                             <button
@@ -681,6 +696,8 @@ interface BursarySchedulesProps {
     targetId: string,
     preferredKind?: 'Application' | 'Request' | 'Tender'
   ) => void;
+  onReviewModuleRecord?: (record: ReviewableIcdfmisModuleRecord) => void;
+  onOpenCashbook?: (targetVoucherId?: string) => void;
 }
 
 export const IcdfmisBursarySchedulesPanel: React.FC<BursarySchedulesProps> = ({
@@ -691,6 +708,8 @@ export const IcdfmisBursarySchedulesPanel: React.FC<BursarySchedulesProps> = ({
   onSaveSchedule,
   onDeleteSchedule,
   onReviewLinkedItem,
+  onReviewModuleRecord,
+  onOpenCashbook,
 }) => {
   const [streamFilter, setStreamFilter] = useState('ALL');
   const [search, setSearch] = useState('');
@@ -862,21 +881,91 @@ export const IcdfmisBursarySchedulesPanel: React.FC<BursarySchedulesProps> = ({
                       </div>
                     </td>
                     <td className="p-2.5">
-                      <span className={`text-[11px] font-semibold ${s.status === 'School Paid' || s.status === 'Completed' ? 'text-emerald-700' : 'text-amber-700'}`}>
+                      <span
+                        className={`text-[11px] font-semibold ${
+                          s.status === 'School Paid' || s.status === 'Completed'
+                            ? 'text-emerald-700'
+                            : s.status === 'Voucher Queued'
+                              ? 'text-indigo-700'
+                              : s.status === 'Deferred / Rejected'
+                                ? 'text-red-700'
+                                : 'text-amber-700'
+                        }`}
+                      >
                         {s.status}
                       </span>
                     </td>
                     <td className="p-2.5 text-right space-x-1 whitespace-nowrap">
-                      {s.status !== 'Completed' && (
-                        s.id.startsWith('BUR-APP-') && onReviewLinkedItem ? (
-                          <button
-                            type="button"
-                            onClick={() => onReviewLinkedItem(s.id.replace(/^BUR-/, ''), 'Application')}
-                            className="bg-forest hover:bg-leaf text-white text-[10px] font-bold px-2.5 py-1 rounded-lg cursor-pointer whitespace-nowrap"
-                          >
-                            Review &amp; Verify Bursary →
-                          </button>
-                        ) : (
+                      {s.status !== 'Completed' && (() => {
+                        if (s.id.startsWith('BUR-APP-')) {
+                          const linkedAppId = s.id.replace(/^BUR-/, '');
+                          if (s.status === 'Voucher Queued' && onOpenCashbook) {
+                            return (
+                              <button
+                                type="button"
+                                onClick={() => onOpenCashbook(`PV-${linkedAppId}`)}
+                                className="bg-indigo-700 hover:bg-indigo-800 text-white text-[10px] font-bold px-2.5 py-1 rounded-lg cursor-pointer whitespace-nowrap"
+                              >
+                                Pay School in Cashbook →
+                              </button>
+                            );
+                          }
+                          if (onReviewLinkedItem) {
+                            return (
+                              <button
+                                type="button"
+                                onClick={() => onReviewLinkedItem(linkedAppId, 'Application')}
+                                className="bg-forest hover:bg-leaf text-white text-[10px] font-bold px-2.5 py-1 rounded-lg cursor-pointer whitespace-nowrap"
+                              >
+                                {s.status === 'Deferred / Rejected'
+                                  ? 'Re-Open Bursary Review →'
+                                  : s.status === 'School Paid'
+                                    ? 'Verify Term / Receipts →'
+                                    : 'Review & Verify Bursary →'}
+                              </button>
+                            );
+                          }
+                        }
+
+                        if (onReviewModuleRecord) {
+                          if (s.status === 'Voucher Queued' && onOpenCashbook) {
+                            return (
+                              <>
+                                <button
+                                  type="button"
+                                  onClick={() => onReviewModuleRecord({ kind: 'bursary', data: s })}
+                                  className="bg-forest hover:bg-leaf text-white text-[10px] font-bold px-2.5 py-1 rounded-lg cursor-pointer whitespace-nowrap"
+                                >
+                                  Verify EFT Paid →
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => onOpenCashbook()}
+                                  className="bg-indigo-50 hover:bg-indigo-100 text-indigo-800 border border-indigo-200 text-[10px] font-bold px-2 py-1 rounded-lg cursor-pointer whitespace-nowrap"
+                                >
+                                  Cashbook →
+                                </button>
+                              </>
+                            );
+                          }
+                          return (
+                            <button
+                              type="button"
+                              onClick={() => onReviewModuleRecord({ kind: 'bursary', data: s })}
+                              className="bg-forest hover:bg-leaf text-white text-[10px] font-bold px-2.5 py-1 rounded-lg cursor-pointer whitespace-nowrap"
+                            >
+                              {s.status === 'Deferred / Rejected'
+                                ? 'Re-Open Review →'
+                                : s.status === 'WDC Shortlisted'
+                                  ? 'Review & CDFC Approve →'
+                                  : s.status === 'CDFC Approved'
+                                    ? 'Review & Queue Cashbook →'
+                                    : 'Verify Term Completed →'}
+                            </button>
+                          );
+                        }
+
+                        return (
                           <button
                             type="button"
                             onClick={() => handleAdvanceStatus(s)}
@@ -888,8 +977,8 @@ export const IcdfmisBursarySchedulesPanel: React.FC<BursarySchedulesProps> = ({
                                 ? 'Mark School Paid'
                                 : 'Confirm Term Completed'}
                           </button>
-                        )
-                      )}
+                        );
+                      })()}
                       <button
                         type="button"
                         onClick={() => onDeleteSchedule(s.id)}
@@ -1042,6 +1131,7 @@ interface ProcessWorkflowProps {
     targetId: string,
     preferredKind?: 'Application' | 'Request' | 'Tender'
   ) => void;
+  onReviewModuleRecord?: (record: ReviewableIcdfmisModuleRecord) => void;
 }
 
 const PROCESS_TIERS: IcdfmisProcessWorkflowRecord['currentTier'][] = [
@@ -1060,6 +1150,7 @@ export const IcdfmisProcessWorkflowPanel: React.FC<ProcessWorkflowProps> = ({
   onSaveWorkflow,
   onDeleteWorkflow,
   onReviewLinkedItem,
+  onReviewModuleRecord,
 }) => {
   const [tierFilter, setTierFilter] = useState('ALL');
   const [streamFilter, setStreamFilter] = useState('ALL');
@@ -1245,6 +1336,14 @@ export const IcdfmisProcessWorkflowPanel: React.FC<ProcessWorkflowProps> = ({
                             className="bg-forest hover:bg-leaf text-white text-[10px] font-bold px-2.5 py-1 rounded-lg cursor-pointer whitespace-nowrap"
                           >
                             Review File →
+                          </button>
+                        ) : onReviewModuleRecord ? (
+                          <button
+                            type="button"
+                            onClick={() => onReviewModuleRecord({ kind: 'workflow', data: w })}
+                            className="bg-forest hover:bg-leaf text-white text-[10px] font-bold px-2.5 py-1 rounded-lg cursor-pointer whitespace-nowrap"
+                          >
+                            Review &amp; Escalate Tier →
                           </button>
                         ) : (
                           <button

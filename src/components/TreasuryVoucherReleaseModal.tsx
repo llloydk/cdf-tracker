@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
   AlertCircle,
+  ArrowRight,
   BookOpen,
   CheckCircle2,
   FileText,
@@ -17,6 +18,7 @@ import {
   ProjectRequest,
 } from '../types';
 import { CdfAccountLedgerSummary } from '../lib/icdfmisEngine';
+import type { AdminWorkflowTabId } from '../lib/stageWorkflowRouting';
 import {
   buildTreasuryGateArtifacts,
   getNextTreasuryGate,
@@ -35,6 +37,7 @@ interface TreasuryVoucherReleaseModalProps {
     updatedVoucher: CashbookVoucherRecord,
     cashbookDebitEntry?: CashbookVoucherRecord
   ) => Promise<void>;
+  onNavigateAdminTab?: (tabId: AdminWorkflowTabId, focusTargetId?: string) => void;
   onClose: () => void;
 }
 
@@ -55,6 +58,7 @@ export const TreasuryVoucherReleaseModal: React.FC<TreasuryVoucherReleaseModalPr
   currentUserName,
   zmw,
   onExecuteTreasuryGate,
+  onNavigateAdminTab,
   onClose,
 }) => {
   const gate = useMemo(() => getNextTreasuryGate(voucher.status), [voucher.status]);
@@ -596,6 +600,12 @@ export const TreasuryVoucherReleaseModal: React.FC<TreasuryVoucherReleaseModalPr
                 />
               </div>
 
+              {!validation.valid && validation.errors.length > 0 && (
+                <div className="bg-amber-50 border border-amber-200 rounded-xl px-3 py-2 text-[11px] text-amber-900">
+                  <strong>To pass Gate {gate.gateNumber}:</strong> {validation.errors.join(' · ')}
+                </div>
+              )}
+
               {errors.length > 0 && (
                 <div
                   role="alert"
@@ -651,7 +661,7 @@ export const TreasuryVoucherReleaseModal: React.FC<TreasuryVoucherReleaseModalPr
                 Treasury Ref: <strong className="font-mono">{voucher.treasuryRefNo || 'Settled'}</strong> ·
                 Cashbook Folio: <strong className="font-mono">{voucher.cashbookFolio || 'Posted'}</strong>
               </p>
-              <div className="pt-2 flex justify-end">
+              <div className="pt-2 flex flex-wrap justify-end gap-2">
                 <button
                   type="button"
                   onClick={onClose}
@@ -659,6 +669,34 @@ export const TreasuryVoucherReleaseModal: React.FC<TreasuryVoucherReleaseModalPr
                 >
                   Close
                 </button>
+                {onNavigateAdminTab && (() => {
+                  const targetTab: AdminWorkflowTabId =
+                    voucher.id.startsWith('PV-IPC-') || voucher.id.startsWith('PV-TND-') || linkedTenderBid
+                      ? 'contracts_ipc'
+                      : linkedApplication?.category === 'Bursary'
+                        ? 'bursary_schedules'
+                        : 'fund_loan_tracker';
+                  const targetLabel =
+                    targetTab === 'contracts_ipc'
+                      ? 'Open Contracts & IPCs'
+                      : targetTab === 'bursary_schedules'
+                        ? 'Open Bursary Schedules'
+                        : 'Open Fund & Loan Tracking';
+                  const focusId = linkedApplication?.id || linkedRequest?.id || undefined;
+                  return (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onClose();
+                        onNavigateAdminTab(targetTab, focusId);
+                      }}
+                      className="px-4 py-1.5 rounded-xl bg-forest hover:bg-leaf text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
+                    >
+                      <span>{targetLabel}</span>
+                      <ArrowRight className="w-3.5 h-3.5" />
+                    </button>
+                  );
+                })()}
               </div>
             </div>
           )}

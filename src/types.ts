@@ -573,7 +573,7 @@ export interface IcdfmisBursaryScheduleRecord {
   academicTerm: string;
   tuitionFee: number;
   boardingOrToolsFee: number;
-  status: 'WDC Shortlisted' | 'CDFC Approved' | 'School Paid' | 'Completed';
+  status: 'WDC Shortlisted' | 'CDFC Approved' | 'Voucher Queued' | 'School Paid' | 'Completed' | 'Deferred / Rejected';
   date: string;
 }
 

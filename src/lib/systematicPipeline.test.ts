@@ -25,6 +25,7 @@ import {
   mergePromotedRequestProjects,
   mergeSystematicAppraisals,
   mergeSystematicBursaries,
+  mergeSystematicContracts,
   mergeSystematicRequisitions,
   mergeSystematicVouchers,
   mergeSystematicWorkflows,
@@ -33,8 +34,21 @@ import {
   resolveRequestStage,
 } from './systematicPipeline';
 import { getSubmissionTimelineSteps, lookupCitizenSubmissions } from './statusTracker';
-import { buildMergedSupportTrackers, computeSupportTrackerMetrics } from './icdfmisTrackingEngine';
-import { deriveIcdfmisCashbookAccounts } from './icdfmisEngine';
+import {
+  buildDefaultBursarySchedules,
+  buildDefaultRequisitions,
+  buildMergedSupportTrackers,
+  computeSupportTrackerMetrics,
+} from './icdfmisTrackingEngine';
+import {
+  buildDefaultAppraisals,
+  buildDefaultContractsFromProjects,
+  deriveIcdfmisCashbookAccounts,
+} from './icdfmisEngine';
+import {
+  buildAdminProgressDispatch,
+  formatAdminProgressToast,
+} from './adminProgressNotifications';
 import {
   Application,
   AppraisalRecord,
@@ -535,4 +549,98 @@ test('Stage 3 prepares Pending CDFC voucher without inflating disbursed Cashbook
   assert.equal(mapVoucherStatusToRequestStage('Audit Verified'), 'PLGO Ratification & Procurement');
 });
 
+test('Tombstone deletedIds prevent deleted seeded defaults and cascaded records from respawning across snapshots', () => {
+  const bursaryApp: Application = {
+    ...SAMPLE_LOAN_APP,
+    id: 'APP-BUR-DEL',
+    category: 'Bursary',
+    institution: 'Kabwe Trades',
+    status: 'Approved',
+    pipelineStage: 'CDFC & PLGO Approval',
+  };
 
+  const defaults = buildDefaultBursarySchedules([bursaryApp]);
+  const deletedDefaultId = defaults[0]?.id;
+  assert.ok(deletedDefaultId, 'Expected seeded default bursary schedule');
+
+  const withoutDeleted = mergeSystematicBursaries(
+    [],
+    defaults,
+    [bursaryApp],
+    CONSTITUENCIES,
+    new Set([deletedDefaultId, 'BUR-APP-BUR-DEL'])
+  );
+  assert.equal(withoutDeleted.some((b) => b.id === deletedDefaultId), false);
+  assert.equal(withoutDeleted.some((b) => b.id === 'BUR-APP-BUR-DEL'), false);
+
+  const reqApproved: ProjectRequest = {
+    ...SAMPLE_REQ,
+    id: 'REQ-DEL-1',
+    status: 'Approved',
+    pipelineStage: 'Funding & Treasury Release',
+  };
+  const contractDefaults = buildDefaultContractsFromProjects([]);
+  const mergedContracts = mergeSystematicContracts(
+    [],
+    contractDefaults,
+    [reqApproved],
+    CONSTITUENCIES,
+    new Set(['CTR-PRJ-REQ-DEL-1'])
+  );
+  assert.equal(mergedContracts.some((c) => c.id === 'CTR-PRJ-REQ-DEL-1'), false);
+
+  const mergedAppraisals = mergeSystematicAppraisals(
+    [],
+    buildDefaultAppraisals([], [bursaryApp], [reqApproved]),
+    [bursaryApp],
+    [reqApproved],
+    CONSTITUENCIES,
+    new Set(['APR-APP-BUR-DEL', 'APR-REQ-DEL-1'])
+  );
+  assert.equal(mergedAppraisals.some((a) => a.id === 'APR-APP-BUR-DEL'), false);
+  assert.equal(mergedAppraisals.some((a) => a.id === 'APR-REQ-DEL-1'), false);
+
+  const mergedReqs = mergeSystematicRequisitions(
+    [],
+    buildDefaultRequisitions([], [bursaryApp]),
+    [bursaryApp],
+    [reqApproved],
+    CONSTITUENCIES,
+    new Set(['REQ-SEP-APP-BUR-DEL', 'REQ-PRJ-REQ-DEL-1'])
+  );
+  assert.equal(mergedReqs.some((r) => r.id === 'REQ-SEP-APP-BUR-DEL'), false);
+  assert.equal(mergedReqs.some((r) => r.id === 'REQ-PRJ-REQ-DEL-1'), false);
+
+  const mergedTrackers = buildMergedSupportTrackers(
+    [bursaryApp],
+    [reqApproved],
+    [],
+    true,
+    new Set(['TRK-APP-BUR-DEL', 'TRK-REQ-DEL-1'])
+  );
+  assert.equal(mergedTrackers.some((t) => t.id === 'TRK-APP-BUR-DEL'), false);
+  assert.equal(mergedTrackers.some((t) => t.id === 'TRK-REQ-DEL-1'), false);
+
+  assert.equal(mapBursaryStatusToApplicationStage('Voucher Queued'), 'Requisition & Voucher Prepared');
+  assert.equal(mapBursaryStatusToApplicationStage('Deferred / Rejected'), 'Rejected / Deferred');
+});
+
+test('buildAdminProgressDispatch and formatAdminProgressToast summarize destination and next step', () => {
+  const crossTabDispatch = buildAdminProgressDispatch({
+    actionLabel: 'Bursary Schedule Verified',
+    itemLabel: 'Mwansa Chola',
+    fromTabId: 'bursary_schedules',
+    destinationTabId: 'cashbook_vouchers',
+    statusChange: 'CDFC Approved → Voucher Queued',
+    whatIsNext: 'Complete 3-Gate Cashbook EFT settlement to pay institution directly.',
+    focusTargetId: 'PV-BUR-001',
+  });
+  assert.equal(crossTabDispatch.fromTabLabel, 'Bursary Schedules');
+  assert.equal(crossTabDispatch.destinationTabLabel, 'CDF Cashbook & Vouchers');
+  assert.equal(crossTabDispatch.focusTargetId, 'PV-BUR-001');
+
+  const toastMsg = formatAdminProgressToast(crossTabDispatch);
+  assert.match(toastMsg, /Moved to CDF Cashbook & Vouchers/);
+  assert.match(toastMsg, /Mwansa Chola/);
+  assert.match(toastMsg, /3-Gate Cashbook EFT/);
+});

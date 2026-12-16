@@ -10,6 +10,7 @@ import {
   SupportFundTrackerRecord,
 } from '../types';
 import { inferDistrictForConstituency } from './icdfmisData';
+import { toDeletedIdSet } from './deletedRecords';
 
 export type UtilizationState =
   | 'Awaiting Disbursement'
@@ -557,8 +558,10 @@ export function buildMergedSupportTrackers(
   applications: Application[],
   requests: ProjectRequest[],
   savedTrackers: SupportFundTrackerRecord[],
-  includeBaselineWhenEmpty: boolean = true
+  includeBaselineWhenEmpty: boolean = true,
+  deletedIds?: Set<string> | ReadonlyArray<string> | null
 ): SupportFundTrackerRecord[] {
+  const deletedSet = toDeletedIdSet(deletedIds);
   const bySourceKey = new Map<string, SupportFundTrackerRecord>();
 
   const seedList =
@@ -567,10 +570,12 @@ export function buildMergedSupportTrackers(
       : [...DEFAULT_SEEDED_SUPPORT_TRACKERS];
 
   for (const t of seedList) {
+    if (deletedSet.has(t.id) || deletedSet.has(t.sourceId)) continue;
     bySourceKey.set(`${t.sourceKind}:${t.sourceId}`, t);
   }
 
   for (const app of applications) {
+    if (deletedSet.has(`TRK-${app.id}`) || deletedSet.has(app.id)) continue;
     const key = `Application:${app.id}`;
     const existing = bySourceKey.get(key);
     const parsedAmt = Number(String(app.amount || '').replace(/[^0-9.]/g, '')) || 0;
@@ -681,6 +686,7 @@ export function buildMergedSupportTrackers(
   }
 
   for (const req of requests) {
+    if (deletedSet.has(`TRK-${req.id}`) || deletedSet.has(req.id)) continue;
     const key = `Request:${req.id}`;
     const existing = bySourceKey.get(key);
     const parsedCost = Number(String(req.cost || '').replace(/[^0-9.]/g, '')) || 0;

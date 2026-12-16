@@ -17,6 +17,7 @@ import {
 } from '../types';
 import { ConstituencyInfo } from '../constituencies';
 import { calculateProjectMetrics, normalizeConstituencyKey } from './cdfCalculations';
+import { filterOutDeleted, toDeletedIdSet } from './deletedRecords';
 import { inferDistrictForConstituency } from './icdfmisData';
 import { ComputedSupportTrackerMetrics, parseTermMonths } from './icdfmisTrackingEngine';
 import { resolveConstituencyCenter } from './zambiaGeo';
@@ -444,7 +445,17 @@ export function buildApplicationStageCascade(
       academicTerm: '2026 Term 2',
       tuitionFee: Math.round(amount * 0.7),
       boardingOrToolsFee: Math.round(amount * 0.3),
-      status: idx >= 5 ? 'Completed' : idx >= 3 ? 'School Paid' : idx >= 1 ? 'CDFC Approved' : 'WDC Shortlisted',
+      status: isRejected
+        ? 'Deferred / Rejected'
+        : idx >= 5
+          ? 'Completed'
+          : idx >= 3
+            ? 'School Paid'
+            : idx === 2
+              ? 'Voucher Queued'
+              : idx >= 1
+                ? 'CDFC Approved'
+                : 'WDC Shortlisted',
       date: actionDate,
     };
   }
@@ -767,8 +778,10 @@ export function mapWorkflowTierToRequestStage(
 export function mapBursaryStatusToApplicationStage(
   status: IcdfmisBursaryScheduleRecord['status']
 ): SupportPipelineStage {
+  if (status === 'Deferred / Rejected') return 'Rejected / Deferred';
   if (status === 'Completed') return 'Active Tracking';
   if (status === 'School Paid') return 'Funding Released';
+  if (status === 'Voucher Queued') return 'Requisition & Voucher Prepared';
   if (status === 'CDFC Approved') return 'CDFC & PLGO Approval';
   return 'Intake & WDC Screening';
 }
@@ -845,10 +858,12 @@ export function getRequisitionStatusRank(r: Pick<IcdfmisRequisitionRecord, 'stat
 
 export function getBursaryStatusRank(b: Pick<IcdfmisBursaryScheduleRecord, 'status'>): number {
   const order: Record<IcdfmisBursaryScheduleRecord['status'], number> = {
+    'Deferred / Rejected': -1,
     'WDC Shortlisted': 0,
     'CDFC Approved': 1,
-    'School Paid': 2,
-    Completed: 3,
+    'Voucher Queued': 2,
+    'School Paid': 3,
+    Completed: 4,
   };
   return order[b.status] ?? 0;
 }
@@ -876,21 +891,24 @@ export function getVoucherStatusRank(v: Pick<CashbookVoucherRecord, 'status'>): 
 /**
  * Merges persisted Firestore records with live systematic stage cascades derived
  * directly from all Applications and ProjectRequests so downstream iCDFMIS admin tabs
- * never drop newly submitted citizen cases or leave stale earlier-stage docs masking
- * newly advanced parent pipeline stages.
+ * never drop newly submitted citizen cases, leave stale earlier-stage docs masking
+ * newly advanced parent pipeline stages, or resurrect explicitly deleted items.
  */
 function mergeById<T extends { id: string }>(
   saved: T[],
   defaults: T[],
   generated: T[],
-  getRank?: (item: T) => number
+  getRank?: (item: T) => number,
+  deletedIds?: Set<string> | ReadonlyArray<string> | null
 ): T[] {
+  const deletedSet = toDeletedIdSet(deletedIds);
   const map = new Map<string, T>();
-  const base = saved.length > 0 ? saved : defaults;
+  const cleanSaved = filterOutDeleted(saved, deletedSet);
+  const base = cleanSaved.length > 0 ? cleanSaved : filterOutDeleted(defaults, deletedSet);
   for (const item of base) {
     map.set(item.id, item);
   }
-  for (const item of generated) {
+  for (const item of filterOutDeleted(generated, deletedSet)) {
     const existing = map.get(item.id);
     if (!existing) {
       map.set(item.id, item);
@@ -910,13 +928,14 @@ export function mergeSystematicAppraisals(
   defaults: AppraisalRecord[],
   applications: Application[],
   requests: ProjectRequest[],
-  constituencies: ConstituencyInfo[]
+  constituencies: ConstituencyInfo[],
+  deletedIds?: Set<string> | ReadonlyArray<string> | null
 ): AppraisalRecord[] {
   const generated: AppraisalRecord[] = [
     ...applications.map((a) => buildApplicationStageCascade(a, constituencies).appraisal),
     ...requests.map((r) => buildRequestStageCascade(r, constituencies).appraisal),
   ];
-  return mergeById<AppraisalRecord>(saved, defaults, generated, getAppraisalStageRank);
+  return mergeById<AppraisalRecord>(saved, defaults, generated, getAppraisalStageRank, deletedIds);
 }
 
 export function mergeSystematicWorkflows(
@@ -924,13 +943,14 @@ export function mergeSystematicWorkflows(
   defaults: IcdfmisProcessWorkflowRecord[],
   applications: Application[],
   requests: ProjectRequest[],
-  constituencies: ConstituencyInfo[]
+  constituencies: ConstituencyInfo[],
+  deletedIds?: Set<string> | ReadonlyArray<string> | null
 ): IcdfmisProcessWorkflowRecord[] {
   const generated: IcdfmisProcessWorkflowRecord[] = [
     ...applications.map((a) => buildApplicationStageCascade(a, constituencies).workflow),
     ...requests.map((r) => buildRequestStageCascade(r, constituencies).workflow),
   ];
-  return mergeById<IcdfmisProcessWorkflowRecord>(saved, defaults, generated, getWorkflowRank);
+  return mergeById<IcdfmisProcessWorkflowRecord>(saved, defaults, generated, getWorkflowRank, deletedIds);
 }
 
 export function mergeSystematicRequisitions(
@@ -938,7 +958,8 @@ export function mergeSystematicRequisitions(
   defaults: IcdfmisRequisitionRecord[],
   applications: Application[],
   requests: ProjectRequest[],
-  constituencies: ConstituencyInfo[]
+  constituencies: ConstituencyInfo[],
+  deletedIds?: Set<string> | ReadonlyArray<string> | null
 ): IcdfmisRequisitionRecord[] {
   const generated: IcdfmisRequisitionRecord[] = [];
   for (const a of applications) {
@@ -949,42 +970,45 @@ export function mergeSystematicRequisitions(
     const rec = buildRequestStageCascade(r, constituencies).requisition;
     if (rec) generated.push(rec);
   }
-  return mergeById<IcdfmisRequisitionRecord>(saved, defaults, generated, getRequisitionStatusRank);
+  return mergeById<IcdfmisRequisitionRecord>(saved, defaults, generated, getRequisitionStatusRank, deletedIds);
 }
 
 export function mergeSystematicBursaries(
   saved: IcdfmisBursaryScheduleRecord[],
   defaults: IcdfmisBursaryScheduleRecord[],
   applications: Application[],
-  constituencies: ConstituencyInfo[]
+  constituencies: ConstituencyInfo[],
+  deletedIds?: Set<string> | ReadonlyArray<string> | null
 ): IcdfmisBursaryScheduleRecord[] {
   const generated: IcdfmisBursaryScheduleRecord[] = [];
   for (const a of applications) {
     const rec = buildApplicationStageCascade(a, constituencies).bursary;
     if (rec) generated.push(rec);
   }
-  return mergeById<IcdfmisBursaryScheduleRecord>(saved, defaults, generated, getBursaryStatusRank);
+  return mergeById<IcdfmisBursaryScheduleRecord>(saved, defaults, generated, getBursaryStatusRank, deletedIds);
 }
 
 export function mergeSystematicContracts(
   saved: ContractIpcRecord[],
   defaults: ContractIpcRecord[],
   requests: ProjectRequest[],
-  constituencies: ConstituencyInfo[]
+  constituencies: ConstituencyInfo[],
+  deletedIds?: Set<string> | ReadonlyArray<string> | null
 ): ContractIpcRecord[] {
   const generated: ContractIpcRecord[] = [];
   for (const r of requests) {
     const rec = buildRequestStageCascade(r, constituencies).contract;
     if (rec) generated.push(rec);
   }
-  return mergeById<ContractIpcRecord>(saved, defaults, generated, getContractIpcRank);
+  return mergeById<ContractIpcRecord>(saved, defaults, generated, getContractIpcRank, deletedIds);
 }
 
 export function mergeSystematicVouchers(
   saved: CashbookVoucherRecord[],
   applications: Application[],
   requests: ProjectRequest[],
-  constituencies: ConstituencyInfo[]
+  constituencies: ConstituencyInfo[],
+  deletedIds?: Set<string> | ReadonlyArray<string> | null
 ): CashbookVoucherRecord[] {
   const generated: CashbookVoucherRecord[] = [];
   for (const a of applications) {
@@ -995,5 +1019,5 @@ export function mergeSystematicVouchers(
     const rec = buildRequestStageCascade(r, constituencies).voucher;
     if (rec) generated.push(rec);
   }
-  return mergeById<CashbookVoucherRecord>(saved, [], generated, getVoucherStatusRank);
+  return mergeById<CashbookVoucherRecord>(saved, [], generated, getVoucherStatusRank, deletedIds);
 }

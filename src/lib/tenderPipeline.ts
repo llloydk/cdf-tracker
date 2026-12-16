@@ -13,6 +13,7 @@ import {
 } from '../types';
 import { ConstituencyInfo } from '../constituencies';
 import { calculateProjectMetrics, normalizeConstituencyKey } from './cdfCalculations';
+import { filterOutDeleted, toDeletedIdSet } from './deletedRecords';
 import { inferDistrictForConstituency } from './icdfmisData';
 import {
   getAppraisalStageRank,
@@ -472,11 +473,13 @@ export function buildContractIpcCascade(
 function mergeListById<T extends { id: string }>(
   base: T[],
   generated: T[],
-  getRank?: (item: T) => number
+  getRank?: (item: T) => number,
+  deletedIds?: Set<string> | ReadonlyArray<string> | null
 ): T[] {
+  const deletedSet = toDeletedIdSet(deletedIds);
   const map = new Map<string, T>();
-  for (const item of base) map.set(item.id, item);
-  for (const item of generated) {
+  for (const item of filterOutDeleted(base, deletedSet)) map.set(item.id, item);
+  for (const item of filterOutDeleted(generated, deletedSet)) {
     const existing = map.get(item.id);
     if (!existing) {
       map.set(item.id, item);
@@ -495,9 +498,11 @@ export function mergeTenderProjects(
   projects: Project[],
   bids: ContractorTenderApplication[],
   announcements: Announcement[],
-  constituencies: ConstituencyInfo[]
+  constituencies: ConstituencyInfo[],
+  deletedProjectIds?: Set<string> | ReadonlyArray<string> | null
 ): Project[] {
-  const next = [...projects];
+  const deletedProjSet = toDeletedIdSet(deletedProjectIds);
+  const next = filterOutDeleted(projects, deletedProjSet);
   const annById = new Map(announcements.map((a) => [a.id, a]));
 
   for (const bid of bids) {
@@ -509,6 +514,7 @@ export function mergeTenderProjects(
     );
     if (!cascade.updatedProject) continue;
     const upd = cascade.updatedProject;
+    if (deletedProjSet.has(upd.id)) continue;
     const idx = next.findIndex(
       (p) =>
         p.id === upd.id ||
@@ -546,7 +552,8 @@ export function mergeTenderSuppliers(
   suppliers: IcdfmisSupplierAccount[],
   bids: ContractorTenderApplication[],
   announcements: Announcement[],
-  constituencies: ConstituencyInfo[]
+  constituencies: ConstituencyInfo[],
+  deletedIds?: Set<string> | ReadonlyArray<string> | null
 ): IcdfmisSupplierAccount[] {
   const annById = new Map(announcements.map((a) => [a.id, a]));
   const generated: IcdfmisSupplierAccount[] = [];
@@ -554,7 +561,7 @@ export function mergeTenderSuppliers(
     const c = buildTenderStageCascade(bid, annById.get(bid.tenderId), constituencies, []);
     if (c.supplier) generated.push(c.supplier);
   }
-  return mergeListById(suppliers, generated);
+  return mergeListById(suppliers, generated, undefined, deletedIds);
 }
 
 export function mergeTenderContracts(
@@ -562,7 +569,8 @@ export function mergeTenderContracts(
   bids: ContractorTenderApplication[],
   announcements: Announcement[],
   constituencies: ConstituencyInfo[],
-  projects: Project[]
+  projects: Project[],
+  deletedIds?: Set<string> | ReadonlyArray<string> | null
 ): ContractIpcRecord[] {
   const annById = new Map(announcements.map((a) => [a.id, a]));
   const generated: ContractIpcRecord[] = [];
@@ -570,14 +578,15 @@ export function mergeTenderContracts(
     const c = buildTenderStageCascade(bid, annById.get(bid.tenderId), constituencies, projects);
     if (c.contract) generated.push(c.contract);
   }
-  return mergeListById<ContractIpcRecord>(contracts, generated, getContractIpcRank);
+  return mergeListById<ContractIpcRecord>(contracts, generated, getContractIpcRank, deletedIds);
 }
 
 export function mergeTenderRequisitions(
   requisitions: IcdfmisRequisitionRecord[],
   bids: ContractorTenderApplication[],
   announcements: Announcement[],
-  constituencies: ConstituencyInfo[]
+  constituencies: ConstituencyInfo[],
+  deletedIds?: Set<string> | ReadonlyArray<string> | null
 ): IcdfmisRequisitionRecord[] {
   const annById = new Map(announcements.map((a) => [a.id, a]));
   const generated: IcdfmisRequisitionRecord[] = [];
@@ -585,14 +594,15 @@ export function mergeTenderRequisitions(
     const c = buildTenderStageCascade(bid, annById.get(bid.tenderId), constituencies, []);
     if (c.requisition) generated.push(c.requisition);
   }
-  return mergeListById<IcdfmisRequisitionRecord>(requisitions, generated, getRequisitionStatusRank);
+  return mergeListById<IcdfmisRequisitionRecord>(requisitions, generated, getRequisitionStatusRank, deletedIds);
 }
 
 export function mergeTenderVouchers(
   vouchers: CashbookVoucherRecord[],
   bids: ContractorTenderApplication[],
   announcements: Announcement[],
-  constituencies: ConstituencyInfo[]
+  constituencies: ConstituencyInfo[],
+  deletedIds?: Set<string> | ReadonlyArray<string> | null
 ): CashbookVoucherRecord[] {
   const annById = new Map(announcements.map((a) => [a.id, a]));
   const generated: CashbookVoucherRecord[] = [];
@@ -600,31 +610,33 @@ export function mergeTenderVouchers(
     const c = buildTenderStageCascade(bid, annById.get(bid.tenderId), constituencies, []);
     if (c.voucher) generated.push(c.voucher);
   }
-  return mergeListById<CashbookVoucherRecord>(vouchers, generated, getVoucherStatusRank);
+  return mergeListById<CashbookVoucherRecord>(vouchers, generated, getVoucherStatusRank, deletedIds);
 }
 
 export function mergeTenderAppraisals(
   appraisals: AppraisalRecord[],
   bids: ContractorTenderApplication[],
   announcements: Announcement[],
-  constituencies: ConstituencyInfo[]
+  constituencies: ConstituencyInfo[],
+  deletedIds?: Set<string> | ReadonlyArray<string> | null
 ): AppraisalRecord[] {
   const annById = new Map(announcements.map((a) => [a.id, a]));
   const generated = bids.map(
     (bid) => buildTenderStageCascade(bid, annById.get(bid.tenderId), constituencies, []).appraisal
   );
-  return mergeListById<AppraisalRecord>(appraisals, generated, getAppraisalStageRank);
+  return mergeListById<AppraisalRecord>(appraisals, generated, getAppraisalStageRank, deletedIds);
 }
 
 export function mergeTenderWorkflows(
   workflows: IcdfmisProcessWorkflowRecord[],
   bids: ContractorTenderApplication[],
   announcements: Announcement[],
-  constituencies: ConstituencyInfo[]
+  constituencies: ConstituencyInfo[],
+  deletedIds?: Set<string> | ReadonlyArray<string> | null
 ): IcdfmisProcessWorkflowRecord[] {
   const annById = new Map(announcements.map((a) => [a.id, a]));
   const generated = bids.map(
     (bid) => buildTenderStageCascade(bid, annById.get(bid.tenderId), constituencies, []).workflow
   );
-  return mergeListById<IcdfmisProcessWorkflowRecord>(workflows, generated, getWorkflowRank);
+  return mergeListById<IcdfmisProcessWorkflowRecord>(workflows, generated, getWorkflowRank, deletedIds);
 }
