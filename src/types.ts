@@ -32,6 +32,12 @@ export interface MilestonePhoto {
   uploadedBy: string;
   lat?: number;
   lng?: number;
+  accuracyMeters?: number;
+  captureSource?: 'browser_gps' | 'exif_jpeg' | 'manual';
+  linkedIpcNumber?: string;
+  linkedContractId?: string;
+  citizenConfirmations?: number;
+  citizenDisputes?: number;
   gpsDistanceKm?: number;
   gpsVerified?: boolean;
   gpsStatus?: 'verified' | 'mismatch' | 'unverified';
@@ -61,6 +67,8 @@ export interface Project {
   flaggedAt?: string;
   /** Reference ID of the Citizen ProjectRequest that automatically graduated into this Project. */
   sourceRequestId?: string;
+  /** Unique deterministic tracking code printed on QR slips & tables. */
+  trackingCode?: string;
 }
 
 export type SupportPipelineStage =
@@ -122,6 +130,7 @@ export interface Report {
   acc: boolean;
   /** Optional evidence photo attached by the whistleblower, stored as a data URL. */
   photoUrl?: string;
+  trackingCode?: string;
 }
 
 export interface ProjectRequest {
@@ -159,6 +168,14 @@ export interface ProjectRequest {
   adminDecisionNote?: string;
   decisionEmailSentAt?: string;
   decisionEmailStatus?: 'Sent' | 'Failed' | 'No Email';
+  trackingCode?: string;
+}
+
+export interface DeletedProjectRequest extends ProjectRequest {
+  deletedAt: string;
+  deletedBy: string;
+  deletionReason?: string;
+  hadDownstreamRecords?: boolean;
 }
 
 export interface RequestComment {
@@ -203,6 +220,8 @@ export interface CitizenAccount {
   paymentMode?: 'live' | 'sandbox';
   paymentVerifiedAt?: string;
   paymentSignature?: string;
+  watchlistConstituencies?: string[];
+  watchlistProjectIds?: string[];
 }
 
 export interface SystemUser {
@@ -254,6 +273,7 @@ export interface Application {
   adminDecisionNote?: string;
   decisionEmailSentAt?: string;
   decisionEmailStatus?: 'Sent' | 'Failed' | 'No Email';
+  trackingCode?: string;
 }
 
 export interface LiveUpdate {
@@ -354,6 +374,7 @@ export interface ContractorTenderApplication {
   linkedRequestId?: string;
   linkedContractId?: string;
   linkedSupplierId?: string;
+  trackingCode?: string;
 }
 
 export type IcdfmisCdfAccountType =
@@ -590,6 +611,32 @@ export interface IcdfmisProcessWorkflowRecord {
   dataEntryOfficer: string;
   remarks: string;
   lastActionDate: string;
+}
+
+export interface WardMeetingResolution {
+  id: string;
+  summary: string;
+  sector: string;
+  priorityRank: number;
+  linkedRequestId?: string;
+  linkedProjectId?: string;
+  recordedAt: string;
+}
+
+export interface WardMeeting {
+  id: string;
+  constituency: string;
+  wardName: string;
+  title: string;
+  meetingDate: string;
+  startTime?: string;
+  venue: string;
+  agendaSummary: string;
+  status: 'Scheduled' | 'Completed' | 'Cancelled';
+  rsvpCount: number;
+  chairpersonName: string;
+  resolutions: WardMeetingResolution[];
+  recordedAt: string;
 }
 
 

@@ -5,6 +5,7 @@ import crypto from "crypto";
 import { createServer as createViteServer } from "vite";
 import { GoogleGenAI, ThinkingLevel, Type } from "@google/genai";
 import dotenv from "dotenv";
+import nodemailer from "nodemailer";
 import {
   FREE_ZAMBIA_PAYMENT_GATEWAYS,
   FreePaymentProviderId,
@@ -175,7 +176,7 @@ Citizens can escalate corruption evidence via this portal or to the Anti-Corrupt
 async function startServer() {
   const app = express();
   const PORT = 3000;
-  app.use(express.json({ limit: "5mb" }));
+  app.use(express.json({ limit: "15mb" }));
 
   // Ensure uploads directory exists for announcement & document attachments
   const uploadsDir = path.join(process.cwd(), "uploads");
@@ -190,6 +191,218 @@ async function startServer() {
       geminiConfigured: Boolean(process.env.GEMINI_API_KEY?.trim()),
     })
   );
+
+  // ── EMAIL DELIVERY STATUS & MULTI-PROVIDER SERVER RELAY ──────────────────
+  const sanitizeEmailHeaderValue = (val: unknown, maxLen: number): string =>
+    String(val ?? "")
+      .replace(/[\r\n\0]+/g, " ")
+      .trim()
+      .slice(0, maxLen);
+
+  const isValidRelayEmail = (email: string): boolean =>
+    Boolean(
+      email &&
+        email.length <= 254 &&
+        !/[\r\n\0]/.test(email) &&
+        /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(email)
+    );
+
+  app.get("/api/email/status", (_req, res) => {
+    const smtpConfigured = Boolean(
+      process.env.SMTP_HOST?.trim() &&
+        process.env.SMTP_USER?.trim() &&
+        process.env.SMTP_PASS?.trim()
+    );
+    const resendConfigured = Boolean(process.env.RESEND_API_KEY?.trim());
+    const activeProvider = smtpConfigured
+      ? "smtp"
+      : resendConfigured
+        ? "resend"
+        : "emailjs-server";
+    return res.json({
+      ok: true,
+      smtpConfigured,
+      resendConfigured,
+      emailjsFallbackAvailable: true,
+      activeProvider,
+      adminEmail: sanitizeEmailHeaderValue(
+        process.env.EMAIL_ADMIN_TO || "kabandak3@gmail.com",
+        254
+      ),
+    });
+  });
+
+  app.post("/api/email/send", async (req, res) => {
+    try {
+      const body = req.body && typeof req.body === "object" ? req.body : {};
+      const rawToEmail = String(body.toEmail ?? "").trim();
+      if (/[\r\n\0]/.test(rawToEmail) || !isValidRelayEmail(rawToEmail)) {
+        return res.status(400).json({
+          ok: false,
+          provider: "none",
+          error: "A valid recipient email address is required.",
+        });
+      }
+
+      const toName = sanitizeEmailHeaderValue(body.toName || "Recipient", 120) || "Recipient";
+      const subject = sanitizeEmailHeaderValue(body.subject, 200);
+      const message = String(body.message ?? "").replace(/\0/g, "").trim().slice(0, 12_000);
+      const purpose = sanitizeEmailHeaderValue(body.purpose || subject, 200) || subject;
+      const otpField = String(body.otp ?? message).replace(/\0/g, "").trim().slice(0, 12_000);
+
+      if (!subject || !message) {
+        return res.status(400).json({
+          ok: false,
+          provider: "none",
+          error: "Email subject and message body are required.",
+        });
+      }
+
+      const errors: string[] = [];
+
+      // 1. Custom SMTP via Nodemailer when configured in environment secrets
+      const smtpHost = process.env.SMTP_HOST?.trim();
+      const smtpUser = process.env.SMTP_USER?.trim();
+      const smtpPass = process.env.SMTP_PASS?.trim();
+      if (smtpHost && smtpUser && smtpPass) {
+        try {
+          const port = Number(process.env.SMTP_PORT || 587);
+          const secure =
+            String(process.env.SMTP_SECURE || "").trim().toLowerCase() === "true" ||
+            port === 465;
+          const transporter = nodemailer.createTransport({
+            host: smtpHost,
+            port: Number.isFinite(port) && port > 0 ? port : 587,
+            secure,
+            auth: { user: smtpUser, pass: smtpPass },
+            connectionTimeout: 10_000,
+            socketTimeout: 12_000,
+          });
+          const fromAddr = sanitizeEmailHeaderValue(
+            process.env.SMTP_FROM || smtpUser,
+            254
+          );
+          await transporter.sendMail({
+            from: fromAddr,
+            to: rawToEmail,
+            subject,
+            text: message,
+          });
+          return res.json({
+            ok: true,
+            provider: "smtp",
+            status: 200,
+            message: `Email delivered via SMTP to ${rawToEmail}.`,
+          });
+        } catch (smtpErr: any) {
+          errors.push(`SMTP: ${smtpErr?.message || "delivery failed"}`);
+        }
+      }
+
+      // 2. Resend REST API when RESEND_API_KEY is configured
+      const resendKey = process.env.RESEND_API_KEY?.trim();
+      if (resendKey) {
+        try {
+          const resendFrom = sanitizeEmailHeaderValue(
+            process.env.RESEND_FROM ||
+              process.env.SMTP_FROM ||
+              "Zambia CDF Tracker <onboarding@resend.dev>",
+            254
+          );
+          const resendResp = await fetch("https://api.resend.com/emails", {
+            method: "POST",
+            headers: {
+              Authorization: `Bearer ${resendKey}`,
+              "Content-Type": "application/json",
+            },
+            body: JSON.stringify({
+              from: resendFrom,
+              to: [rawToEmail],
+              subject,
+              text: message,
+            }),
+            signal: AbortSignal.timeout(12_000),
+          });
+          if (resendResp.ok) {
+            return res.json({
+              ok: true,
+              provider: "resend",
+              status: resendResp.status,
+              message: `Email delivered via Resend to ${rawToEmail}.`,
+            });
+          }
+          const errText = await resendResp.text().catch(() => "");
+          errors.push(`Resend HTTP ${resendResp.status}${errText ? `: ${errText.slice(0, 140)}` : ""}`);
+        } catch (resendErr: any) {
+          errors.push(`Resend: ${resendErr?.message || "network error"}`);
+        }
+      }
+
+      // 3. Server-side EmailJS REST relay (works even when client-side iframe/adblockers block EmailJS)
+      const ejsServiceId = process.env.EMAILJS_SERVICE_ID?.trim() || "service_oes5mtu";
+      const ejsTemplateId = process.env.EMAILJS_TEMPLATE_ID?.trim() || "template_o5plcyg";
+      const ejsPublicKey = process.env.EMAILJS_PUBLIC_KEY?.trim() || "adyboht6l9p8svkgW";
+      const relayOrigin = `http://localhost:${PORT}`;
+
+      try {
+        const ejsResp = await fetch("https://api.emailjs.com/api/v1.0/email/send", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Origin: relayOrigin,
+          },
+          body: JSON.stringify({
+            service_id: ejsServiceId,
+            template_id: ejsTemplateId,
+            user_id: ejsPublicKey,
+            template_params: {
+              to_email: rawToEmail,
+              email: rawToEmail,
+              user_email: rawToEmail,
+              to_name: toName,
+              user_name: toName,
+              otp: otpField,
+              code: otpField,
+              otp_code: otpField,
+              verification_code: otpField,
+              subject,
+              purpose,
+              message,
+              body: message,
+              from_name: "CDF Fund Tracker",
+            },
+          }),
+          signal: AbortSignal.timeout(12_000),
+        });
+        const ejsText = await ejsResp.text().catch(() => "");
+        if (ejsResp.ok) {
+          return res.json({
+            ok: true,
+            provider: "emailjs-server",
+            status: ejsResp.status,
+            message: `Email queued via EmailJS relay to ${rawToEmail}.`,
+          });
+        }
+        errors.push(`EmailJS HTTP ${ejsResp.status}${ejsText ? `: ${ejsText.slice(0, 140)}` : ""}`);
+      } catch (ejsErr: any) {
+        errors.push(`EmailJS relay: ${ejsErr?.message || "network error"}`);
+      }
+
+      return res.status(502).json({
+        ok: false,
+        provider: "emailjs-server",
+        status: 502,
+        error: errors.join(" | ") || "All configured email providers failed to deliver.",
+      });
+    } catch (err: any) {
+      console.error("Email relay error:", err);
+      return res.status(500).json({
+        ok: false,
+        provider: "none",
+        error: err?.message || "Unexpected email relay error.",
+      });
+    }
+  });
 
   // ── UPLOAD ANY FILE (VIDEO, PDF, EXCEL, IMAGE, DOCS — UP TO 50MB) ──────────
   app.post(
@@ -764,6 +977,162 @@ ${JSON.stringify(safeItems)}`;
       res.json(payload);
     } catch (error: any) {
       sendGeminiError(res, error, "Failed to translate project titles.");
+    }
+  });
+
+  // ── 7B. SMART DOCUMENT, NRC, RECEIPT & QR SCANNER (Gemini 4 Interactions API) ──
+  app.post("/api/gemini/smart-scan", async (req, res) => {
+    const { imageDataUrl, mimeType, fileName, rawText, scanContext } = req.body || {};
+    const cleanText = typeof rawText === "string" ? rawText.trim() : "";
+    const cleanDataUrl = typeof imageDataUrl === "string" ? imageDataUrl.trim() : "";
+
+    if (!cleanDataUrl && !cleanText) {
+      return res.status(400).json({
+        ok: false,
+        error: "Provide an uploaded image/PDF document, camera frame, or document text to scan.",
+      });
+    }
+
+    const ai = createAiClient();
+    if (!ai) {
+      return res.status(503).json({
+        ok: false,
+        code: "GEMINI_NOT_CONFIGURED",
+        error: "Gemini API key is not configured on the server for OCR document scanning.",
+      });
+    }
+
+    let resolvedMime = typeof mimeType === "string" && mimeType.trim() ? mimeType.trim() : "";
+    let base64Payload = "";
+
+    if (cleanDataUrl) {
+      const dataUrlMatch = cleanDataUrl.match(/^data:([^;]+);base64,(.+)$/i);
+      if (dataUrlMatch) {
+        resolvedMime = resolvedMime || dataUrlMatch[1];
+        base64Payload = dataUrlMatch[2];
+      } else {
+        base64Payload = cleanDataUrl;
+      }
+      if (!resolvedMime) resolvedMime = "image/jpeg";
+    }
+
+    const isPdf = resolvedMime === "application/pdf" || /\.pdf$/i.test(String(fileName || ""));
+    const contextHint =
+      scanContext === "application"
+        ? "Focus on extracting applicant identity from a Zambian National Registration Card (NRC format XXXXXX/XX/X), admission/acceptance letter, cooperative certificate, mobile phone, email, and constituency."
+        : scanContext === "receipt"
+          ? "Focus on extracting supplier name, invoice or receipt number, date (YYYY-MM-DD), total amount in ZMW, and purchased items description from a Zambian supplier receipt/invoice."
+          : scanContext === "tender"
+            ? "Focus on extracting Zambian contractor company name, 10-digit ZRA TPIN, PACRA/NCC/ZPPA registration numbers, contact person, phone, email, and bid/tax clearance references."
+            : "Focus on extracting every tracking clue: Zambia CDF tracking codes (TRK-...), Reference IDs (APP-..., REQ-..., RPT-..., BID-..., P001), Zambian NRC (XXXXXX/XX/X), ZRA TPIN (10 digits), full name, phone number, email, receipt/voucher number, and QR URL parameters.";
+
+    const promptText = `You are a Zambian Constituency Development Fund (CDF) & iCDFMIS smart document OCR & verification parser.
+Inspect the supplied ${isPdf ? "PDF document" : base64Payload ? "document/card image" : "text"} carefully and extract accurate structured information.
+${contextHint}
+
+Rules:
+- Zambian NRC format is strictly 6 digits / 2 digits / 1 digit (e.g., "234561/10/1"). Normalize spaced or dashed NRCs into "XXXXXX/XX/X" if all 9 digits are clearly legible.
+- Return empty strings "" for unknown string fields, 0 for unknown amountZmw, and empty arrays [] for unknown list fields. Never invent or guess illegible digits.
+- Add concise notes in "warnings" if the image is blurry, cropped, shows a damaged NRC/seal, or appears mismatched.
+- If a QR link or URL like http://zambia-cdf-tracker-system.netlify.app/dashboard?track=TRK-... appears, place the tracking code inside trackingCodes.${
+      cleanText ? `\n\nSUPPLIED TEXT / QR PAYLOAD:\n${cleanText.slice(0, 6000)}` : ""
+    }`;
+
+    const contentParts: Array<Record<string, any>> = [];
+    if (base64Payload) {
+      contentParts.push({
+        type: isPdf ? "document" : "image",
+        mime_type: resolvedMime,
+        data: base64Payload,
+      });
+    }
+    contentParts.push({
+      type: "text",
+      text: promptText,
+    });
+
+    try {
+      const { result: interaction, modelUsed } = await runGeminiWithQuotaFallback<any>((model) =>
+        (ai as any).interactions.create({
+          model,
+          store: false,
+          input: contentParts,
+          system_instruction:
+            "You extract structured data from Zambian NRCs, CDF approval letters, school admission slips, supplier receipts, and contractor certificates. Respond strictly in JSON.",
+          response_format: {
+            type: "text",
+            mime_type: "application/json",
+            schema: {
+              type: "object",
+              properties: {
+                documentType: { type: "string" },
+                confidence: { type: "string" },
+                nrc: { type: "string" },
+                trackingCodes: { type: "array", items: { type: "string" } },
+                referenceIds: { type: "array", items: { type: "string" } },
+                fullName: { type: "string" },
+                phone: { type: "string" },
+                email: { type: "string" },
+                tpin: { type: "string" },
+                constituency: { type: "string" },
+                ward: { type: "string" },
+                institutionOrBusiness: { type: "string" },
+                receiptOrVoucherNo: { type: "string" },
+                date: { type: "string" },
+                amountZmw: { type: "number" },
+                summary: { type: "string" },
+                warnings: { type: "array", items: { type: "string" } },
+              },
+              required: [
+                "documentType",
+                "confidence",
+                "nrc",
+                "trackingCodes",
+                "referenceIds",
+                "fullName",
+                "phone",
+                "email",
+                "tpin",
+                "constituency",
+                "institutionOrBusiness",
+                "receiptOrVoucherNo",
+                "amountZmw",
+                "summary",
+                "warnings",
+              ],
+            },
+          },
+        })
+      );
+
+      const rawOutput = (interaction?.output_text || "{}").trim();
+      const parsed = JSON.parse(rawOutput);
+
+      res.json({
+        ok: true,
+        model: modelUsed,
+        extracted: {
+          documentType: String(parsed.documentType || "Document"),
+          confidence: String(parsed.confidence || "medium"),
+          nrc: String(parsed.nrc || "").trim(),
+          trackingCodes: Array.isArray(parsed.trackingCodes) ? parsed.trackingCodes.map((x: any) => String(x).trim()).filter(Boolean) : [],
+          referenceIds: Array.isArray(parsed.referenceIds) ? parsed.referenceIds.map((x: any) => String(x).trim()).filter(Boolean) : [],
+          fullName: String(parsed.fullName || "").trim(),
+          phone: String(parsed.phone || "").trim(),
+          email: String(parsed.email || "").trim(),
+          tpin: String(parsed.tpin || "").trim(),
+          constituency: String(parsed.constituency || "").trim(),
+          ward: String(parsed.ward || "").trim(),
+          institutionOrBusiness: String(parsed.institutionOrBusiness || "").trim(),
+          receiptOrVoucherNo: String(parsed.receiptOrVoucherNo || "").trim(),
+          date: String(parsed.date || "").trim(),
+          amountZmw: Number(parsed.amountZmw) || 0,
+          summary: String(parsed.summary || "").trim(),
+          warnings: Array.isArray(parsed.warnings) ? parsed.warnings.map((w: any) => String(w).trim()).filter(Boolean) : [],
+        },
+      });
+    } catch (error: any) {
+      sendGeminiError(res, error, "Smart document scan failed. Please verify image clarity or try again.");
     }
   });
 

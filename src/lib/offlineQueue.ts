@@ -1,4 +1,4 @@
-import { Announcement, Project, ProjectRequest, Report } from '../types';
+import { Announcement, DeletedProjectRequest, Project, ProjectRequest, Report } from '../types';
 
 export const OFFLINE_CACHE_KEY = 'cdf_offline_cache_v1';
 export const OFFLINE_QUEUE_KEY = 'cdf_offline_queue_v1';
@@ -9,6 +9,7 @@ export interface OfflineSnapshotCache {
   projects: Project[];
   reports: Report[];
   requests: ProjectRequest[];
+  deletedRequests?: DeletedProjectRequest[];
   announcements: Announcement[];
 }
 
@@ -66,6 +67,7 @@ export function saveOfflineSnapshotCache(
     projects: data.projects ?? existing?.projects ?? [],
     reports: data.reports ?? existing?.reports ?? [],
     requests: data.requests ?? existing?.requests ?? [],
+    deletedRequests: data.deletedRequests ?? existing?.deletedRequests ?? [],
     announcements: data.announcements ?? existing?.announcements ?? [],
   };
 
@@ -106,6 +108,7 @@ export function loadOfflineSnapshotCache(
       projects: Array.isArray(parsed.projects) ? parsed.projects : [],
       reports: Array.isArray(parsed.reports) ? parsed.reports : [],
       requests: Array.isArray(parsed.requests) ? parsed.requests : [],
+      deletedRequests: Array.isArray(parsed.deletedRequests) ? parsed.deletedRequests : [],
       announcements: Array.isArray(parsed.announcements) ? parsed.announcements : [],
     };
   } catch {

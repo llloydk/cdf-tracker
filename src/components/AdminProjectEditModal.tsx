@@ -27,7 +27,11 @@ import { compressImageToBudget, processAttachmentFile } from '../lib/imageUtils'
 import { estimateDocumentBytes, formatFileSize, getAttachmentKind, sanitizeForFirestore } from '../lib/appHelpers';
 import { API_BASE_URL } from '../lib/apiBase';
 import { resolveConstituencyCenter } from '../lib/zambiaGeo';
-import { extractJpegExifGps, verifyPhotoAgainstProjectGps } from '../lib/geoVerification';
+import {
+  captureDeviceGpsCoordinates,
+  extractJpegExifGps,
+  verifyPhotoAgainstProjectGps,
+} from '../lib/geoVerification';
 import { zmw } from '../utils';
 
 interface AdminProjectEditModalProps {
@@ -97,6 +101,9 @@ export const AdminProjectEditModal: React.FC<AdminProjectEditModalProps> = ({
   const [msDate, setMsDate] = useState(todayStr);
   const [msLat, setMsLat] = useState<number | undefined>(undefined);
   const [msLng, setMsLng] = useState<number | undefined>(undefined);
+  const [msAccuracyMeters, setMsAccuracyMeters] = useState<number | undefined>(undefined);
+  const [msCaptureSource, setMsCaptureSource] = useState<'browser_gps' | 'exif_jpeg' | 'manual' | undefined>(undefined);
+  const [msLinkedIpc, setMsLinkedIpc] = useState('');
   const [msPhotoUrl, setMsPhotoUrl] = useState('');
   const [msGpsNote, setMsGpsNote] = useState('');
   const [msError, setMsError] = useState('');
@@ -458,6 +465,8 @@ export const AdminProjectEditModal: React.FC<AdminProjectEditModalProps> = ({
       if (exifCoords) {
         setMsLat(exifCoords.lat);
         setMsLng(exifCoords.lng);
+        setMsAccuracyMeters(undefined);
+        setMsCaptureSource('exif_jpeg');
         const check = verifyPhotoAgainstProjectGps(exifCoords.lat, exifCoords.lng, previewProject);
         setMsGpsNote(
           check.verified
@@ -475,30 +484,23 @@ export const AdminProjectEditModal: React.FC<AdminProjectEditModalProps> = ({
     }
   };
 
-  const handleCaptureDeviceGpsForPhoto = () => {
+  const handleCaptureDeviceGpsForPhoto = async () => {
     setMsError('');
-    if (!navigator.geolocation) {
-      setMsError('Device GPS geolocation is unavailable in this browser.');
-      return;
+    try {
+      const gps = await captureDeviceGpsCoordinates();
+      setMsLat(gps.lat);
+      setMsLng(gps.lng);
+      setMsAccuracyMeters(gps.accuracyMeters);
+      setMsCaptureSource('browser_gps');
+      const check = verifyPhotoAgainstProjectGps(gps.lat, gps.lng, previewProject);
+      setMsGpsNote(
+        check.verified
+          ? `Device GPS verified: ${check.distanceKm} km from site (±${gps.accuracyMeters}m)`
+          : `Device GPS mismatch: ${check.distanceKm} km from site (±${gps.accuracyMeters}m)`
+      );
+    } catch (err: any) {
+      setMsError(err?.message || 'Could not read device GPS location.');
     }
-    navigator.geolocation.getCurrentPosition(
-      (pos) => {
-        const lat = Number(pos.coords.latitude.toFixed(6));
-        const lng = Number(pos.coords.longitude.toFixed(6));
-        setMsLat(lat);
-        setMsLng(lng);
-        const check = verifyPhotoAgainstProjectGps(lat, lng, previewProject);
-        setMsGpsNote(
-          check.verified
-            ? `Device GPS verified: ${check.distanceKm} km from site`
-            : `Device GPS mismatch: ${check.distanceKm} km from site`
-        );
-      },
-      () => {
-        setMsError('Could not read device GPS location. Ensure location permission is granted.');
-      },
-      { enableHighAccuracy: true, timeout: 6000 }
-    );
   };
 
   const handleAddMilestonePhoto = async () => {
@@ -517,6 +519,9 @@ export const AdminProjectEditModal: React.FC<AdminProjectEditModalProps> = ({
       takenAt: msDate || todayStr,
       uploadedBy: adminActorLabel,
       ...(msLat != null && msLng != null ? { lat: msLat, lng: msLng } : {}),
+      ...(msAccuracyMeters != null ? { accuracyMeters: msAccuracyMeters } : {}),
+      ...(msCaptureSource ? { captureSource: msCaptureSource } : {}),
+      ...(msLinkedIpc.trim() ? { linkedIpcNumber: msLinkedIpc.trim().toUpperCase() } : {}),
       ...(gpsCheck.distanceKm != null ? { gpsDistanceKm: gpsCheck.distanceKm } : {}),
       gpsVerified: gpsCheck.verified,
       gpsStatus: gpsCheck.status,
@@ -544,8 +549,11 @@ export const AdminProjectEditModal: React.FC<AdminProjectEditModalProps> = ({
       setMilestonePhotos(nextPhotos);
       setMsPhotoUrl('');
       setMsCaption('');
+      setMsLinkedIpc('');
       setMsLat(undefined);
       setMsLng(undefined);
+      setMsAccuracyMeters(undefined);
+      setMsCaptureSource(undefined);
       setMsGpsNote('');
       setSaveNotice('Milestone photo & GPS verification saved to live timeline.');
     } catch (err: any) {
@@ -1172,7 +1180,7 @@ export const AdminProjectEditModal: React.FC<AdminProjectEditModalProps> = ({
               </div>
             </div>
 
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
+            <div className="grid grid-cols-1 sm:grid-cols-4 gap-3 text-xs">
               <div className="space-y-1">
                 <label className="text-slate-700 font-semibold block">Milestone Stage</label>
                 <select
@@ -1192,6 +1200,16 @@ export const AdminProjectEditModal: React.FC<AdminProjectEditModalProps> = ({
                   value={msDate}
                   onChange={(e) => setMsDate(e.target.value)}
                   className="w-full px-3 py-2 border border-bo rounded-xl text-xs bg-white focus:outline-none focus:border-forest"
+                />
+              </div>
+              <div className="space-y-1">
+                <label className="text-slate-700 font-semibold block">Linked IPC No.</label>
+                <input
+                  type="text"
+                  placeholder="e.g. IPC-01"
+                  value={msLinkedIpc}
+                  onChange={(e) => setMsLinkedIpc(e.target.value)}
+                  className="w-full px-3 py-2 border border-bo rounded-xl text-xs font-mono bg-white focus:outline-none focus:border-forest"
                 />
               </div>
               <div className="space-y-1">

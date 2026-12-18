@@ -12,6 +12,7 @@ import {
   normalizePhoneDigits,
   summarizeSupportTrackers,
 } from './icdfmisTrackingEngine';
+import { getRecordTrackingCode } from './trackingCode';
 import { Application, ProjectRequest, SupportFundTrackerRecord } from '../types';
 
 test('maskNrcPublic conceals sensitive leading NRC digits while keeping suffix identifiable', () => {
@@ -221,6 +222,18 @@ test('buildMergedSupportTrackers preserves all applicant NRC, phone, email & cat
   // Track by any applicant field (guardian name, collateral, institution)
   assert.equal(matchesSupportTrackerQuery(computed.find((c) => c.tracker.sourceId === 'APP-902')!, 'Joseph Sichone'), true);
   assert.equal(matchesSupportTrackerQuery(computed.find((c) => c.tracker.sourceId === 'APP-901')!, 'Chattel Charge'), true);
+  // Track by full deterministic TRK-...-XXXX code, prefix TRK-..., raw ID, and pasted QR URL
+  const reqComputed = computed.find((c) => c.tracker.sourceId === 'REQ-801')!;
+  const fullReqCode = getRecordTrackingCode('REQ-801');
+  assert.equal(matchesSupportTrackerQuery(reqComputed, fullReqCode), true);
+  assert.equal(matchesSupportTrackerQuery(reqComputed, 'TRK-REQ-801'), true);
+  assert.equal(
+    matchesSupportTrackerQuery(
+      reqComputed,
+      `http://zambia-cdf-tracker-system.netlify.app/dashboard?track=${fullReqCode}`
+    ),
+    true
+  );
 
   const kpis = summarizeSupportTrackers(computed);
   assert.equal(kpis.totalTrackedItems, 3);

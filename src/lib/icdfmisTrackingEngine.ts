@@ -11,6 +11,7 @@ import {
 } from '../types';
 import { inferDistrictForConstituency } from './icdfmisData';
 import { toDeletedIdSet } from './deletedRecords';
+import { getRecordTrackingCode, matchesRecordSearch } from './trackingCode';
 
 export type UtilizationState =
   | 'Awaiting Disbursement'
@@ -80,49 +81,41 @@ export function matchesSupportTrackerQuery(
   row: ComputedSupportTrackerMetrics,
   rawQuery: string
 ): boolean {
-  const q = rawQuery.trim().toLowerCase();
+  const q = rawQuery.trim();
   if (!q) return true;
 
   const t = row.tracker;
-  const hay = [
-    t.sourceId,
-    t.id,
-    t.title,
-    t.beneficiaryName,
-    t.constituency,
-    t.category,
-    t.sourceStatus,
-    t.nrc,
-    t.phone,
-    t.email,
-    t.businessName,
-    t.businessSector,
-    t.loanCollateral,
-    t.institution,
-    t.levelOfStudy,
-    t.guardianName,
-    t.farmSize,
-    t.farmingType,
-    t.projectSector,
-    t.beneficiaries,
-    t.notes,
-    ...(t.utilizationItems || []).flatMap((u) => [u.description, u.supplierName, u.receiptNo, u.category]),
-    ...(t.loanRepayments || []).flatMap((r) => [r.receiptNo, r.channel, r.notes, r.recordedBy]),
-  ]
-    .filter(Boolean)
-    .join(' ')
-    .toLowerCase();
+  const canonicalCode = getRecordTrackingCode(t.sourceId);
 
-  if (hay.includes(q)) return true;
-
-  const qNormNrc = normalizeNrcDigits(rawQuery);
-  if (qNormNrc && normalizeNrcDigits(t.nrc).includes(qNormNrc)) return true;
-
-  const qNormPhone = normalizePhoneDigits(rawQuery);
-  const tNormPhone = normalizePhoneDigits(t.phone);
-  if (qNormPhone.length >= 3 && tNormPhone && tNormPhone.includes(qNormPhone)) return true;
-
-  return false;
+  return matchesRecordSearch(q, {
+    id: t.sourceId,
+    trackingCode: canonicalCode,
+    extraIds: [t.id, t.linkedProjectId],
+    nrc: t.nrc,
+    phone: t.phone,
+    email: t.email,
+    textFields: [
+      t.title,
+      t.beneficiaryName,
+      t.constituency,
+      t.category,
+      t.sourceStatus,
+      t.pipelineStage,
+      t.businessName,
+      t.businessSector,
+      t.loanCollateral,
+      t.institution,
+      t.levelOfStudy,
+      t.guardianName,
+      t.farmSize,
+      t.farmingType,
+      t.projectSector,
+      t.beneficiaries,
+      t.notes,
+      ...(t.utilizationItems || []).flatMap((u) => [u.description, u.supplierName, u.receiptNo, u.category]),
+      ...(t.loanRepayments || []).flatMap((r) => [r.receiptNo, r.channel, r.notes, r.recordedBy]),
+    ],
+  });
 }
 
 export interface SupportTrackerFilterOptions {

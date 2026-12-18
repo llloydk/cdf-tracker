@@ -168,3 +168,26 @@
 .animate-caret-blink {
   animation: cdfCaretBlink 750ms steps(2, start) infinite;
 }
+
+@media print {
+  header,
+  nav,
+  footer,
+  .no-print {
+    display: none !important;
+  }
+
+  body {
+    background: #ffffff !important;
+    color: #0f172a !important;
+  }
+
+  .qr-print-sheet {
+    border: 1.5px solid #0f172a !important;
+    box-shadow: none !important;
+    break-inside: avoid;
+    page-break-inside: avoid;
+    background: #ffffff !important;
+    padding: 20px !important;
+  }
+}

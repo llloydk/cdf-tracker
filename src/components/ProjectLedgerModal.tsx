@@ -26,6 +26,8 @@ import { calculateProjectMetrics } from '../lib/cdfCalculations';
 import { formatFileSize, getAttachmentKind } from '../lib/appHelpers';
 import { verifyPhotoAgainstProjectGps } from '../lib/geoVerification';
 import { ProjectVerificationSummary } from '../lib/communityWatchlist';
+import { getRecordTrackingCode } from '../lib/statusTracker';
+import { QrTrackingModalTrigger } from './QrTrackingModalTrigger';
 import { zmw } from '../utils';
 
 interface ProjectLedgerModalProps {
@@ -40,6 +42,8 @@ interface ProjectLedgerModalProps {
   onClose: () => void;
   onOpenAdminEdit: () => void;
   onInspectContractor?: (contractorName: string) => void;
+  onInspectConstituency?: (constituencyName: string) => void;
+  onOpenLiveDashboard?: (codeOrId: string) => void;
   onPreviewAttachment: (att: ExpenditureAttachment) => void;
 }
 
@@ -61,6 +65,8 @@ export const ProjectLedgerModal: React.FC<ProjectLedgerModalProps> = ({
   onClose,
   onOpenAdminEdit,
   onInspectContractor,
+  onInspectConstituency,
+  onOpenLiveDashboard,
   onPreviewAttachment,
 }) => {
   const metrics = calculateProjectMetrics(project);
@@ -106,11 +112,31 @@ export const ProjectLedgerModal: React.FC<ProjectLedgerModalProps> = ({
             <h3 className="font-serif font-bold text-lg leading-snug mt-0.5 text-white">
               {project.name}
             </h3>
-            <p className="text-xs text-slate-300 mt-1">
-              {project.id} · {project.constituency} Constituency · {mpName}
+            <p className="text-xs text-slate-300 mt-1 flex flex-wrap items-center gap-1.5">
+              <span>{project.id} ·</span>
+              {onInspectConstituency ? (
+                <button
+                  type="button"
+                  onClick={() => onInspectConstituency(project.constituency)}
+                  className="text-emerald-300 hover:text-emerald-200 underline cursor-pointer font-medium"
+                >
+                  {project.constituency} Constituency
+                </button>
+              ) : (
+                <span>{project.constituency} Constituency</span>
+              )}
+              <span>· {mpName}</span>
             </p>
-            {(metrics.latestContractor || onToggleWatch) && (
               <div className="text-xs text-slate-300 mt-1.5 flex flex-wrap items-center gap-2.5">
+                <QrTrackingModalTrigger
+                  refId={project.id}
+                  trackingCode={getRecordTrackingCode(project.id, project.trackingCode)}
+                  kindLabel="CDF Registry Project"
+                  title={project.name}
+                  constituency={project.constituency}
+                  status={project.status}
+                  onOpenLiveDashboard={onOpenLiveDashboard}
+                />
                 {metrics.latestContractor && (
                   <>
                     <span className="inline-flex items-center gap-1.5">
@@ -144,7 +170,6 @@ export const ProjectLedgerModal: React.FC<ProjectLedgerModalProps> = ({
                   </button>
                 )}
               </div>
-            )}
           </div>
           <button
             type="button"
@@ -495,12 +520,14 @@ export const ProjectLedgerModal: React.FC<ProjectLedgerModalProps> = ({
                         <div className="space-y-1 pt-1 border-t border-bo/60">
                           <div className="text-[10px] text-mu font-mono tabular-nums">
                             {latest.takenAt} · {latest.uploadedBy}
+                            {latest.linkedIpcNumber ? ` · ${latest.linkedIpcNumber}` : ''}
                           </div>
                           {gpsCheck.status === 'verified' ? (
                             <div className="inline-flex items-center gap-1 text-[10px] font-semibold text-emerald-700 tabular-nums">
                               <CheckCircle className="w-3 h-3 shrink-0" />
                               <span>
                                 GPS Verified{gpsCheck.distanceKm != null ? ` (${gpsCheck.distanceKm} km)` : ''}
+                                {latest.accuracyMeters ? ` · ±${latest.accuracyMeters}m` : ''}
                               </span>
                             </div>
                           ) : gpsCheck.status === 'mismatch' ? (

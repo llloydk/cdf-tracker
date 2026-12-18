@@ -57,15 +57,20 @@ import {
   Building2,
   Bell,
   Scale,
+  RotateCcw,
+  Calendar,
+  Inbox,
+  Award,
+  LayoutDashboard,
 } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 
 import { db, handleFirestoreError, OperationType } from './lib/firebase';
 import { seedDatabase, DEF_PROJECTS, enrichSeededProjectsWithContractors } from './lib/dbSeeder';
 import { ALL_CONSTITUENCIES, ALL_CONSTITUENCIES_ENRICHED, ConstituencyInfo } from './constituencies';
-import { Project, ProjectPipelineStage, Report, ProjectRequest, PaymentMethod, CitizenAccount, SystemUser, Application, LiveUpdate, Announcement, AnnouncementAttachment, RequestComment, ExpenditureAttachment, WdcCommittee, AppraisalRecord, IcdfmisAppraisalStage, ContractIpcRecord, CashbookVoucherRecord, SupportFundTrackerRecord, SupportPipelineStage, LoanRepaymentInstallment, IcdfmisSupplierAccount, IcdfmisRequisitionRecord, IcdfmisBursaryScheduleRecord, IcdfmisProcessWorkflowRecord, ContractorTenderApplication, TenderPipelineStage, DepartmentalReviewEntry } from './types';
+import { Project, ProjectPipelineStage, Report, ProjectRequest, DeletedProjectRequest, PaymentMethod, CitizenAccount, SystemUser, Application, LiveUpdate, Announcement, AnnouncementAttachment, RequestComment, ExpenditureAttachment, WdcCommittee, AppraisalRecord, IcdfmisAppraisalStage, ContractIpcRecord, CashbookVoucherRecord, SupportFundTrackerRecord, SupportPipelineStage, LoanRepaymentInstallment, IcdfmisSupplierAccount, IcdfmisRequisitionRecord, IcdfmisBursaryScheduleRecord, IcdfmisProcessWorkflowRecord, ContractorTenderApplication, TenderPipelineStage, DepartmentalReviewEntry, WardMeeting } from './types';
 import { zmw, sClass, sLabel, hashPassword, expCSV } from './utils';
-import { sendOtpEmail, sendDecisionEmail } from './lib/emailService';
+import { sendOtpEmailDetailed, sendDecisionEmailDetailed, sendReportNotificationDetailed } from './lib/emailService';
 import { sendDecisionSms } from './lib/smsService';
 import { API_BASE_URL, checkGeminiConfigured } from './lib/apiBase';
 import {
@@ -76,6 +81,8 @@ import {
   resolveProjectMp,
   calculateDashboardSummary,
   normalizeConstituencyKey,
+  resolveCanonicalConstituencyName,
+  mergeCanonicalAndDbConstituencies,
   CDF_PER_CONSTITUENCY,
 } from './lib/cdfCalculations';
 import { AdminProjectEditModal } from './components/AdminProjectEditModal';
@@ -120,6 +127,9 @@ import { TypedHeroHeadline } from './components/TypedHeroHeadline';
 import { ContractorScorecardPanel } from './components/ContractorScorecardPanel';
 import { OfflineBandwidthToolbar, useOnlineStatus } from './components/PwaControls';
 import { CaseStatusTrackerCard } from './components/CaseStatusTrackerCard';
+import { CitizenDashboardPanel } from './components/CitizenDashboardPanel';
+import { QrTrackingModalTrigger } from './components/QrTrackingModalTrigger';
+import { SmartDocumentScanner, SmartScanResult } from './components/SmartDocumentScanner';
 import { ConstituencyReportCardModal } from './components/ConstituencyReportCardModal';
 import { WatchlistModal } from './components/WatchlistModal';
 import {
@@ -161,6 +171,7 @@ import { StageMovementTable } from './components/StageMovementTable';
 import { InstitutionalRoleLensBar, MacroTreasurySplitPanel } from './components/MacroTreasurySplitPanel';
 import {
   AdminProgressDispatch,
+  AdminProgressTabId,
   BuildAdminProgressInput,
   buildAdminProgressDispatch,
   formatAdminProgressToast,
@@ -174,6 +185,12 @@ import {
   toDeletedIdSet,
   unmarkRecordDeleted,
 } from './lib/deletedRecords';
+import {
+  buildDeletedRequestRecord,
+  hasRequestDownstreamRecords,
+  partitionAdminRequests,
+  restoreRequestFromDeleted,
+} from './lib/requestArchive';
 import {
   computeSubsidizedLoanEstimate,
   MLGRD_GRANT_CEILING_GUIDELINE_ZMW,
@@ -253,19 +270,36 @@ import {
 } from './lib/tenderPipeline';
 import { inferDistrictForConstituency } from './lib/icdfmisData';
 import { compileContractorScorecards } from './lib/contractorScorecard';
-import { computeStatutoryCompliance } from './lib/statutoryCompliance';
+import {
+  computeConstituencyTransparencyRankings,
+  computeNationalSectorBenchmarks,
+  computeStatutoryCompliance,
+  evaluateStatutoryComplianceAlerts,
+} from './lib/statutoryCompliance';
 import { ConstituencyReportCardInput } from './lib/reportCardGenerator';
 import {
+  generateTrackingCode,
+  getRecordTrackingCode,
+  isDashboardRouteInUrl,
   loadRecentSubmissionRefs,
+  parseTrackingRefFromUrl,
   RecentSubmissionRef,
   saveRecentSubmissionRef,
 } from './lib/statusTracker';
+import { matchesRecordSearch, normalizeAlnum } from './lib/trackingCode';
+import { ActionInboxItem, buildUnifiedActionInbox } from './lib/actionInbox';
+import { mergeWardMeetings } from './lib/wardMeetings';
+import { UnifiedActionInbox } from './components/UnifiedActionInbox';
+import { WardMeetingsPanel } from './components/WardMeetingsPanel';
+import { TransparencyRankingsPanel } from './components/TransparencyRankingsPanel';
+import { StatutoryAlertsBanner } from './components/StatutoryAlertsBanner';
 import {
   CommunityWatchlist,
   loadProjectVerifications,
   loadWatchlist,
   ProjectVerificationsMap,
   recordProjectSiteVerification,
+  saveWatchlist,
   toggleWatchedConstituency,
   toggleWatchedProject,
 } from './lib/communityWatchlist';
@@ -307,11 +341,29 @@ function cleanAuditText(text: string): string {
 }
 
 export default function App() {
+  const [externalTrackRef, setExternalTrackRef] = useState<string | null>(() => {
+    if (typeof window === 'undefined') return null;
+    return parseTrackingRefFromUrl(window.location.search, window.location.pathname);
+  });
+
   // Navigation & Tabs (persisted in sessionStorage so mobile camera/picker tab reloads resume seamlessly)
-  const [activeTab, setActiveTab] = useState<'projects' | 'constituencies' | 'contractors' | 'analytics' | 'report' | 'requests' | 'announcements' | 'support' | 'pricing' | 'admin'>(() => {
+  const [activeTab, setActiveTab] = useState<'projects' | 'constituencies' | 'ward_meetings' | 'contractors' | 'analytics' | 'report' | 'requests' | 'announcements' | 'support' | 'dashboard' | 'pricing' | 'admin'>(() => {
     try {
+      if (
+        typeof window !== 'undefined' &&
+        isDashboardRouteInUrl(window.location.search, window.location.pathname)
+      ) {
+        return 'dashboard';
+      }
       const saved = sessionStorage.getItem('cdf_active_tab');
-      if (saved && ['projects', 'constituencies', 'contractors', 'analytics', 'report', 'requests', 'announcements', 'support', 'pricing', 'admin'].includes(saved)) {
+      if (
+        saved &&
+        ['projects', 'constituencies', 'ward_meetings', 'contractors', 'analytics', 'report', 'requests', 'announcements', 'support', 'dashboard', 'pricing', 'admin'].includes(saved)
+      ) {
+        if (saved === 'dashboard') {
+          const hasSession = Boolean(localStorage.getItem('citizen_account') || localStorage.getItem('system_user'));
+          if (!hasSession) return 'projects';
+        }
         return saved as any;
       }
     } catch {}
@@ -352,6 +404,7 @@ export default function App() {
   const [projects, setProjects] = useState<Project[]>(DEF_PROJECTS);
   const [reports, setReports] = useState<Report[]>([]);
   const [requests, setRequests] = useState<ProjectRequest[]>([]);
+  const [deletedRequests, setDeletedRequests] = useState<DeletedProjectRequest[]>([]);
 
   // Offline PWA, Low-Bandwidth Mode, and Contractor Scorecard state
   const isOnline = useOnlineStatus();
@@ -375,6 +428,9 @@ export default function App() {
   );
   const [allReports, setAllReports] = useState<Report[]>(() => initialOfflineSnapshot?.reports || []);
   const [allRequests, setAllRequests] = useState<ProjectRequest[]>(() => initialOfflineSnapshot?.requests || []);
+  const [allDeletedRequests, setAllDeletedRequests] = useState<DeletedProjectRequest[]>(
+    () => initialOfflineSnapshot?.deletedRequests || []
+  );
   const [paymentMethods, setPaymentMethods] = useState<PaymentMethod[]>([]);
   const [dbConstituencies, setDbConstituencies] = useState<ConstituencyInfo[]>(ALL_CONSTITUENCIES_ENRICHED);
   const [flaggedProjectIds, setFlaggedProjectIds] = useState<Set<string>>(() => {
@@ -396,8 +452,29 @@ export default function App() {
   const [reviewModalRecord, setReviewModalRecord] = useState<ReviewableWorkflowRecord | null>(null);
   const [reviewingModuleRecord, setReviewingModuleRecord] = useState<ReviewableIcdfmisModuleRecord | null>(null);
   const [focusedVoucherId, setFocusedVoucherId] = useState<string | null>(null);
+  const [inspectedAdminConstName, setInspectedAdminConstName] = useState<string | null>(null);
+  const [dbWardMeetings, setDbWardMeetings] = useState<WardMeeting[]>([]);
   const [deletedRecordsMap, setDeletedRecordsMap] = useState<DeletedRecordsMap>(() => loadDeletedRecordsMap());
   const [adminProgressDispatch, setAdminProgressDispatch] = useState<AdminProgressDispatch | null>(null);
+
+  const openLiveStatusDashboard = useCallback((refId: string) => {
+    const clean = refId.trim();
+    if (!clean) return;
+    setExternalTrackRef(clean);
+    setActiveTab('dashboard');
+    try {
+      const url = new URL(window.location.href);
+      url.pathname = '/dashboard';
+      url.searchParams.set('track', clean);
+      window.history.replaceState({}, '', url.toString());
+    } catch {}
+    window.setTimeout(() => {
+      const el = document.getElementById('citizen-case-status-tracker-section');
+      if (el && typeof el.scrollIntoView === 'function') {
+        el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      }
+    }, 120);
+  }, []);
 
   const notifyAdminProgress = useCallback((input: BuildAdminProgressInput) => {
     const dispatch = buildAdminProgressDispatch(input);
@@ -415,10 +492,16 @@ export default function App() {
     setDeletedRecordsMap((prev) => unmarkRecordDeleted(prev, scope, id));
   }, []);
 
-  const activeConstituencies = useMemo(() => {
-    const delSet = new Set(deletedRecordsMap.constituencies || []);
-    return delSet.size === 0 ? dbConstituencies : dbConstituencies.filter((c) => !delSet.has(c.name));
-  }, [dbConstituencies, deletedRecordsMap.constituencies]);
+  const baseActiveConstituencies = useMemo(
+    () =>
+      mergeCanonicalAndDbConstituencies(
+        ALL_CONSTITUENCIES_ENRICHED,
+        dbConstituencies,
+        [],
+        deletedRecordsMap.constituencies
+      ),
+    [dbConstituencies, deletedRecordsMap.constituencies]
+  );
 
   const activeReports = useMemo(
     () => filterOutDeleted(allReports, deletedRecordsMap.reports),
@@ -447,10 +530,21 @@ export default function App() {
 
   const mergedAllProjects = useMemo(() => {
     const activeBase = filterOutDeleted<Project>(allProjects, deletedRecordsMap.projects);
-    const withPromotedRequests = mergePromotedRequestProjects(activeBase, activeRequests, activeConstituencies);
-    const withTender = mergeTenderProjects(withPromotedRequests, activeTenderBids, activeAnnouncements, activeConstituencies);
+    const withPromotedRequests = mergePromotedRequestProjects(activeBase, activeRequests, baseActiveConstituencies);
+    const withTender = mergeTenderProjects(withPromotedRequests, activeTenderBids, activeAnnouncements, baseActiveConstituencies);
     return filterOutDeleted(withTender, deletedRecordsMap.projects);
-  }, [allProjects, activeRequests, activeTenderBids, activeAnnouncements, activeConstituencies, deletedRecordsMap.projects]);
+  }, [allProjects, activeRequests, activeTenderBids, activeAnnouncements, baseActiveConstituencies, deletedRecordsMap.projects]);
+
+  const activeConstituencies = useMemo(
+    () =>
+      mergeCanonicalAndDbConstituencies(
+        ALL_CONSTITUENCIES_ENRICHED,
+        dbConstituencies,
+        mergedAllProjects,
+        deletedRecordsMap.constituencies
+      ),
+    [dbConstituencies, mergedAllProjects, deletedRecordsMap.constituencies]
+  );
   const allProjectsRef = useRef<Project[]>(mergedAllProjects);
   allProjectsRef.current = mergedAllProjects;
   const flaggedProjectIdsRef = useRef<Set<string>>(flaggedProjectIds);
@@ -870,11 +964,13 @@ export default function App() {
   const [reqFeedback, setReqFeedback] = useState('');
   const [lastSubmittedRequest, setLastSubmittedRequest] = useState<{
     id: string;
+    trackingCode?: string;
     name: string;
     constituency: string;
     stage: ProjectPipelineStage;
   } | null>(null);
   const [requestSortMode, setRequestSortMode] = useState<'votes' | 'date'>('votes');
+  const [publicReqViewTab, setPublicReqViewTab] = useState<'active' | 'approved' | 'deleted'>('active');
   const [commentDrafts, setCommentDrafts] = useState<Record<string, string>>({});
   const [commenterName, setCommenterName] = useState('');
 
@@ -907,14 +1003,13 @@ export default function App() {
   const [appFeedback, setAppFeedback] = useState('');
   const [lastSubmittedApp, setLastSubmittedApp] = useState<{
     id: string;
+    trackingCode?: string;
     applicantName: string;
     category: Application['category'];
     constituency: string;
     stage: SupportPipelineStage;
   } | null>(null);
   const [selectedApplication, setSelectedApplication] = useState<Application | null>(null);
-  const [nrcLookupQuery, setNrcLookupQuery] = useState('');
-  const [nrcLookupMessage, setNrcLookupMessage] = useState('');
   const [aiAppAnalysis, setAiAppAnalysis] = useState('');
   const [aiAppAnalysisLoading, setAiAppAnalysisLoading] = useState(false);
   const [aiAppNotice, setAiAppNotice] = useState<string | null>(null);
@@ -955,16 +1050,16 @@ export default function App() {
   const [newProjMp, setNewProjMp] = useState('');
   const [newProjStatus, setNewProjStatus] = useState<'planned' | 'ongoing' | 'stalled' | 'complete'>('planned');
 
-  // Admin Sub-Tab
-  const [adminSubTab, setAdminSubTab] = useState<'projects' | 'requests' | 'reports' | 'flagged' | 'constituencies' | 'payments' | 'support' | 'logs' | 'announcements' | 'tender_bids' | 'wdc_appraisals' | 'contracts_ipc' | 'cashbook_vouchers' | 'sep_queries' | 'fund_loan_tracker' | 'requisitions_suppliers' | 'bursary_schedules'>(() => {
+  // Admin Sub-Tab (defaults to Unified Action Inbox)
+  const [adminSubTab, setAdminSubTab] = useState<'inbox' | 'projects' | 'requests' | 'reports' | 'flagged' | 'constituencies' | 'payments' | 'support' | 'logs' | 'announcements' | 'tender_bids' | 'wdc_appraisals' | 'contracts_ipc' | 'cashbook_vouchers' | 'sep_queries' | 'fund_loan_tracker' | 'requisitions_suppliers' | 'bursary_schedules'>(() => {
     try {
       const saved = sessionStorage.getItem('cdf_admin_subtab');
       if (saved === 'process_workflow') return 'requests';
-      if (saved && ['projects', 'requests', 'reports', 'flagged', 'constituencies', 'payments', 'support', 'logs', 'announcements', 'tender_bids', 'wdc_appraisals', 'contracts_ipc', 'cashbook_vouchers', 'sep_queries', 'fund_loan_tracker', 'requisitions_suppliers', 'bursary_schedules'].includes(saved)) {
+      if (saved && ['inbox', 'projects', 'requests', 'reports', 'flagged', 'constituencies', 'payments', 'support', 'logs', 'announcements', 'tender_bids', 'wdc_appraisals', 'contracts_ipc', 'cashbook_vouchers', 'sep_queries', 'fund_loan_tracker', 'requisitions_suppliers', 'bursary_schedules'].includes(saved)) {
         return saved as any;
       }
     } catch {}
-    return 'projects';
+    return 'inbox';
   });
 
   // GRZ iCDFMIS Admin collections state
@@ -979,7 +1074,9 @@ export default function App() {
   const [dbIcdfmisBursaries, setDbIcdfmisBursaries] = useState<IcdfmisBursaryScheduleRecord[]>([]);
   const [dbIcdfmisWorkflows, setDbIcdfmisWorkflows] = useState<IcdfmisProcessWorkflowRecord[]>([]);
   const [adminProjSearch, setAdminProjSearch] = useState('');
+  const [adminAppSearch, setAdminAppSearch] = useState('');
   const [adminReqSearch, setAdminReqSearch] = useState('');
+  const [adminReqFolder, setAdminReqFolder] = useState<'active' | 'approved' | 'deleted'>('active');
   const [adminReqStatusFilter, setAdminReqStatusFilter] = useState<'ALL' | 'Pending' | 'Under Review' | 'Approved' | 'Rejected'>('ALL');
   const [adminRepSearch, setAdminRepSearch] = useState('');
   const [adminRepStatusFilter, setAdminRepStatusFilter] = useState<'ALL' | 'Received' | 'Under review' | 'Escalated to ACC' | 'Closed'>('ALL');
@@ -1087,6 +1184,17 @@ export default function App() {
       saveOfflineSnapshotCache({ requests: items });
     }, (error) => {
       if (!isNetworkOfflineError(error)) handleFirestoreError(error, OperationType.GET, 'requests');
+    });
+
+    // Listen to real-time updates for deleted_requests archive
+    const unsubscribeDeletedRequests = onSnapshot(collection(db, 'deleted_requests'), (snapshot) => {
+      const items: DeletedProjectRequest[] = [];
+      snapshot.forEach((doc) => { items.push(doc.data() as DeletedProjectRequest); });
+      items.sort((a, b) => (b.deletedAt || '').localeCompare(a.deletedAt || ''));
+      setAllDeletedRequests(items);
+      saveOfflineSnapshotCache({ deletedRequests: items });
+    }, (error) => {
+      if (!isNetworkOfflineError(error)) handleFirestoreError(error, OperationType.GET, 'deleted_requests');
     });
 
     // Listen to real-time updates for payment methods
@@ -1241,6 +1349,14 @@ export default function App() {
       if (!isNetworkOfflineError(error)) handleFirestoreError(error, OperationType.GET, 'icdfmis_process_workflows');
     });
 
+    const unsubscribeWardMeetings = onSnapshot(collection(db, 'ward_meetings'), (snapshot) => {
+      const items: WardMeeting[] = [];
+      snapshot.forEach((d) => { items.push(d.data() as WardMeeting); });
+      setDbWardMeetings(items);
+    }, (error) => {
+      if (!isNetworkOfflineError(error)) handleFirestoreError(error, OperationType.GET, 'ward_meetings');
+    });
+
     // Check localStorage for logged-in sessions
     const storedCitizen = localStorage.getItem('citizen_account');
     if (storedCitizen) {
@@ -1264,6 +1380,7 @@ export default function App() {
       unsubscribeProjects();
       unsubscribeReports();
       unsubscribeRequests();
+      unsubscribeDeletedRequests();
       unsubscribePayment();
       unsubscribeConstituencies();
       unsubscribeApplications();
@@ -1279,8 +1396,103 @@ export default function App() {
       unsubscribeRequisitions();
       unsubscribeBursaries();
       unsubscribeWorkflows();
+      unsubscribeWardMeetings();
     };
   }, []);
+
+  // Real-time Firestore listener for the logged-in Citizen account + synced Watchlist
+  useEffect(() => {
+    const emailKey = citizenAccount?.email?.trim().toLowerCase();
+    if (!emailKey) return;
+    const unsubscribeCitizen = onSnapshot(
+      doc(db, 'citizens', emailKey),
+      (snap) => {
+        if (!snap.exists()) return;
+        const remote = snap.data() as CitizenAccount;
+        setCitizenAccount((prev) => {
+          if (!prev) return remote;
+          if (JSON.stringify(prev) === JSON.stringify(remote)) return prev;
+          try {
+            localStorage.setItem('citizen_account', JSON.stringify(remote));
+          } catch {}
+          return remote;
+        });
+        if (
+          Array.isArray(remote.watchlistConstituencies) ||
+          Array.isArray(remote.watchlistProjectIds)
+        ) {
+          setWatchlist((prev) => {
+            const nextConst = Array.isArray(remote.watchlistConstituencies)
+              ? remote.watchlistConstituencies
+              : prev.constituencies;
+            const nextProjs = Array.isArray(remote.watchlistProjectIds)
+              ? remote.watchlistProjectIds
+              : prev.projectIds;
+            if (
+              JSON.stringify(prev.constituencies) === JSON.stringify(nextConst) &&
+              JSON.stringify(prev.projectIds) === JSON.stringify(nextProjs)
+            ) {
+              return prev;
+            }
+            const next = { constituencies: nextConst, projectIds: nextProjs };
+            saveWatchlist(next);
+            return next;
+          });
+        }
+      },
+      (err) => {
+        console.warn('Citizen realtime sync listener:', err);
+      }
+    );
+    return () => unsubscribeCitizen();
+  }, [citizenAccount?.email]);
+
+  const syncWatchlistToCitizenAccount = useCallback(
+    async (next: CommunityWatchlist) => {
+      const emailKey = citizenAccount?.email?.trim().toLowerCase();
+      if (!emailKey || !citizenAccount) return;
+      const updatedAccount: CitizenAccount = {
+        ...citizenAccount,
+        watchlistConstituencies: next.constituencies,
+        watchlistProjectIds: next.projectIds,
+      };
+      setCitizenAccount(updatedAccount);
+      try {
+        localStorage.setItem('citizen_account', JSON.stringify(updatedAccount));
+      } catch {}
+      try {
+        await updateDoc(doc(db, 'citizens', emailKey), {
+          watchlistConstituencies: next.constituencies,
+          watchlistProjectIds: next.projectIds,
+        });
+      } catch (err) {
+        console.warn('Failed to sync citizen watchlist to Firestore:', err);
+      }
+    },
+    [citizenAccount]
+  );
+
+  const handleToggleWatchProject = useCallback(
+    (projectId: string) => {
+      setWatchlist((prev) => {
+        const next = toggleWatchedProject(prev, projectId);
+        void syncWatchlistToCitizenAccount(next);
+        return next;
+      });
+    },
+    [syncWatchlistToCitizenAccount]
+  );
+
+  const handleToggleWatchConstituency = useCallback(
+    (constituencyName: string) => {
+      setWatchlist((prev) => {
+        const next = toggleWatchedConstituency(prev, constituencyName);
+        void syncWatchlistToCitizenAccount(next);
+        return next;
+      });
+    },
+    [syncWatchlistToCitizenAccount]
+  );
 
   // Keep the open project detail / admin edit modals in sync when Firestore pushes any update,
   // and restore an open AdminProjectEditModal if mobile browser reloaded mid-upload
@@ -1332,7 +1544,7 @@ export default function App() {
       window.removeEventListener('resize', updateTabScrollButtons);
       observer?.disconnect();
     };
-  }, [currentUser, activeAnnouncements.length, showMobileNav, activeTab, updateTabScrollButtons]);
+  }, [currentUser, citizenAccount, activeAnnouncements.length, showMobileNav, activeTab, updateTabScrollButtons]);
 
   // Ensure the currently selected tab (e.g., Admin Dashboard) stays visible in the scrollable rail
   useEffect(() => {
@@ -1344,7 +1556,7 @@ export default function App() {
     }
     const timer = window.setTimeout(updateTabScrollButtons, 260);
     return () => window.clearTimeout(timer);
-  }, [activeTab, currentUser, updateTabScrollButtons]);
+  }, [activeTab, currentUser, citizenAccount, updateTabScrollButtons]);
 
   useEffect(() => {
     try { sessionStorage.setItem('cdf_admin_subtab', adminSubTab); } catch {}
@@ -1426,16 +1638,18 @@ export default function App() {
       setProjects(mergedAllProjects.filter(p => normalizeConstituencyKey(p.constituency) === targetKey));
       setReports(activeReports.filter(r => normalizeConstituencyKey(r.constituency) === targetKey));
       setRequests(activeRequests.filter(r => normalizeConstituencyKey(r.constituency) === targetKey));
+      setDeletedRequests(allDeletedRequests.filter(r => normalizeConstituencyKey(r.constituency) === targetKey));
       setApplications(activeApplications.filter(a => normalizeConstituencyKey(a.constituency) === targetKey));
       setTenderBids(activeTenderBids.filter(b => normalizeConstituencyKey(b.constituency) === targetKey));
     } else {
       setProjects(mergedAllProjects);
       setReports(activeReports);
       setRequests(activeRequests);
+      setDeletedRequests(allDeletedRequests);
       setApplications(activeApplications);
       setTenderBids(activeTenderBids);
     }
-  }, [mergedAllProjects, activeReports, activeRequests, activeApplications, activeTenderBids, currentUser]);
+  }, [mergedAllProjects, activeReports, activeRequests, allDeletedRequests, activeApplications, activeTenderBids, currentUser]);
 
   // Set default selects when activeConstituencies updates
   useEffect(() => {
@@ -1501,17 +1715,19 @@ export default function App() {
     setSignupGeneratedOtp(otp);
     setSignupOtpSent(true);
 
-    const success = await sendOtpEmail({
+    const emailRes = await sendOtpEmailDetailed({
       toEmail: signupEmail,
       toName: signupName,
       otp,
       purpose: 'Citizen Registration',
     });
 
-    if (success) {
-      setSignupOtpNotice(`📧 A registration verification code was sent to ${signupEmail}. Please check your inbox.`);
+    if (emailRes.ok) {
+      setSignupOtpNotice(`📧 A registration verification code was sent to ${signupEmail} (${emailRes.provider}). Please check your inbox.`);
     } else {
-      setSignupOtpNotice(`🔑 Simulation OTP code for ${signupEmail}: ${otp}`);
+      setSignupOtpNotice(
+        `🔑 Simulation OTP code for ${signupEmail}: ${otp} (${emailRes.error || 'configure SMTP or Resend secrets for direct inbox delivery'})`
+      );
     }
     setPricingStep(4);
   };
@@ -1549,6 +1765,8 @@ export default function App() {
         verified: true,
         premium: gatewayPremiumGranted,
         createdAt: new Date().toISOString(),
+        watchlistConstituencies: watchlist.constituencies,
+        watchlistProjectIds: watchlist.projectIds,
         ...(verifiedPaymentReceipt
           ? {
               paymentProvider: verifiedPaymentReceipt.provider,
@@ -1666,13 +1884,14 @@ export default function App() {
     setSignupPassword('');
     setSignupWallet('');
     setVerifiedPaymentReceipt(null);
+    setActiveTab((prev) => (prev === 'dashboard' && !currentUser ? 'projects' : prev));
   };
 
   const handleSystemLogout = () => {
     if (currentUser) logAdminAction('logout', currentUser.username, currentUser.name, `Signed out of the admin portal`, undefined, { constituency: currentUser.constituency || '' });
     setCurrentUser(null);
     localStorage.removeItem('system_user');
-    setActiveTab((prev) => (prev === 'admin' ? 'projects' : prev));
+    setActiveTab((prev) => (prev === 'admin' || (prev === 'dashboard' && !citizenAccount) ? 'projects' : prev));
   };
 
   // Community voting on project requests ("most-supported shown first").
@@ -1969,11 +2188,13 @@ export default function App() {
   // Submit report flow (with automatic offline queue fallback)
   const handleSubmitReportPayload = async (
     payload: ReportDraftSubmission
-  ): Promise<{ ok: boolean; message: string }> => {
+  ): Promise<{ ok: boolean; message: string; reportId?: string }> => {
     const targetConst = payload.constituency || dbConstituencies[0]?.name || 'Lusaka Central';
     const id = generateNextSequentialId('RPT-', allReports.map((r) => r.id));
+    const trackingCode = generateTrackingCode(id);
     const newReport: Report = sanitizeForFirestore({
       id,
+      trackingCode,
       constituency: targetConst,
       type: payload.type,
       proj: payload.proj,
@@ -1999,6 +2220,7 @@ export default function App() {
       setRecentSubmissionRefs(
         saveRecentSubmissionRef({
           id: newReport.id,
+          trackingCode,
           kind: 'report',
           label: payload.proj || payload.type,
           constituency: targetConst,
@@ -2007,6 +2229,7 @@ export default function App() {
       );
       return {
         ok: true,
+        reportId: newReport.id,
         message: '✅ Saved offline — your report is queued locally and will sync automatically when connection returns.',
       };
     }
@@ -2016,6 +2239,7 @@ export default function App() {
       setRecentSubmissionRefs(
         saveRecentSubmissionRef({
           id: newReport.id,
+          trackingCode,
           kind: 'report',
           label: payload.proj || payload.type,
           constituency: targetConst,
@@ -2030,8 +2254,22 @@ export default function App() {
         `${payload.contact || 'Anonymous'} (Reporter)`,
         { constituency: targetConst }
       );
+      void sendReportNotificationDetailed({
+        reportId: id,
+        constituency: targetConst,
+        type: payload.type,
+        project: payload.proj || 'General report',
+        amount: payload.amount || 'Unspecified',
+        contact: payload.contact || 'Anonymous',
+        desc: payload.desc,
+      }).then((res) => {
+        if (!res.ok) {
+          console.warn('Admin report alert email failed:', res.error);
+        }
+      });
       return {
         ok: true,
+        reportId: id,
         message: '✅ Report submitted securely and synced to administrative database.',
       };
     } catch (err: any) {
@@ -2055,6 +2293,7 @@ export default function App() {
         );
         return {
           ok: true,
+          reportId: newReport.id,
           message: '✅ Saved offline — your report is queued locally and will sync automatically when connection returns.',
         };
       }
@@ -2079,16 +2318,19 @@ export default function App() {
     const targetConst = reqConst || dbConstituencies[0]?.name || 'Lusaka Central';
     const id = generateNextSequentialId('REQ-', [
       ...allRequests.map((r) => r.id),
+      ...allDeletedRequests.map((r) => r.id),
       ...allProjects.flatMap((p) => [p.sourceRequestId || '', p.id.replace(/^PRJ-/, '')]),
       ...dbIcdfmisAppraisals.map((a) => a.targetId),
       ...dbIcdfmisWorkflows.map((w) => w.referenceId),
       ...dbIcdfmisContracts.map((c) => c.projectId.replace(/^PRJ-/, '')),
     ]);
     const today = new Date().toISOString().split('T')[0];
+    const trackingCode = generateTrackingCode(id);
     const initialStage = PROJECT_PIPELINE_STAGES[0];
     const reqRoute = getStageRouteDescriptor('request', initialStage);
     const newReq: ProjectRequest = sanitizeForFirestore({
       id,
+      trackingCode,
       submitterName: reqSubName.trim() || 'Citizen',
       submitterContact: reqSubContact.trim() || 'Not provided',
       ...(reqSubEmail.trim() ? { submitterEmail: reqSubEmail.trim() } : {}),
@@ -2134,6 +2376,7 @@ export default function App() {
       setRecentSubmissionRefs(
         saveRecentSubmissionRef({
           id: newReq.id,
+          trackingCode,
           kind: 'request',
           label: newReq.name,
           constituency: targetConst,
@@ -2142,6 +2385,7 @@ export default function App() {
       );
       setLastSubmittedRequest({
         id: newReq.id,
+        trackingCode,
         name: newReq.name,
         constituency: targetConst,
         stage: initialStage,
@@ -2158,6 +2402,7 @@ export default function App() {
       setRecentSubmissionRefs(
         saveRecentSubmissionRef({
           id: newReq.id,
+          trackingCode,
           kind: 'request',
           label: newReq.name,
           constituency: targetConst,
@@ -2166,13 +2411,14 @@ export default function App() {
       );
       setLastSubmittedRequest({
         id: newReq.id,
+        trackingCode,
         name: newReq.name,
         constituency: targetConst,
         stage: initialStage,
       });
       logAdminAction('create_request', id, reqName, `Filed community project request "${reqName}" in ${targetConst} (Stage 1: ${initialStage})`, `${reqSubName || 'Citizen'} (Citizen)`, { constituency: targetConst });
       setReqFeedback(
-        `✅ Community request (${id}) landed in ${reqRoute.currentTab.label} at Stage 1 (${initialStage}). Next stage following: ${reqRoute.nextStage} — Admins of ${reqRoute.nextTab?.label || 'WDC & Appraisals'} have been notified until Funding & Treasury Release lands.`
+        `✅ Community request (${id} · Code ${trackingCode}) landed in ${reqRoute.currentTab.label} at Stage 1 (${initialStage}). Next stage following: ${reqRoute.nextStage} — Admins of ${reqRoute.nextTab?.label || 'WDC & Appraisals'} have been notified until Funding & Treasury Release lands.`
       );
       resetRequestForm();
     } catch (err: any) {
@@ -2188,6 +2434,7 @@ export default function App() {
         setRecentSubmissionRefs(
           saveRecentSubmissionRef({
             id: newReq.id,
+            trackingCode,
             kind: 'request',
             label: newReq.name,
             constituency: targetConst,
@@ -2196,6 +2443,7 @@ export default function App() {
         );
         setLastSubmittedRequest({
           id: newReq.id,
+          trackingCode,
           name: newReq.name,
           constituency: targetConst,
           stage: initialStage,
@@ -2280,10 +2528,12 @@ export default function App() {
       ...dbIcdfmisWorkflows.map((w) => w.referenceId),
     ]);
     const today = new Date().toISOString().split('T')[0];
+    const trackingCode = generateTrackingCode(id);
     const initialStage = SUPPORT_PIPELINE_STAGES[0];
     const appRoute = getStageRouteDescriptor('application', initialStage, appCategory);
     const newApp: Application = sanitizeForFirestore({
       id,
+      trackingCode,
       category: appCategory,
       applicantName: appApplicantName.trim(),
       nrc: appNrc.trim(),
@@ -2342,6 +2592,7 @@ export default function App() {
       setRecentSubmissionRefs(
         saveRecentSubmissionRef({
           id: newApp.id,
+          trackingCode,
           kind: 'application',
           label: `${appCategory} (${newApp.applicantName})`,
           constituency: targetConst,
@@ -2350,6 +2601,7 @@ export default function App() {
       );
       setLastSubmittedApp({
         id: newApp.id,
+        trackingCode,
         applicantName: newApp.applicantName,
         category: newApp.category,
         constituency: targetConst,
@@ -2357,7 +2609,7 @@ export default function App() {
       });
       logAdminAction('create_application', id, appApplicantName.trim(), `Submitted ${appCategory} application in ${targetConst} (Stage 1: ${initialStage})`, `${appApplicantName.trim() || 'Applicant'} (Applicant)`, { constituency: targetConst });
       setAppFeedback(
-        `✅ Application ${id} landed in ${appRoute.currentTab.label} at Stage 1 (${initialStage}). Next stage following: ${appRoute.nextStage} — Admins of ${appRoute.nextTab?.label || 'WDC & Appraisals'} have been notified until Funding Released lands.`
+        `✅ Application ${id} (Tracking Code ${trackingCode}) landed in ${appRoute.currentTab.label} at Stage 1 (${initialStage}). Next stage following: ${appRoute.nextStage} — Admins of ${appRoute.nextTab?.label || 'WDC & Appraisals'} have been notified until Funding Released lands.`
       );
       
       // Clear inputs
@@ -2467,7 +2719,7 @@ export default function App() {
         showToast(notice.toastMessage, 'success');
         const toEmail = updatedApp.email?.trim();
         if (toEmail) {
-          sendDecisionEmail({
+          void sendDecisionEmailDetailed({
             toEmail,
             toName: updatedApp.applicantName,
             refId: matchedApp.id,
@@ -2479,7 +2731,12 @@ export default function App() {
             nextStage: notice.route.nextStage,
             nextAdminTab: notice.route.nextTab?.label || null,
             isFundingLanded: notice.route.isFundingReleasedExact || notice.route.isFundingLanded,
-          }).catch((e) => console.warn('Synced decision email error:', e));
+          }).then((res) => {
+            if (!res.ok) {
+              console.warn('Synced decision email error:', res.error);
+              showToast(`Stage saved, but email to ${toEmail} failed: ${res.error || 'relay unavailable'}`, 'error');
+            }
+          });
         }
         const toPhone = updatedApp.contact?.trim();
         if (toPhone) {
@@ -2566,7 +2823,7 @@ export default function App() {
         showToast(notice.toastMessage, 'success');
         const reqEmail = matchedReq.submitterEmail?.trim();
         if (reqEmail) {
-          sendDecisionEmail({
+          void sendDecisionEmailDetailed({
             toEmail: reqEmail,
             toName: matchedReq.submitterName || 'Citizen Proposer',
             refId: matchedReq.id,
@@ -2577,7 +2834,12 @@ export default function App() {
             nextStage: notice.route.nextStage,
             nextAdminTab: notice.route.nextTab?.label || null,
             isFundingLanded: notice.route.isFundingReleasedExact || notice.route.isFundingLanded,
-          }).catch((e) => console.warn('Synced request email error:', e));
+          }).then((res) => {
+            if (!res.ok) {
+              console.warn('Synced request email error:', res.error);
+              showToast(`Stage saved, but email to ${reqEmail} failed: ${res.error || 'relay unavailable'}`, 'error');
+            }
+          });
         }
         const reqPhone = matchedReq.submitterContact?.trim();
         if (reqPhone && reqPhone.toLowerCase() !== 'not provided') {
@@ -2663,7 +2925,7 @@ export default function App() {
         const decisionStatus: 'Approved' | 'Rejected' | 'Under Review' =
           nextStatus === 'Awarded' ? 'Approved' : nextStatus === 'Rejected' ? 'Rejected' : 'Under Review';
         if (updatedBid.email?.trim()) {
-          sendDecisionEmail({
+          void sendDecisionEmailDetailed({
             toEmail: updatedBid.email.trim(),
             toName: updatedBid.contactPerson || updatedBid.companyName,
             refId: matchedBid.id,
@@ -2675,7 +2937,12 @@ export default function App() {
             nextStage: notice.route.nextStage,
             nextAdminTab: notice.route.nextTab?.label || null,
             isFundingLanded: notice.route.isFundingReleasedExact || notice.route.isFundingLanded,
-          }).catch((e) => console.warn('Synced tender email error:', e));
+          }).then((res) => {
+            if (!res.ok) {
+              console.warn('Synced tender email error:', res.error);
+              showToast(`Stage saved, but email to ${updatedBid.email} failed: ${res.error || 'relay unavailable'}`, 'error');
+            }
+          });
         }
         if (updatedBid.phone?.trim()) {
           sendDecisionSms({
@@ -2876,7 +3143,12 @@ export default function App() {
       (record.ipcStatus === 'LA Verified' || record.ipcStatus === 'Paid') &&
       resolveRequestStage(linkedReq!) !== 'Live in Public Registry';
 
-    if (ipcCascade.updatedProject && !shouldPromoteLinkedRequest) {
+    if (ipcCascade.updatedProject) {
+      unmarkDeletedScope('projects', ipcCascade.updatedProject.id);
+      setAllProjects((prev) => [
+        ipcCascade.updatedProject!,
+        ...prev.filter((p) => p.id !== ipcCascade.updatedProject!.id),
+      ]);
       try {
         await setDoc(
           doc(db, 'projects', ipcCascade.updatedProject.id),
@@ -2898,14 +3170,42 @@ export default function App() {
       );
     }
     if (linkedReq && shouldPromoteLinkedRequest) {
-      await syncLinkedPipelineFromModule(
-        linkedReq.id,
-        'Request',
-        null,
-        'Live in Public Registry',
-        null,
-        `Contract ${record.ipcNumber} verified (${record.ipcStatus}) — published live`
-      );
+      const promotedProjId =
+        ipcCascade.updatedProject?.id ||
+        linkedReq.linkedProjectId ||
+        buildPromotedProjectId(linkedReq.id);
+      const updatedReq: ProjectRequest = sanitizeForFirestore({
+        ...linkedReq,
+        status: 'Approved',
+        pipelineStage: 'Live in Public Registry',
+        linkedProjectId: promotedProjId,
+        stageUpdatedAt: today,
+        stageHistory: appendStageHistory(
+          linkedReq.stageHistory,
+          'Live in Public Registry',
+          actor,
+          `Contract ${record.ipcNumber} verified (${record.ipcStatus}) — published live in Projects & Constituencies`,
+          today
+        ),
+      });
+      setAllRequests((prev) => [updatedReq, ...prev.filter((r) => r.id !== linkedReq.id)]);
+      try {
+        await setDoc(doc(db, 'requests', linkedReq.id), updatedReq, { merge: true });
+        const existingTracker = dbIcdfmisSupportTrackers.find(
+          (t) => t.sourceKind === 'Request' && t.sourceId === linkedReq.id
+        );
+        const reqCascade = buildRequestStageCascade(
+          updatedReq,
+          activeConstituencies,
+          existingTracker,
+          ipcCascade.updatedProject || existingProject,
+          actor,
+          today
+        );
+        await syncCascadeBatch(reqCascade);
+      } catch (err) {
+        console.warn('Firestore promote linked request from IPC fallback:', err);
+      }
     }
 
     await logAdminAction(
@@ -3870,6 +4170,13 @@ export default function App() {
 
   // Systematic batch persistence across iCDFMIS & Public Registry modules
   const syncCascadeBatch = async (cascade: StageCascadeArtifacts) => {
+    if (cascade.promotedProject) {
+      unmarkDeletedScope('projects', cascade.promotedProject.id);
+      setAllProjects((prev) => [
+        cascade.promotedProject!,
+        ...prev.filter((p) => p.id !== cascade.promotedProject!.id),
+      ]);
+    }
     const batch = writeBatch(db);
     batch.set(doc(db, 'icdfmis_appraisals', cascade.appraisal.id), sanitizeForFirestore(cascade.appraisal));
     batch.set(doc(db, 'icdfmis_process_workflows', cascade.workflow.id), sanitizeForFirestore(cascade.workflow));
@@ -3894,6 +4201,13 @@ export default function App() {
 
   // Systematic Contractor Tender Cascade Batch & Lifecycle Handlers
   const syncTenderCascadeBatch = async (cascade: TenderCascadeArtifacts) => {
+    if (cascade.updatedProject) {
+      unmarkDeletedScope('projects', cascade.updatedProject.id);
+      setAllProjects((prev) => [
+        cascade.updatedProject!,
+        ...prev.filter((p) => p.id !== cascade.updatedProject!.id),
+      ]);
+    }
     const batch = writeBatch(db);
     batch.set(doc(db, 'icdfmis_appraisals', cascade.appraisal.id), sanitizeForFirestore(cascade.appraisal));
     batch.set(doc(db, 'icdfmis_process_workflows', cascade.workflow.id), sanitizeForFirestore(cascade.workflow));
@@ -3933,6 +4247,7 @@ export default function App() {
       ...dbIcdfmisWorkflows.map((w) => w.referenceId),
     ]);
     const today = new Date().toISOString().split('T')[0];
+    const trackingCode = generateTrackingCode(id);
     const initialStage = TENDER_PIPELINE_STAGES[0];
     const tenderAnn = announcements.find((a) => a.id === draft.tenderId);
     const newBid: ContractorTenderApplication = sanitizeForFirestore({
@@ -3940,6 +4255,7 @@ export default function App() {
       ...(tenderAnn?.linkedProjectId && !draft.linkedProjectId ? { linkedProjectId: tenderAnn.linkedProjectId } : {}),
       ...(tenderAnn?.linkedRequestId && !draft.linkedRequestId ? { linkedRequestId: tenderAnn.linkedRequestId } : {}),
       id,
+      trackingCode,
       submittedDate: today,
       status: 'Pending',
       pipelineStage: initialStage,
@@ -3968,6 +4284,7 @@ export default function App() {
       setRecentSubmissionRefs(
         saveRecentSubmissionRef({
           id,
+          trackingCode,
           kind: 'tender',
           label: `${draft.companyName} (${draft.tenderCode || 'Tender'})`,
           constituency: draft.constituency,
@@ -4156,7 +4473,7 @@ export default function App() {
             : 'Under Review';
 
       if (updatedBid.email?.trim()) {
-        sendDecisionEmail({
+        void sendDecisionEmailDetailed({
           toEmail: updatedBid.email.trim(),
           toName: updatedBid.contactPerson || updatedBid.companyName,
           refId: id,
@@ -4168,7 +4485,12 @@ export default function App() {
           nextStage: notice.route.nextStage,
           nextAdminTab: notice.route.nextTab?.label || null,
           isFundingLanded: notice.route.isFundingReleasedExact || notice.route.isFundingLanded,
-        }).catch((e) => console.warn('Tender email notice error:', e));
+        }).then((res) => {
+          if (!res.ok) {
+            console.warn('Tender email notice error:', res.error);
+            showToast(`Tender stage saved, but email to ${updatedBid.email} failed: ${res.error || 'relay unavailable'}`, 'error');
+          }
+        });
       }
       if (updatedBid.phone?.trim()) {
         sendDecisionSms({
@@ -4336,7 +4658,7 @@ export default function App() {
 
       const toEmail = updatedApp.email?.trim();
       if (toEmail) {
-        sendDecisionEmail({
+        void sendDecisionEmailDetailed({
           toEmail,
           toName: updatedApp.applicantName,
           refId: id,
@@ -4348,7 +4670,12 @@ export default function App() {
           nextStage: notice.route.nextStage,
           nextAdminTab: notice.route.nextTab?.label || null,
           isFundingLanded: notice.route.isFundingReleasedExact || notice.route.isFundingLanded,
-        }).catch((e) => console.warn('Decision email error:', e));
+        }).then((res) => {
+          if (!res.ok) {
+            console.warn('Decision email error:', res.error);
+            showToast(`Stage saved, but email to ${toEmail} failed: ${res.error || 'relay unavailable'}`, 'error');
+          }
+        });
       }
       const toPhone = updatedApp.contact?.trim();
       if (toPhone) {
@@ -4434,8 +4761,9 @@ export default function App() {
 
       const toEmail = updatedApp.email?.trim();
       let emailStatus: Application['decisionEmailStatus'] = 'No Email';
+      let emailErrorReason: string | undefined;
       if (toEmail) {
-        const sent = await sendDecisionEmail({
+        const emailRes = await sendDecisionEmailDetailed({
           toEmail,
           toName: updatedApp.applicantName,
           refId: id,
@@ -4450,7 +4778,8 @@ export default function App() {
           adminNote: trimmedNote || updatedApp.adminDecisionNote,
           isIntakeDecision: true,
         });
-        emailStatus = sent ? 'Sent' : 'Failed';
+        emailStatus = emailRes.ok ? 'Sent' : 'Failed';
+        emailErrorReason = emailRes.error;
       }
 
       const emailSentAt = new Date().toISOString();
@@ -4491,7 +4820,7 @@ export default function App() {
         'update_application',
         id,
         updatedApp.applicantName,
-        `Intake decision "${nextStatus}" emailed (${emailStatus})${nextStatus === 'Approved' ? ` and forwarded to ${notice.route.currentTab.label}` : ''}`,
+        `Intake decision "${nextStatus}" emailed (${emailStatus})${emailErrorReason ? ` [${emailErrorReason}]` : ''}${nextStatus === 'Approved' ? ` and forwarded to ${notice.route.currentTab.label}` : ''}`,
         undefined,
         { constituency: updatedApp.constituency }
       );
@@ -4508,10 +4837,16 @@ export default function App() {
         destinationTabId: nextStatus === 'Rejected' ? 'support' : notice.route.currentTab.tabId,
         statusChange: `${nextStatus} (Email: ${emailStatus})`,
         whatIsNext:
-          nextStatus === 'Rejected'
-            ? 'Applicant notified — Re-Open Review from Support Apps if documentation is corrected.'
-            : `Routed to ${notice.route.currentTab.label} for ${targetStage} departmental review.`,
-        severity: nextStatus === 'Rejected' ? 'warning' : 'success',
+          emailStatus === 'Failed'
+            ? `Email to ${toEmail} failed (${emailErrorReason || 'check SMTP/Resend secrets'}). ${
+                nextStatus === 'Rejected'
+                  ? 'Status saved locally.'
+                  : `Routed to ${notice.route.currentTab.label} for ${targetStage}.`
+              }`
+            : nextStatus === 'Rejected'
+              ? 'Applicant notified — Re-Open Review from Support Apps if documentation is corrected.'
+              : `Routed to ${notice.route.currentTab.label} for ${targetStage} departmental review.`,
+        severity: emailStatus === 'Failed' || nextStatus === 'Rejected' ? 'warning' : 'success',
       });
     } catch (err) {
       console.error(err);
@@ -4532,7 +4867,7 @@ export default function App() {
       const stage = resolveApplicationStage(app);
       const route = getStageRouteDescriptor('application', stage, app.category);
       const note = overrideNote?.trim() || app.adminDecisionNote;
-      const sent = await sendDecisionEmail({
+      const emailRes = await sendDecisionEmailDetailed({
         toEmail,
         toName: app.applicantName,
         refId: app.id,
@@ -4547,7 +4882,7 @@ export default function App() {
         adminNote: note,
         isIntakeDecision: true,
       });
-      const emailStatus: Application['decisionEmailStatus'] = sent ? 'Sent' : 'Failed';
+      const emailStatus: Application['decisionEmailStatus'] = emailRes.ok ? 'Sent' : 'Failed';
       const emailSentAt = new Date().toISOString();
       await setDoc(
         doc(db, 'applications', app.id),
@@ -4567,8 +4902,10 @@ export default function App() {
         });
       }
       showToast(
-        sent ? `Decision email re-sent to ${toEmail}.` : `Email delivery to ${toEmail} failed.`,
-        sent ? 'success' : 'error'
+        emailRes.ok
+          ? `Decision email re-sent to ${toEmail} (${emailRes.provider}).`
+          : `Email delivery to ${toEmail} failed: ${emailRes.error || 'relay unavailable'}`,
+        emailRes.ok ? 'success' : 'error'
       );
     } finally {
       setAppEmailBusyId(null);
@@ -4938,21 +5275,30 @@ export default function App() {
       showToast('Provide project name and allocation budget.', 'error');
       return;
     }
-    const projConst = constScope || newProjConst;
+    const rawConst = constScope || newProjConst;
+    const matchedConstInfo = activeConstituencies.find(
+      (c) => normalizeConstituencyKey(c.name) === normalizeConstituencyKey(rawConst)
+    );
+    const projConst =
+      matchedConstInfo?.name ||
+      resolveCanonicalConstituencyName(rawConst, activeConstituencies) ||
+      rawConst;
     const id = generateNextSequentialId('P', allProjects.map((p) => p.id));
+    const trackingCode = generateTrackingCode(id);
     const budgetNum = Math.max(0, parseInt(newProjBudget, 10) || 0);
     const newProject = sanitizeForFirestore(buildSyncedProjectPayload({
       id,
+      trackingCode,
       name: newProjName.trim(),
       constituency: projConst,
-      province: activeConstituencies.find(c => c.name === projConst)?.province || 'Lusaka',
+      province: matchedConstInfo?.province || 'Lusaka',
       sector: newProjSector,
       budget: budgetNum,
       spent: 0,
       baseSpent: 0,
       pct: 0,
       status: newProjStatus,
-      mp: newProjMp.trim() || activeConstituencies.find(c => c.name === projConst)?.mp || 'Hon. MP',
+      mp: newProjMp.trim() || matchedConstInfo?.mp || 'Hon. MP',
       dailyLogs: [],
     }));
 
@@ -5392,7 +5738,7 @@ export default function App() {
 
       const toEmail = updatedReq.submitterEmail?.trim();
       if (toEmail) {
-        sendDecisionEmail({
+        void sendDecisionEmailDetailed({
           toEmail,
           toName: updatedReq.submitterName || 'Citizen',
           refId: id,
@@ -5403,7 +5749,12 @@ export default function App() {
           nextStage: notice.route.nextStage,
           nextAdminTab: notice.route.nextTab?.label || null,
           isFundingLanded: notice.route.isFundingReleasedExact || notice.route.isFundingLanded,
-        }).catch((e) => console.warn('Request decision email error:', e));
+        }).then((res) => {
+          if (!res.ok) {
+            console.warn('Request decision email error:', res.error);
+            showToast(`Stage saved, but email to ${toEmail} failed: ${res.error || 'relay unavailable'}`, 'error');
+          }
+        });
       }
       const toPhone = updatedReq.submitterContact?.trim();
       if (toPhone && toPhone.toLowerCase() !== 'not provided') {
@@ -5494,8 +5845,9 @@ export default function App() {
 
       const toEmail = updatedReq.submitterEmail?.trim();
       let emailStatus: ProjectRequest['decisionEmailStatus'] = 'No Email';
+      let emailErrorReason: string | undefined;
       if (toEmail) {
-        const sent = await sendDecisionEmail({
+        const emailRes = await sendDecisionEmailDetailed({
           toEmail,
           toName: updatedReq.submitterName || 'Citizen',
           refId: id,
@@ -5509,7 +5861,8 @@ export default function App() {
           adminNote: trimmedNote || updatedReq.adminDecisionNote,
           isIntakeDecision: true,
         });
-        emailStatus = sent ? 'Sent' : 'Failed';
+        emailStatus = emailRes.ok ? 'Sent' : 'Failed';
+        emailErrorReason = emailRes.error;
       }
 
       const emailSentAt = new Date().toISOString();
@@ -5550,7 +5903,7 @@ export default function App() {
         'update_request',
         id,
         updatedReq.name,
-        `Request decision "${status}" emailed (${emailStatus})${status === 'Rejected' ? '' : ` & handed off to ${notice.route.currentTab.label}`}`,
+        `Request decision "${status}" emailed (${emailStatus})${emailErrorReason ? ` [${emailErrorReason}]` : ''}${status === 'Rejected' ? '' : ` & handed off to ${notice.route.currentTab.label}`}`,
         undefined,
         { constituency: updatedReq.constituency }
       );
@@ -5567,10 +5920,16 @@ export default function App() {
         destinationTabId: status === 'Rejected' ? 'requests' : notice.route.currentTab.tabId,
         statusChange: `${status} (Email: ${emailStatus})`,
         whatIsNext:
-          status === 'Rejected'
-            ? 'Citizen notified — Re-Open Review from Stage Movement table if re-prioritized.'
-            : `Routed to ${notice.route.currentTab.label} for ${targetStage} review.`,
-        severity: status === 'Rejected' ? 'warning' : 'success',
+          emailStatus === 'Failed'
+            ? `Email to ${toEmail} failed (${emailErrorReason || 'check SMTP/Resend secrets'}). ${
+                status === 'Rejected'
+                  ? 'Status saved.'
+                  : `Routed to ${notice.route.currentTab.label} for ${targetStage} review.`
+              }`
+            : status === 'Rejected'
+              ? 'Citizen notified — Re-Open Review from Stage Movement table if re-prioritized.'
+              : `Routed to ${notice.route.currentTab.label} for ${targetStage} review.`,
+        severity: emailStatus === 'Failed' || status === 'Rejected' ? 'warning' : 'success',
       });
     } catch (err) {
       console.error(err);
@@ -5591,7 +5950,7 @@ export default function App() {
       const stage = resolveRequestStage(req);
       const route = getStageRouteDescriptor('request', stage);
       const note = overrideNote?.trim() || req.adminDecisionNote;
-      const sent = await sendDecisionEmail({
+      const emailRes = await sendDecisionEmailDetailed({
         toEmail,
         toName: req.submitterName || 'Citizen',
         refId: req.id,
@@ -5605,7 +5964,7 @@ export default function App() {
         adminNote: note,
         isIntakeDecision: true,
       });
-      const emailStatus: ProjectRequest['decisionEmailStatus'] = sent ? 'Sent' : 'Failed';
+      const emailStatus: ProjectRequest['decisionEmailStatus'] = emailRes.ok ? 'Sent' : 'Failed';
       const emailSentAt = new Date().toISOString();
       try {
         await setDoc(
@@ -5627,8 +5986,10 @@ export default function App() {
         });
       }
       showToast(
-        sent ? `Decision email re-sent to ${toEmail}.` : `Email delivery to ${toEmail} failed.`,
-        sent ? 'success' : 'error'
+        emailRes.ok
+          ? `Decision email re-sent to ${toEmail} (${emailRes.provider}).`
+          : `Email delivery to ${toEmail} failed: ${emailRes.error || 'relay unavailable'}`,
+        emailRes.ok ? 'success' : 'error'
       );
     } finally {
       setReqEmailBusyId(null);
@@ -5651,14 +6012,19 @@ export default function App() {
 
     const toEmail = record?.email?.trim();
     if (toEmail) {
-      sendDecisionEmail({
+      void sendDecisionEmailDetailed({
         toEmail,
         toName: record?.contact || 'Reporter',
         refId: id,
         itemLabel: record?.type || 'Whistleblower Report',
         status,
         kind: 'report',
-      }).catch(err => console.error('Report decision email failed:', err));
+      }).then((res) => {
+        if (!res.ok) {
+          console.error('Report decision email failed:', res.error);
+          showToast(`Status updated, but email to ${toEmail} failed: ${res.error || 'relay unavailable'}`, 'error');
+        }
+      });
     }
     notifyAdminProgress({
       actionLabel: status === 'Escalated to ACC' ? 'Report Escalated to ACC' : 'Whistleblower Case Updated',
@@ -5699,40 +6065,206 @@ export default function App() {
 
   const handleDeleteRequest = async (id: string) => {
     const existingReq = activeRequests.find((r) => r.id === id) || allRequests.find((r) => r.id === id);
-    const linkedProjId = existingReq?.linkedProjectId || buildPromotedProjectId(id);
-    markDeletedScopes([
-      { scope: 'requests', id },
-      { scope: 'appraisals', id: `APR-${id}` },
-      { scope: 'workflows', id: `WFL-${id}` },
-      { scope: 'trackers', id: `TRK-${id}` },
-      { scope: 'requisitions', id: `REQ-PRJ-${id}` },
-      { scope: 'vouchers', id: `PV-${id}` },
-      { scope: 'vouchers', id: `CB-PAY-PV-${id}` },
-      { scope: 'contracts', id: `CTR-PRJ-${id}` },
-      { scope: 'projects', id: linkedProjId },
-    ]);
-    setAllRequests((prev) => prev.filter((r) => r.id !== id));
-    if (selectedRequest?.id === id) { setSelectedRequest(null); setReqReviewOpen(false); }
+    if (!existingReq) return;
+
+    const today = new Date().toISOString().split('T')[0];
+    const actor = currentUser?.name || currentUser?.username || 'CDF Admin';
+    const hadDownstream = hasRequestDownstreamRecords(existingReq);
+    const deletedDoc = buildDeletedRequestRecord(existingReq, {
+      deletedBy: actor,
+      deletionReason: reqEmailNotes[id]?.trim() || undefined,
+      hadDownstreamRecords: hadDownstream,
+    });
+
+    // Preserve any downstream departmental & public project records before archiving the request
+    // so deleting from Citizen Requests NEVER wipes records in Projects, Constituencies, or iCDFMIS tabs.
+    let preservedCascade: StageCascadeArtifacts | null = null;
+    if (hadDownstream) {
+      const existingTracker = dbIcdfmisSupportTrackers.find(
+        (t) => t.sourceKind === 'Request' && t.sourceId === id
+      );
+      const linkedProjId = existingReq.linkedProjectId || buildPromotedProjectId(id);
+      const existingProj = allProjectsRef.current.find(
+        (p) => p.id === linkedProjId || p.sourceRequestId === id
+      );
+      preservedCascade = buildRequestStageCascade(
+        existingReq,
+        activeConstituencies,
+        existingTracker,
+        existingProj,
+        actor,
+        today
+      );
+      if (preservedCascade.promotedProject) {
+        const preservedProj = preservedCascade.promotedProject;
+        setAllProjects((prev) =>
+          prev.some((p) => p.id === preservedProj.id) ? prev : [preservedProj, ...prev]
+        );
+      }
+      setDbIcdfmisAppraisals((prev) =>
+        prev.some((a) => a.id === preservedCascade!.appraisal.id)
+          ? prev
+          : [preservedCascade!.appraisal, ...prev]
+      );
+      setDbIcdfmisWorkflows((prev) =>
+        prev.some((w) => w.id === preservedCascade!.workflow.id)
+          ? prev
+          : [preservedCascade!.workflow, ...prev]
+      );
+      setDbIcdfmisSupportTrackers((prev) =>
+        prev.some((t) => t.id === preservedCascade!.tracker.id)
+          ? prev
+          : [preservedCascade!.tracker, ...prev]
+      );
+      if (preservedCascade.requisition) {
+        const reqRec = preservedCascade.requisition;
+        setDbIcdfmisRequisitions((prev) =>
+          prev.some((r) => r.id === reqRec.id) ? prev : [reqRec, ...prev]
+        );
+      }
+      if (preservedCascade.contract) {
+        const ctrRec = preservedCascade.contract;
+        setDbIcdfmisContracts((prev) =>
+          prev.some((c) => c.id === ctrRec.id) ? prev : [ctrRec, ...prev]
+        );
+      }
+      if (preservedCascade.voucher) {
+        const pvRec = preservedCascade.voucher;
+        setDbIcdfmisVouchers((prev) =>
+          prev.some((v) => v.id === pvRec.id) ? prev : [pvRec, ...prev]
+        );
+      }
+    }
+
+    // Only mark the request itself deleted (never mark projects, contracts, vouchers, etc. deleted!)
+    markDeletedScopes([{ scope: 'requests', id }]);
+    setAllRequests((prev) => {
+      const next = prev.filter((r) => r.id !== id);
+      saveOfflineSnapshotCache({ requests: next });
+      return next;
+    });
+    setAllDeletedRequests((prev) => {
+      const next = [deletedDoc, ...prev.filter((d) => d.id !== id)];
+      saveOfflineSnapshotCache({ deletedRequests: next });
+      return next;
+    });
+    if (selectedRequest?.id === id) {
+      setSelectedRequest(null);
+      setReqReviewOpen(false);
+    }
+
     try {
+      if (preservedCascade) {
+        await syncCascadeBatch(preservedCascade);
+      }
       const batch = writeBatch(db);
+      batch.set(doc(db, 'deleted_requests', id), sanitizeForFirestore(deletedDoc));
       batch.delete(doc(db, 'requests', id));
-      batch.delete(doc(db, 'icdfmis_appraisals', `APR-${id}`));
-      batch.delete(doc(db, 'icdfmis_process_workflows', `WFL-${id}`));
-      batch.delete(doc(db, 'icdfmis_support_trackers', `TRK-${id}`));
-      batch.delete(doc(db, 'icdfmis_requisitions', `REQ-PRJ-${id}`));
-      batch.delete(doc(db, 'icdfmis_vouchers', `PV-${id}`));
       await batch.commit();
     } catch (err) {
-      console.warn('Firestore delete request skipped/offline:', err);
+      console.warn('Firestore archive request fallback:', err);
     }
-    logAdminAction('delete_request', id, existingReq?.name || id, `Deleted community request ${id}`, undefined, { constituency: existingReq?.constituency || '' });
+
+    logAdminAction(
+      'delete_request',
+      id,
+      existingReq.name || id,
+      `Archived community request "${existingReq.name || id}" to Deleted Requests tab${
+        hadDownstream ? ' (downstream departmental & registry records preserved)' : ''
+      }`,
+      undefined,
+      { constituency: existingReq.constituency || '' }
+    );
     notifyAdminProgress({
-      actionLabel: 'Citizen Request Deleted',
-      itemLabel: existingReq?.name || id,
+      actionLabel: 'Request Moved to Deleted Tab',
+      itemLabel: existingReq.name || id,
       fromTabId: 'requests',
       destinationTabId: 'requests',
-      statusChange: 'Removed',
-      whatIsNext: 'Request and linked downstream records permanently removed.',
+      statusChange: 'Archived in Deleted',
+      whatIsNext: hadDownstream
+        ? 'Moved to the Deleted tab. Downstream Projects, Constituencies & departmental records remain intact.'
+        : 'Moved to the Deleted tab inside Citizen Requests. You can restore or permanently purge it anytime.',
+      severity: 'info',
+    });
+  };
+
+  const handleRestoreDeletedRequest = async (id: string) => {
+    const deletedDoc = allDeletedRequests.find((d) => d.id === id);
+    if (!deletedDoc) return;
+
+    const restored = sanitizeForFirestore(restoreRequestFromDeleted(deletedDoc));
+    unmarkDeletedScope('requests', id);
+
+    setAllDeletedRequests((prev) => {
+      const next = prev.filter((d) => d.id !== id);
+      saveOfflineSnapshotCache({ deletedRequests: next });
+      return next;
+    });
+    setAllRequests((prev) => {
+      const next = [restored, ...prev.filter((r) => r.id !== id)];
+      saveOfflineSnapshotCache({ requests: next });
+      return next;
+    });
+
+    try {
+      const batch = writeBatch(db);
+      batch.set(doc(db, 'requests', id), restored, { merge: true });
+      batch.delete(doc(db, 'deleted_requests', id));
+      await batch.commit();
+    } catch (err) {
+      console.warn('Firestore restore deleted request fallback:', err);
+    }
+
+    setAdminReqFolder(restored.status === 'Approved' ? 'approved' : 'active');
+    logAdminAction(
+      'update_request',
+      id,
+      restored.name || id,
+      `Restored community request "${restored.name || id}" from Deleted Requests`,
+      undefined,
+      { constituency: restored.constituency || '' }
+    );
+    notifyAdminProgress({
+      actionLabel: 'Citizen Request Restored',
+      itemLabel: restored.name || id,
+      fromTabId: 'requests',
+      destinationTabId: 'requests',
+      statusChange: restored.status,
+      whatIsNext:
+        restored.status === 'Approved'
+          ? 'Restored into the Approved sub-tab.'
+          : 'Restored into the Active Queue for intake screening.',
+      severity: 'success',
+    });
+  };
+
+  const handlePurgeDeletedRequest = async (id: string) => {
+    const deletedDoc = allDeletedRequests.find((d) => d.id === id);
+    setAllDeletedRequests((prev) => {
+      const next = prev.filter((d) => d.id !== id);
+      saveOfflineSnapshotCache({ deletedRequests: next });
+      return next;
+    });
+    try {
+      await deleteDoc(doc(db, 'deleted_requests', id));
+    } catch (err) {
+      console.warn('Firestore permanent purge deleted request fallback:', err);
+    }
+    logAdminAction(
+      'delete_request',
+      id,
+      deletedDoc?.name || id,
+      `Permanently purged archived request ${id} from deleted_requests (downstream records untouched)`,
+      undefined,
+      { constituency: deletedDoc?.constituency || '' }
+    );
+    notifyAdminProgress({
+      actionLabel: 'Archived Request Purged',
+      itemLabel: deletedDoc?.name || id,
+      fromTabId: 'requests',
+      destinationTabId: 'requests',
+      statusChange: 'Purged from Archive',
+      whatIsNext: 'Removed from Deleted archive without affecting Projects or other departmental tabs.',
       severity: 'info',
     });
   };
@@ -5784,10 +6316,17 @@ export default function App() {
 
   // Filters calculation (memoized)
   const filteredProjects = useMemo(() => {
-    const q = deferredSearchQuery.toLowerCase();
+    const q = deferredSearchQuery.trim();
     return projects.filter((p) => {
       const projectMp = getProjectMp(p);
-      const matchesSearch = !q || p.name.toLowerCase().includes(q) || p.constituency.toLowerCase().includes(q) || projectMp.toLowerCase().includes(q);
+      const matchesSearch =
+        !q ||
+        matchesRecordSearch(q, {
+          id: p.id,
+          trackingCode: getRecordTrackingCode(p.id, p.trackingCode),
+          extraIds: [p.sourceRequestId],
+          textFields: [p.name, p.constituency, projectMp, p.contractor],
+        });
       const matchesProvince = !filterProvince || p.province === filterProvince;
       const matchesStatus = !filterStatus || p.status === filterStatus;
       const matchesSector = !filterSector || p.sector === filterSector;
@@ -5796,18 +6335,16 @@ export default function App() {
   }, [projects, deferredSearchQuery, filterProvince, filterStatus, filterSector, getProjectMp]);
 
   const filteredAdminProjects = useMemo(() => {
-    const q = deferredAdminProjSearch.trim().toLowerCase();
+    const q = deferredAdminProjSearch.trim();
     if (!q) return projects;
     return projects.filter((p) => {
-      const resolvedMpName = getProjectMp(p).toLowerCase();
-      return (
-        p.name.toLowerCase().includes(q) ||
-        p.id.toLowerCase().includes(q) ||
-        p.constituency.toLowerCase().includes(q) ||
-        resolvedMpName.includes(q) ||
-        p.mp.toLowerCase().includes(q) ||
-        (p.contractor || '').toLowerCase().includes(q)
-      );
+      const resolvedMpName = getProjectMp(p);
+      return matchesRecordSearch(q, {
+        id: p.id,
+        trackingCode: getRecordTrackingCode(p.id, p.trackingCode),
+        extraIds: [p.sourceRequestId],
+        textFields: [p.name, p.constituency, resolvedMpName, p.mp, p.contractor],
+      });
     });
   }, [projects, deferredAdminProjSearch, getProjectMp]);
 
@@ -6284,6 +6821,134 @@ export default function App() {
     [scopedConstituencies, projects, reports, requests, applications]
   );
 
+  const mergedWardMeetings = useMemo(
+    () => mergeWardMeetings(dbWardMeetings),
+    [dbWardMeetings]
+  );
+
+  const handleRsvpWardMeeting = async (meetingId: string) => {
+    const target = mergedWardMeetings.find((m) => m.id === meetingId);
+    if (!target) return;
+    const updated: WardMeeting = sanitizeForFirestore({
+      ...target,
+      rsvpCount: (target.rsvpCount || 0) + 1,
+    });
+    setDbWardMeetings((prev) => [updated, ...prev.filter((m) => m.id !== meetingId)]);
+    try {
+      await setDoc(doc(db, 'ward_meetings', meetingId), updated, { merge: true });
+      showToast(`RSVP confirmed for ${target.wardName} sitting.`, 'success');
+    } catch (err) {
+      if (!isNetworkOfflineError(err)) {
+        console.warn('Ward meeting RSVP sync fallback:', err);
+      }
+      showToast(`RSVP saved locally for ${target.wardName} sitting.`, 'info');
+    }
+  };
+
+  const handleSaveWardMeeting = async (meeting: WardMeeting) => {
+    const clean = sanitizeForFirestore(meeting);
+    setDbWardMeetings((prev) => [clean, ...prev.filter((m) => m.id !== clean.id)]);
+    try {
+      await setDoc(doc(db, 'ward_meetings', clean.id), clean, { merge: true });
+      logAdminAction(
+        'create_announcement',
+        clean.id,
+        clean.title,
+        `Published/updated WDC ward sitting "${clean.title}" (${clean.wardName}, ${clean.constituency})`,
+        undefined,
+        { constituency: clean.constituency }
+      );
+      showToast(`Saved ward sitting "${clean.title}".`, 'success');
+    } catch (err) {
+      if (!isNetworkOfflineError(err)) {
+        console.warn('Ward meeting save sync fallback:', err);
+      }
+      showToast(`Saved ward sitting locally.`, 'info');
+    }
+  };
+
+  const mergedVouchersForInbox = useMemo(
+    () =>
+      filterIcdfmisByScope(
+        filterOutDeleted(
+          mergeTenderVouchers(
+            mergeSystematicVouchers(
+              dbIcdfmisVouchers,
+              applications,
+              requests,
+              activeConstituencies,
+              toDeletedIdSet(deletedRecordsMap.vouchers)
+            ),
+            tenderBids,
+            activeAnnouncements,
+            activeConstituencies,
+            toDeletedIdSet(deletedRecordsMap.vouchers)
+          ),
+          deletedRecordsMap.vouchers
+        ),
+        constScope
+      ),
+    [dbIcdfmisVouchers, applications, requests, activeConstituencies, deletedRecordsMap.vouchers, tenderBids, activeAnnouncements, constScope]
+  );
+
+  const statutoryComplianceSummary = useMemo(
+    () =>
+      computeStatutoryCompliance(
+        constScope,
+        dashboardSummary.totalConstituencyAllocation,
+        projects,
+        applications
+      ),
+    [constScope, dashboardSummary.totalConstituencyAllocation, projects, applications]
+  );
+
+  const statutoryComplianceAlerts = useMemo(
+    () =>
+      evaluateStatutoryComplianceAlerts(
+        constScope,
+        dashboardSummary.totalConstituencyAllocation,
+        projects,
+        applications,
+        mergedVouchersForInbox
+      ),
+    [constScope, dashboardSummary.totalConstituencyAllocation, projects, applications, mergedVouchersForInbox]
+  );
+
+  const transparencyRankings = useMemo(
+    () => computeConstituencyTransparencyRankings(scopedConstituencies, projects, applications, reports),
+    [scopedConstituencies, projects, applications, reports]
+  );
+
+  const nationalSectorBenchmarks = useMemo(
+    () => computeNationalSectorBenchmarks(projects),
+    [projects]
+  );
+
+  const unifiedActionInboxItems = useMemo(
+    () =>
+      buildUnifiedActionInbox({
+        requests: activeRequests,
+        applications: activeApplications,
+        tenderBids: activeTenderBids,
+        reports: activeReports,
+        projects: mergedAllProjects,
+        vouchers: mergedVouchersForInbox,
+        constScope,
+      }),
+    [activeRequests, activeApplications, activeTenderBids, activeReports, mergedAllProjects, mergedVouchersForInbox, constScope]
+  );
+
+  const handleInspectInboxItem = (item: ActionInboxItem) => {
+    if (item.reviewKind && item.reviewId) {
+      openDepartmentReviewById(item.reviewId, item.reviewKind);
+      return;
+    }
+    if (item.sourceKind === 'voucher' && item.reviewId) {
+      setFocusedVoucherId(item.reviewId);
+    }
+    setAdminSubTab(item.targetAdminSubTab);
+  };
+
   const totalBudgetAllocated = dashboardSummary.totalProjectBudget;
   const totalFundsDisbursed = dashboardSummary.totalDisbursed;
   const disbursementRatio = dashboardSummary.disbursementRatioPct;
@@ -6307,6 +6972,18 @@ export default function App() {
     }
     return [...list].sort((a, b) => b.score - a.score);
   }, [constituencyRanking, deferredConstSearch, constProvince, constSortOrder]);
+
+  useEffect(() => {
+    if (sortedConstituencies.length === 0) return;
+    const stillVisible =
+      selectedConstName &&
+      sortedConstituencies.some(
+        (c) => normalizeConstituencyKey(c.name) === normalizeConstituencyKey(selectedConstName)
+      );
+    if (!stillVisible) {
+      setSelectedConstName(sortedConstituencies[0].name);
+    }
+  }, [sortedConstituencies, selectedConstName]);
 
   const getLocalizedStatusLabel = useCallback((status: Project['status']) => {
     if (!isHomeTab || homeLang === 'en') return sLabel(status);
@@ -6561,7 +7238,7 @@ export default function App() {
           <div className="flex items-center gap-3 shrink-0">
             {citizenAccount && (
               <button
-                onClick={() => { setActiveTab('pricing'); setPricingStep(5); }}
+                onClick={() => setActiveTab('dashboard')}
                 className="bg-slate-800 hover:bg-slate-700 text-slate-100 border border-slate-700 rounded-lg px-3 py-1.5 text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer transition-colors whitespace-nowrap shrink-0"
               >
                 <User className="w-3.5 h-3.5 text-emerald-400" />
@@ -6684,7 +7361,19 @@ export default function App() {
                 }`}
               >
                 <MapPin className="w-4 h-4 shrink-0" />
-                <span>Constituencies</span>
+                <span>Constituencies &amp; Rankings</span>
+              </button>
+              <button
+                data-tab-id="ward_meetings"
+                onClick={() => setActiveTab('ward_meetings')}
+                className={`flex items-center gap-1.5 px-3 py-3 text-xs sm:text-sm border-b-2 whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
+                  activeTab === 'ward_meetings'
+                    ? 'border-forest text-forest font-semibold'
+                    : 'border-transparent text-mu hover:text-ink font-medium'
+                }`}
+              >
+                <Calendar className="w-4 h-4 shrink-0" />
+                <span>Ward Meetings</span>
               </button>
               <button
                 data-tab-id="contractors"
@@ -6711,30 +7400,6 @@ export default function App() {
                 <span>Analytics</span>
               </button>
               <button
-                data-tab-id="report"
-                onClick={() => setActiveTab('report')}
-                className={`flex items-center gap-1.5 px-3 py-3 text-xs sm:text-sm border-b-2 whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
-                  activeTab === 'report'
-                    ? 'border-red-700 text-red-700 font-semibold'
-                    : 'border-transparent text-mu hover:text-ink font-medium'
-                }`}
-              >
-                <ShieldAlert className="w-4 h-4 shrink-0" />
-                <span>Report Misuse</span>
-              </button>
-              <button
-                data-tab-id="requests"
-                onClick={() => setActiveTab('requests')}
-                className={`flex items-center gap-1.5 px-3 py-3 text-xs sm:text-sm border-b-2 whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
-                  activeTab === 'requests'
-                    ? 'border-forest text-forest font-semibold'
-                    : 'border-transparent text-mu hover:text-ink font-medium'
-                }`}
-              >
-                <Lightbulb className="w-4 h-4 shrink-0" />
-                <span>Request Project</span>
-              </button>
-              <button
                 data-tab-id="announcements"
                 onClick={() => setActiveTab('announcements')}
                 className={`flex items-center gap-1.5 px-3 py-3 text-xs sm:text-sm border-b-2 whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
@@ -6749,6 +7414,9 @@ export default function App() {
                   <span className="text-[11px] font-mono text-mu tabular-nums">({activeAnnouncements.length})</span>
                 )}
               </button>
+
+              <span className="h-5 w-px bg-bo mx-1 shrink-0" aria-hidden="true" />
+
               <button
                 data-tab-id="support"
                 onClick={() => setActiveTab('support')}
@@ -6759,7 +7427,45 @@ export default function App() {
                 }`}
               >
                 <HandHeart className="w-4 h-4 shrink-0" />
-                <span>Apply for Support</span>
+                <span>Apply Support</span>
+              </button>
+              {(citizenAccount || currentUser) && (
+                <button
+                  data-tab-id="dashboard"
+                  onClick={() => setActiveTab('dashboard')}
+                  className={`flex items-center gap-1.5 px-3 py-3 text-xs sm:text-sm border-b-2 whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
+                    activeTab === 'dashboard'
+                      ? 'border-forest text-forest font-semibold'
+                      : 'border-transparent text-mu hover:text-ink font-medium'
+                  }`}
+                >
+                  <LayoutDashboard className="w-4 h-4 shrink-0" />
+                  <span>My Dashboard</span>
+                </button>
+              )}
+              <button
+                data-tab-id="requests"
+                onClick={() => setActiveTab('requests')}
+                className={`flex items-center gap-1.5 px-3 py-3 text-xs sm:text-sm border-b-2 whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
+                  activeTab === 'requests'
+                    ? 'border-forest text-forest font-semibold'
+                    : 'border-transparent text-mu hover:text-ink font-medium'
+                }`}
+              >
+                <Lightbulb className="w-4 h-4 shrink-0" />
+                <span>Request Project</span>
+              </button>
+              <button
+                data-tab-id="report"
+                onClick={() => setActiveTab('report')}
+                className={`flex items-center gap-1.5 px-3 py-3 text-xs sm:text-sm border-b-2 whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
+                  activeTab === 'report'
+                    ? 'border-red-700 text-red-700 font-semibold'
+                    : 'border-transparent text-mu hover:text-ink font-medium'
+                }`}
+              >
+                <ShieldAlert className="w-4 h-4 shrink-0" />
+                <span>Report Misuse</span>
               </button>
               <button
                 data-tab-id="pricing"
@@ -6774,23 +7480,26 @@ export default function App() {
                 <span>Pricing</span>
               </button>
               {currentUser && (
-                <button
-                  data-tab-id="admin"
-                  onClick={() => setActiveTab('admin')}
-                  className={`flex items-center gap-1.5 px-3 py-3 text-xs sm:text-sm border-b-2 whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
-                    activeTab === 'admin'
-                      ? 'border-forest text-forest font-semibold'
-                      : 'border-transparent text-mu hover:text-ink font-medium'
-                  }`}
-                >
-                  <Shield className="w-4 h-4 shrink-0" />
-                  <span>Admin Dashboard</span>
-                  {flaggedAuditRows.length > 0 && (
-                    <span className="text-[11px] font-mono font-semibold text-red-700 tabular-nums">
-                      ({flaggedAuditRows.length})
-                    </span>
-                  )}
-                </button>
+                <>
+                  <span className="h-5 w-px bg-bo mx-1 shrink-0" aria-hidden="true" />
+                  <button
+                    data-tab-id="admin"
+                    onClick={() => setActiveTab('admin')}
+                    className={`flex items-center gap-1.5 px-3 py-3 text-xs sm:text-sm border-b-2 whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
+                      activeTab === 'admin'
+                        ? 'border-forest text-forest font-semibold'
+                        : 'border-transparent text-mu hover:text-ink font-medium'
+                    }`}
+                  >
+                    <Shield className="w-4 h-4 shrink-0" />
+                    <span>Admin Console</span>
+                    {(unifiedActionInboxItems.length > 0 || flaggedAuditRows.length > 0) && (
+                      <span className="text-[11px] font-mono font-semibold text-red-700 tabular-nums">
+                        ({unifiedActionInboxItems.length})
+                      </span>
+                    )}
+                  </button>
+                </>
               )}
             </div>
           </div>
@@ -7255,13 +7964,38 @@ export default function App() {
                           </td>
                           <td className="py-3.5 px-4">
                             <div className="font-semibold text-sm text-ink">{displayProjectName}</div>
-                            <div className="text-xs text-mu mt-0.5">
-                              {getProjectMp(p)}
-                              {m.latestContractor ? ` · ${m.latestContractor}` : ''}
+                            <div className="text-xs text-mu mt-0.5 flex flex-wrap items-center gap-1.5">
+                              <span>
+                                {getProjectMp(p)}
+                                {m.latestContractor ? ` · ${m.latestContractor}` : ''}
+                              </span>
+                              <QrTrackingModalTrigger
+                                refId={p.id}
+                                trackingCode={getRecordTrackingCode(p.id, p.trackingCode)}
+                                kindLabel="CDF Registry Project"
+                                title={p.name}
+                                constituency={p.constituency}
+                                status={p.status}
+                                onOpenLiveDashboard={openLiveStatusDashboard}
+                              />
                             </div>
                           </td>
                           <td className="py-3.5 px-4 text-sm">
-                            <div className="font-medium text-ink">{p.constituency}</div>
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setSelectedConstName(
+                                  resolveCanonicalConstituencyName(p.constituency, activeConstituencies) ||
+                                    p.constituency
+                                );
+                                setActiveTab('constituencies');
+                              }}
+                              className="font-medium text-forest hover:underline text-left cursor-pointer"
+                              title={`Inspect ${p.constituency} in Constituencies tab`}
+                            >
+                              {p.constituency}
+                            </button>
                             <div className="text-xs text-mu">{p.province}</div>
                           </td>
                           <td className="py-3.5 px-4">
@@ -7393,6 +8127,27 @@ export default function App() {
               subtitle="All constituency totals reconcile 1:1 with Projects, Analytics Insights, and Admin System Data."
             />
 
+            <StatutoryAlertsBanner
+              alerts={statutoryComplianceAlerts}
+              scopeLabel={constScope || 'National CDF Registry'}
+              onDrilldown={(view) => {
+                if (view === 'admin_inbox' && currentUser) {
+                  setAdminSubTab('inbox');
+                  setActiveTab('admin');
+                } else if (view === 'projects') {
+                  setActiveTab('projects');
+                }
+              }}
+            />
+
+            <TransparencyRankingsPanel
+              rankings={transparencyRankings}
+              sectorBenchmarks={nationalSectorBenchmarks}
+              selectedConstituency={selectedConstName}
+              zmw={zmw}
+              onSelectConstituency={(name) => setSelectedConstName(name)}
+            />
+
             <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
               {/* Ranking List */}
               <div className="lg:col-span-6 space-y-4">
@@ -7480,12 +8235,10 @@ export default function App() {
                             (c) => normalizeConstituencyKey(c) === normalizeConstituencyKey(selectedConstDetails.name)
                           );
                           return (
-                            <button
+                              <button
                               type="button"
                               onClick={() =>
-                                setWatchlist((prev) =>
-                                  toggleWatchedConstituency(prev, selectedConstDetails.name)
-                                )
+                                handleToggleWatchConstituency(selectedConstDetails.name)
                               }
                               aria-pressed={isFollowing}
                               className={`px-3 py-1.5 rounded-lg border text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer transition-colors whitespace-nowrap shrink-0 ${
@@ -7710,6 +8463,20 @@ export default function App() {
           </div>
         )}
 
+        {/* TAB: WARD MEETINGS CALENDAR & RESOLUTION LOG */}
+        {activeTab === 'ward_meetings' && (
+          <WardMeetingsPanel
+            meetings={mergedWardMeetings}
+            constituencies={scopedConstituencies}
+            requests={requests}
+            constScope={constScope}
+            isAdmin={Boolean(currentUser)}
+            onRsvpMeeting={handleRsvpWardMeeting}
+            onSaveMeeting={currentUser ? handleSaveWardMeeting : undefined}
+            onJumpToRequests={() => setActiveTab('requests')}
+          />
+        )}
+
         {/* TAB: CONTRACTORS SCORECARD */}
         {activeTab === 'contractors' && (
           <div className="space-y-6 animate-tab-enter">
@@ -7749,6 +8516,19 @@ export default function App() {
                   constScope={constScope}
                   title="Live Analytics & Insights Benchmarks"
                   subtitle="Synchronized national and constituency totals powering every AI analysis and representation below."
+                />
+
+                <StatutoryAlertsBanner
+                  alerts={statutoryComplianceAlerts}
+                  scopeLabel={constScope || 'National CDF Registry'}
+                  onDrilldown={(view) => {
+                    if (view === 'constituencies') setActiveTab('constituencies');
+                    else if (view === 'projects') setActiveTab('projects');
+                    else if (currentUser) {
+                      setAdminSubTab('inbox');
+                      setActiveTab('admin');
+                    }
+                  }}
                 />
 
                 <AnalyticsAiStudio
@@ -7798,6 +8578,7 @@ export default function App() {
               <ReportMisuseSection
                 constituencies={activeConstituencies}
                 onSubmitReport={handleSubmitReportPayload}
+                onOpenLiveDashboard={openLiveStatusDashboard}
                 onPreviewPhoto={(dataUrl) =>
                   setPreviewAttachment({
                     id: 'DRAFT-PHOTO',
@@ -7832,10 +8613,31 @@ export default function App() {
               <div className="grid grid-cols-1 md:grid-cols-12 gap-6 items-start">
                 <div className="md:col-span-8 bg-white border border-bo rounded-xl p-6 space-y-4">
                   <div className="border-b border-bo pb-3.5 space-y-2">
-                    <h3 className="font-serif font-bold text-lg text-ink flex items-center gap-2">
-                      <Lightbulb className="w-5 h-5 text-forest" />
-                      <span>Request Community Project</span>
-                    </h3>
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <h3 className="font-serif font-bold text-lg text-ink flex items-center gap-2">
+                        <Lightbulb className="w-5 h-5 text-forest" />
+                        <span>Request Community Project</span>
+                      </h3>
+                      <SmartDocumentScanner
+                        scanContext="application"
+                        buttonLabel="Scan Petitioner NRC / Letter"
+                        compact
+                        onApplyScan={(scan: SmartScanResult) => {
+                          if (scan.fullName) setReqSubName(scan.fullName);
+                          if (scan.phone) setReqSubContact(scan.phone);
+                          if (scan.email) setReqSubEmail(scan.email);
+                          if (scan.constituency) {
+                            const matched = activeConstituencies.find((c) =>
+                              c.name.toLowerCase().includes(scan.constituency.toLowerCase()) ||
+                              scan.constituency.toLowerCase().includes(c.name.toLowerCase())
+                            );
+                            if (matched) setReqConst(matched.name);
+                          }
+                          if (scan.amountZmw > 0) setReqCost(String(scan.amountZmw));
+                          if (scan.summary && !reqDesc.trim()) setReqDesc(scan.summary.slice(0, 350));
+                        }}
+                      />
+                    </div>
                     <p className="text-xs text-mu">
                       Submit public infrastructure proposals (school blocks, boreholes, clinics, bridges, markets). The Intake Desk notifies you by email whether your request is Approved or Rejected; approved projects then move through WDC &amp; Appraisals, Requisitions, Cashbook Release, and Contracts before appearing live in Projects &amp; Constituency pages.
                     </p>
@@ -7974,140 +8776,281 @@ export default function App() {
                       <CitizenSubmissionNextStageCard
                         kind="request"
                         refId={lastSubmittedRequest.id}
+                        trackingCode={lastSubmittedRequest.trackingCode}
                         title={lastSubmittedRequest.name}
                         constituency={lastSubmittedRequest.constituency}
                         stage={lastSubmittedRequest.stage}
+                        onOpenLiveDashboard={openLiveStatusDashboard}
                       />
                     )}
                   </form>
                 </div>
 
                 <div className="md:col-span-4 bg-white border border-bo rounded-xl p-5 space-y-4 max-h-[720px] overflow-y-auto">
-                  <div className="flex items-center justify-between gap-2 border-b border-bo pb-3">
-                    <h4 className="font-serif font-bold text-sm text-ink">Active Suggestion Registry</h4>
-                    <span className="text-xs font-mono text-mu tabular-nums">{activeRequests.length} filed</span>
-                  </div>
-                  <p className="text-xs text-mu leading-relaxed">
-                    Submissions sync immediately to the live registry. Support proposals or leave a comment for local administrators.
-                  </p>
-
-                  <div className="space-y-1">
-                    <label className="text-xs text-mu font-medium block">Your name (shown on comments, optional)</label>
-                    <input
-                      type="text"
-                      placeholder="e.g. Mary Mwansa"
-                      value={commenterName}
-                      onChange={(e) => setCommenterName(e.target.value)}
-                      className="w-full px-3 py-2 border border-bo rounded-lg text-xs focus:outline-none focus:border-forest"
-                    />
-                  </div>
-
-                  <div className="space-y-3 divide-y divide-bo">
-                    {[...activeRequests].sort((a, b) => (b.votes || 0) - (a.votes || 0)).map((r) => {
-                      const myVote = getMyVoteForRequest(r);
-                      const reqStage = resolveRequestStage(r);
-                      return (
-                      <div key={r.id} className="pt-3 first:pt-0 space-y-2.5">
-                        <div className="flex justify-between items-start gap-2">
-                          <div>
-                            <h5 className="font-semibold text-xs text-ink">{r.name}</h5>
-                            <p className="text-[11px] text-mu">{r.constituency}</p>
-                          </div>
-                          <span className={`text-[11px] font-medium px-2 py-0.5 rounded-md shrink-0 border ${
-                            r.status === 'Approved' ? 'bg-emerald-50 text-emerald-800 border-emerald-200' :
-                            r.status === 'Rejected' ? 'bg-red-50 text-red-800 border-red-200' :
-                            r.status === 'Under Review' ? 'bg-sky-50 text-sky-800 border-sky-200' :
-                            'bg-amber-50 text-amber-800 border-amber-200'
-                          }`}>{r.status}</span>
+                  {(() => {
+                    const publicPartitioned = partitionAdminRequests(activeRequests, allDeletedRequests);
+                    const visiblePublicRequests =
+                      publicReqViewTab === 'approved'
+                        ? publicPartitioned.approved
+                        : publicPartitioned.activeQueue;
+                    return (
+                      <>
+                        <div className="flex items-center justify-between gap-2 border-b border-bo pb-3">
+                          <h4 className="font-serif font-bold text-sm text-ink">Suggestion Registry</h4>
+                          <span className="text-xs font-mono text-mu tabular-nums">
+                            {activeRequests.length} live · {allDeletedRequests.length} archived
+                          </span>
                         </div>
 
-                        <PipelineStageStepper
-                          kind="request"
-                          currentStage={reqStage}
-                          compact
-                          linkedProjectId={r.linkedProjectId || (reqStage === 'Live in Public Registry' ? buildPromotedProjectId(r.id) : undefined)}
-                          constituency={r.constituency}
-                          onViewInProjects={() => setActiveTab('projects')}
-                          onViewInConstituency={(c) => {
-                            setSelectedConstName(c);
-                            setActiveTab('constituencies');
-                          }}
-                        />
-
-                        <div className="flex items-center gap-2">
+                        {/* Segmented small tabs: Active Queue · Approved · Deleted */}
+                        <div
+                          className="flex items-center gap-1 p-1 bg-slate-100 rounded-lg text-[11px]"
+                          role="tablist"
+                          aria-label="Citizen Request Registry Views"
+                        >
                           <button
-                            onClick={() => handleUpvoteRequest(r.id)}
-                            disabled={!!myVote}
-                            className={`inline-flex items-center gap-1 text-[11px] font-medium px-2.5 py-1 rounded-lg transition-colors ${
-                              myVote === 'yes'
-                                ? 'bg-pale text-forest cursor-default border border-emerald-200'
-                                : myVote === 'no'
-                                ? 'bg-bg text-mu/50 cursor-default border border-bo opacity-60'
-                                : 'bg-white hover:bg-pale text-ink hover:text-forest cursor-pointer border border-bo'
+                            type="button"
+                            role="tab"
+                            aria-selected={publicReqViewTab === 'active'}
+                            onClick={() => setPublicReqViewTab('active')}
+                            className={`flex-1 px-2.5 py-1.5 rounded-md font-semibold cursor-pointer transition-colors whitespace-nowrap shrink-0 tabular-nums ${
+                              publicReqViewTab === 'active'
+                                ? 'bg-white text-ink shadow-sm'
+                                : 'text-mu hover:text-ink'
                             }`}
                           >
-                            <ThumbsUp className="w-3 h-3" />
-                            <span className="font-mono tabular-nums">{r.votes || 0}</span>
-                            <span>{myVote === 'yes' ? 'Supported' : 'Support'}</span>
+                            Open ({publicPartitioned.activeQueue.length})
                           </button>
                           <button
-                            onClick={() => handleDownvoteRequest(r.id)}
-                            disabled={!!myVote}
-                            className={`inline-flex items-center gap-1 text-[11px] font-medium px-2.5 py-1 rounded-lg transition-colors ${
-                              myVote === 'no'
-                                ? 'bg-red-50 text-red-700 cursor-default border border-red-200'
-                                : myVote === 'yes'
-                                ? 'bg-bg text-mu/50 cursor-default border border-bo opacity-60'
-                                : 'bg-white hover:bg-red-50 text-ink hover:text-red-700 cursor-pointer border border-bo'
+                            type="button"
+                            role="tab"
+                            aria-selected={publicReqViewTab === 'approved'}
+                            onClick={() => setPublicReqViewTab('approved')}
+                            className={`flex-1 px-2.5 py-1.5 rounded-md font-semibold cursor-pointer transition-colors whitespace-nowrap shrink-0 tabular-nums ${
+                              publicReqViewTab === 'approved'
+                                ? 'bg-white text-emerald-800 shadow-sm'
+                                : 'text-mu hover:text-ink'
                             }`}
                           >
-                            <ThumbsDown className="w-3 h-3" />
-                            <span className="font-mono tabular-nums">{r.rejects || 0}</span>
-                            <span>{myVote === 'no' ? 'Rejected' : 'Reject'}</span>
+                            Approved ({publicPartitioned.approved.length})
                           </button>
-                          {r.comments && r.comments.length > 0 && (
-                            <span className="text-[11px] text-mu inline-flex items-center gap-1 font-mono tabular-nums">
-                              <MessageSquare className="w-3 h-3" /> {r.comments.length}
-                            </span>
-                          )}
-                          {!myVote && !getVoterIdentity() && (
-                            <span className="text-[11px] text-mu italic">log in to vote</span>
-                          )}
+                          <button
+                            type="button"
+                            role="tab"
+                            aria-selected={publicReqViewTab === 'deleted'}
+                            onClick={() => setPublicReqViewTab('deleted')}
+                            className={`flex-1 px-2.5 py-1.5 rounded-md font-semibold cursor-pointer transition-colors whitespace-nowrap shrink-0 tabular-nums ${
+                              publicReqViewTab === 'deleted'
+                                ? 'bg-white text-red-700 shadow-sm'
+                                : 'text-mu hover:text-ink'
+                            }`}
+                          >
+                            Deleted ({publicPartitioned.deleted.length})
+                          </button>
                         </div>
 
-                        {r.comments && r.comments.length > 0 && (
-                          <div className="space-y-1 bg-slate-50 border border-bo rounded-lg p-2.5">
-                            {r.comments.slice(-3).map((c) => (
-                              <p key={c.id} className="text-[11px] text-mu">
-                                <span className="font-semibold text-ink">{c.author}:</span> {c.text}
-                              </p>
-                            ))}
+                        {publicReqViewTab !== 'deleted' ? (
+                          <>
+                            <p className="text-xs text-mu leading-relaxed">
+                              {publicReqViewTab === 'approved'
+                                ? 'Approved citizen proposals moving through WDC Appraisals, Procurement, Treasury Release, and Live Projects.'
+                                : 'Open community proposals awaiting intake screening. Support proposals or leave a comment for administrators.'}
+                            </p>
+
+                            <div className="space-y-1">
+                              <label className="text-xs text-mu font-medium block">Your name (shown on comments, optional)</label>
+                              <input
+                                type="text"
+                                placeholder="e.g. Mary Mwansa"
+                                value={commenterName}
+                                onChange={(e) => setCommenterName(e.target.value)}
+                                className="w-full px-3 py-2 border border-bo rounded-lg text-xs focus:outline-none focus:border-forest"
+                              />
+                            </div>
+
+                            <div className="space-y-3 divide-y divide-bo">
+                              {[...visiblePublicRequests]
+                                .sort((a, b) => (b.votes || 0) - (a.votes || 0))
+                                .map((r) => {
+                                  const myVote = getMyVoteForRequest(r);
+                                  const reqStage = resolveRequestStage(r);
+                                  return (
+                                    <div key={r.id} className="pt-3 first:pt-0 space-y-2.5">
+                                      <div className="flex justify-between items-start gap-2">
+                                        <div className="min-w-0 space-y-1">
+                                          <div className="flex flex-wrap items-center gap-1.5">
+                                            <QrTrackingModalTrigger
+                                              refId={r.id}
+                                              trackingCode={getRecordTrackingCode(r.id, r.trackingCode)}
+                                              kindLabel="Project Request"
+                                              title={r.name}
+                                              constituency={r.constituency}
+                                              status={r.status}
+                                              stageLabel={reqStage}
+                                              submittedDate={r.date}
+                                              onOpenLiveDashboard={openLiveStatusDashboard}
+                                            />
+                                            <span className="text-[10px] font-mono text-mu">{r.id}</span>
+                                          </div>
+                                          <h5 className="font-semibold text-xs text-ink">{r.name}</h5>
+                                          <p className="text-[11px] text-mu">{r.constituency}</p>
+                                        </div>
+                                        <span
+                                          className={`text-[11px] font-medium px-2 py-0.5 rounded-md shrink-0 border ${
+                                            r.status === 'Approved'
+                                              ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                                              : r.status === 'Rejected'
+                                                ? 'bg-red-50 text-red-800 border-red-200'
+                                                : r.status === 'Under Review'
+                                                  ? 'bg-sky-50 text-sky-800 border-sky-200'
+                                                  : 'bg-amber-50 text-amber-800 border-amber-200'
+                                          }`}
+                                        >
+                                          {r.status}
+                                        </span>
+                                      </div>
+
+                                      <PipelineStageStepper
+                                        kind="request"
+                                        currentStage={reqStage}
+                                        compact
+                                        linkedProjectId={
+                                          r.linkedProjectId ||
+                                          (reqStage === 'Live in Public Registry' ? buildPromotedProjectId(r.id) : undefined)
+                                        }
+                                        constituency={r.constituency}
+                                        onViewInProjects={() => setActiveTab('projects')}
+                                        onViewInConstituency={(c) => {
+                                          setSelectedConstName(c);
+                                          setActiveTab('constituencies');
+                                        }}
+                                      />
+
+                                      <div className="flex items-center gap-2">
+                                        <button
+                                          onClick={() => handleUpvoteRequest(r.id)}
+                                          disabled={!!myVote}
+                                          className={`inline-flex items-center gap-1 text-[11px] font-medium px-2.5 py-1 rounded-lg transition-colors ${
+                                            myVote === 'yes'
+                                              ? 'bg-pale text-forest cursor-default border border-emerald-200'
+                                              : myVote === 'no'
+                                                ? 'bg-bg text-mu/50 cursor-default border border-bo opacity-60'
+                                                : 'bg-white hover:bg-pale text-ink hover:text-forest cursor-pointer border border-bo'
+                                          }`}
+                                        >
+                                          <ThumbsUp className="w-3 h-3" />
+                                          <span className="font-mono tabular-nums">{r.votes || 0}</span>
+                                          <span>{myVote === 'yes' ? 'Supported' : 'Support'}</span>
+                                        </button>
+                                        <button
+                                          onClick={() => handleDownvoteRequest(r.id)}
+                                          disabled={!!myVote}
+                                          className={`inline-flex items-center gap-1 text-[11px] font-medium px-2.5 py-1 rounded-lg transition-colors ${
+                                            myVote === 'no'
+                                              ? 'bg-red-50 text-red-700 cursor-default border border-red-200'
+                                              : myVote === 'yes'
+                                                ? 'bg-bg text-mu/50 cursor-default border border-bo opacity-60'
+                                                : 'bg-white hover:bg-red-50 text-ink hover:text-red-700 cursor-pointer border border-bo'
+                                          }`}
+                                        >
+                                          <ThumbsDown className="w-3 h-3" />
+                                          <span className="font-mono tabular-nums">{r.rejects || 0}</span>
+                                          <span>{myVote === 'no' ? 'Rejected' : 'Reject'}</span>
+                                        </button>
+                                        {r.comments && r.comments.length > 0 && (
+                                          <span className="text-[11px] text-mu inline-flex items-center gap-1 font-mono tabular-nums">
+                                            <MessageSquare className="w-3 h-3" /> {r.comments.length}
+                                          </span>
+                                        )}
+                                        {!myVote && !getVoterIdentity() && (
+                                          <span className="text-[11px] text-mu italic">log in to vote</span>
+                                        )}
+                                      </div>
+
+                                      {r.comments && r.comments.length > 0 && (
+                                        <div className="space-y-1 bg-slate-50 border border-bo rounded-lg p-2.5">
+                                          {r.comments.slice(-3).map((c) => (
+                                            <p key={c.id} className="text-[11px] text-mu">
+                                              <span className="font-semibold text-ink">{c.author}:</span> {c.text}
+                                            </p>
+                                          ))}
+                                        </div>
+                                      )}
+
+                                      <div className="flex gap-1.5">
+                                        <input
+                                          type="text"
+                                          placeholder="Add a comment..."
+                                          value={commentDrafts[r.id] || ''}
+                                          onChange={(e) => setCommentDrafts((prev) => ({ ...prev, [r.id]: e.target.value }))}
+                                          onKeyDown={(e) => {
+                                            if (e.key === 'Enter') {
+                                              e.preventDefault();
+                                              handleAddComment(r.id);
+                                            }
+                                          }}
+                                          className="flex-1 px-2.5 py-1.5 border border-bo rounded-lg text-xs focus:outline-none focus:border-forest"
+                                        />
+                                        <button
+                                          onClick={() => handleAddComment(r.id)}
+                                          className="bg-forest hover:bg-leaf text-white text-xs font-semibold px-3 py-1.5 rounded-lg cursor-pointer transition-colors"
+                                        >
+                                          Post
+                                        </button>
+                                      </div>
+                                    </div>
+                                  );
+                                })}
+                              {visiblePublicRequests.length === 0 && (
+                                <p className="text-xs text-mu italic pt-2">
+                                  {publicReqViewTab === 'approved'
+                                    ? 'No approved project requests yet.'
+                                    : 'No open community requests right now.'}
+                                </p>
+                              )}
+                            </div>
+                          </>
+                        ) : (
+                          <div className="space-y-3">
+                            <p className="text-xs text-mu leading-relaxed">
+                              Archived proposals removed from the intake desk. Any projects already approved into CDF delivery remain live in Projects &amp; Constituencies.
+                            </p>
+                            <div className="space-y-2.5 divide-y divide-bo">
+                              {publicPartitioned.deleted.map((d) => (
+                                <div key={d.id} className="pt-2.5 first:pt-0 space-y-1">
+                                  <div className="flex items-start justify-between gap-2">
+                                    <div className="min-w-0">
+                                      <h5 className="font-semibold text-xs text-ink truncate">{d.name}</h5>
+                                      <p className="text-[11px] text-mu">
+                                        {d.constituency} · {d.sector}
+                                      </p>
+                                    </div>
+                                    <span className="text-[10px] font-mono text-red-700 shrink-0 tabular-nums">
+                                      {d.deletedAt.slice(0, 10)}
+                                    </span>
+                                  </div>
+                                  <div className="text-[11px] text-mu flex flex-wrap items-center gap-x-2">
+                                    <span>Prior status: {d.status}</span>
+                                    {d.hadDownstreamRecords && (
+                                      <>
+                                        <span>·</span>
+                                        <span className="text-emerald-700 font-medium">
+                                          Downstream project records preserved
+                                        </span>
+                                      </>
+                                    )}
+                                  </div>
+                                </div>
+                              ))}
+                              {publicPartitioned.deleted.length === 0 && (
+                                <p className="text-xs text-mu italic pt-2">No deleted requests in the archive.</p>
+                              )}
+                            </div>
                           </div>
                         )}
-
-                        <div className="flex gap-1.5">
-                          <input
-                            type="text"
-                            placeholder="Add a comment..."
-                            value={commentDrafts[r.id] || ''}
-                            onChange={(e) => setCommentDrafts((prev) => ({ ...prev, [r.id]: e.target.value }))}
-                            onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); handleAddComment(r.id); } }}
-                            className="flex-1 px-2.5 py-1.5 border border-bo rounded-lg text-xs focus:outline-none focus:border-forest"
-                          />
-                          <button
-                            onClick={() => handleAddComment(r.id)}
-                            className="bg-forest hover:bg-leaf text-white text-xs font-semibold px-3 py-1.5 rounded-lg cursor-pointer transition-colors"
-                          >
-                            Post
-                          </button>
-                        </div>
-                      </div>
-                      );
-                    })}
-                    {activeRequests.length === 0 && (
-                      <p className="text-xs text-mu italic pt-2">No community requests filed yet — be the first!</p>
-                    )}
-                  </div>
+                      </>
+                    );
+                  })()}
                 </div>
               </div>
             )}
@@ -8707,7 +9650,82 @@ export default function App() {
           </div>
         )}
 
-        {/* TAB: SUPPORT APPLICATIONS */}
+        {/* TAB: CITIZEN DASHBOARD (Nav tab hidden until logged in; also reachable directly via /dashboard QR link) */}
+        {activeTab === 'dashboard' && (
+          (citizenAccount || currentUser) ? (
+            <CitizenDashboardPanel
+              citizenAccount={citizenAccount}
+              currentUser={currentUser}
+              applications={activeApplications}
+              requests={activeRequests}
+              reports={activeReports}
+              tenderBids={activeTenderBids}
+              projects={mergedAllProjects}
+              updates={liveUpdates}
+              announcements={activeAnnouncements}
+              watchlist={watchlist}
+              recentRefs={recentSubmissionRefs}
+              externalTrackRef={externalTrackRef}
+              onOpenLiveDashboard={openLiveStatusDashboard}
+              onInspectProject={(proj) => setSelectedProject(proj)}
+              onInspectConstituency={(name) => {
+                setSelectedConstName(name);
+                setActiveTab('constituencies');
+              }}
+              onToggleWatchProject={handleToggleWatchProject}
+              onToggleWatchConstituency={handleToggleWatchConstituency}
+              onNavigateTab={(tab) => setActiveTab(tab)}
+              onLogoutCitizen={handleCitizenLogout}
+            />
+          ) : (
+            <div data-testid="public-qr-dashboard-view" className="max-w-4xl mx-auto space-y-6 animate-tab-enter">
+              <div className="bg-slate-900 text-white rounded-2xl p-6 border border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+                <div className="space-y-1">
+                  <span className="text-[11px] font-mono font-semibold text-emerald-300 uppercase tracking-wider block">
+                    Public QR Verification Pass · Zambia CDF Dashboard
+                  </span>
+                  <h2 className="font-serif font-bold text-xl text-white">
+                    Live System Application &amp; Project Status
+                  </h2>
+                  <p className="text-xs text-slate-300">
+                    Sign in as a citizen to unlock your private My Dashboard tab with all your applications and watchlisted projects synced in real time.
+                  </p>
+                </div>
+                <div className="flex flex-wrap items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => setShowCitizenLoginModal(true)}
+                    className="px-4 py-2 rounded-lg bg-forest hover:bg-leaf text-white text-xs font-semibold cursor-pointer whitespace-nowrap"
+                  >
+                    Sign In to My Dashboard
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setActiveTab('projects')}
+                    className="px-3 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-semibold cursor-pointer whitespace-nowrap"
+                  >
+                    Browse Projects
+                  </button>
+                </div>
+              </div>
+
+              <div id="citizen-case-status-tracker-section">
+                <CaseStatusTrackerCard
+                  applications={activeApplications}
+                  requests={activeRequests}
+                  reports={activeReports}
+                  tenderBids={activeTenderBids}
+                  projects={mergedAllProjects}
+                  recentRefs={recentSubmissionRefs}
+                  externalTrackRef={externalTrackRef}
+                  onOpenLiveDashboard={openLiveStatusDashboard}
+                />
+              </div>
+            </div>
+          )
+        )}
+
+        {/* TAB: APPLY SUPPORT APPLICATIONS */}
         {activeTab === 'support' && (
           <div className="max-w-4xl mx-auto space-y-6 animate-tab-enter">
             {/* Support Applications Distribution Map */}
@@ -8771,17 +9789,36 @@ export default function App() {
               );
             })()}
 
-            <CaseStatusTrackerCard
-              applications={applications}
-              requests={requests}
-              reports={reports}
-              tenderBids={activeTenderBids}
-              recentRefs={recentSubmissionRefs}
-            />
-
             <div className="bg-white border border-bo rounded-2xl p-6 shadow-sm">
               <div className="border-b border-bo pb-4 mb-6 space-y-2">
-                <h3 className="font-serif font-extrabold text-xl text-ink">🤝 Apply for CDF Support & Empowerment</h3>
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <h3 className="font-serif font-extrabold text-xl text-ink">🤝 Apply for CDF Support & Empowerment</h3>
+                  <SmartDocumentScanner
+                    scanContext="application"
+                    buttonLabel="Scan NRC / Admission Letter"
+                    onApplyScan={(scan: SmartScanResult) => {
+                      if (scan.fullName) setAppApplicantName(scan.fullName);
+                      if (scan.nrc) setAppNrc(scan.nrc);
+                      if (scan.phone) setAppContact(scan.phone);
+                      if (scan.email) setAppEmail(scan.email);
+                      if (scan.amountZmw > 0) setAppAmount(String(scan.amountZmw));
+                      if (scan.constituency) {
+                        const matched = activeConstituencies.find((c) =>
+                          c.name.toLowerCase().includes(scan.constituency.toLowerCase()) ||
+                          scan.constituency.toLowerCase().includes(c.name.toLowerCase())
+                        );
+                        if (matched) setAppConst(matched.name);
+                      }
+                      if (scan.institutionOrBusiness) {
+                        if (appCategory === 'Bursary') setAppInstitution(scan.institutionOrBusiness);
+                        else setAppBusinessName(scan.institutionOrBusiness);
+                      }
+                      if (scan.receiptOrVoucherNo && appCategory === 'Bursary') {
+                        setAppAcceptanceLetterRef(scan.receiptOrVoucherNo);
+                      }
+                    }}
+                  />
+                </div>
                 <p className="text-xs text-mu">
                   For personal, cooperative, or student financing: Empowerment Grants, Empowerment Loans (with 3-month statutory grace period), Education Bursaries, and Farm Inputs Support. Intake administration notifies you by email (Approved or Rejected); approved applications advance through Bursary Schedules or WDC &amp; Appraisals, Requisitions, and Treasury Cashbook Release.
                 </p>
@@ -8812,6 +9849,38 @@ export default function App() {
               </div>
 
               <form onSubmit={handleSubmitApplication} className="space-y-6">
+                {/* Smart Duplicate NRC Pre-Screening Notice */}
+                {(() => {
+                  const cleanInputNrc = normalizeAlnum(appNrc);
+                  if (cleanInputNrc.length < 7) return null;
+                  const existingMatches = activeApplications.filter(
+                    (a) => normalizeAlnum(a.nrc) === cleanInputNrc
+                  );
+                  if (existingMatches.length === 0) return null;
+                  return (
+                    <div
+                      data-testid="duplicate-nrc-screening-alert"
+                      className="bg-amber-50 border border-amber-200 rounded-xl px-4 py-3 text-xs text-amber-950 flex flex-wrap items-center justify-between gap-2"
+                    >
+                      <div>
+                        <strong>Existing NRC Record Detected ({existingMatches.length}):</strong>{' '}
+                        NRC <span className="font-mono font-semibold">{appNrc}</span> already appears on{' '}
+                        {existingMatches
+                          .slice(0, 3)
+                          .map((m) => `${getRecordTrackingCode(m.id, m.trackingCode)} (${m.category} · ${m.status})`)
+                          .join(', ')}.
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => openLiveStatusDashboard(getRecordTrackingCode(existingMatches[0].id, existingMatches[0].trackingCode))}
+                        className="px-2.5 py-1 rounded-md bg-white border border-amber-300 text-[11px] font-semibold text-amber-900 hover:bg-amber-100 cursor-pointer whitespace-nowrap"
+                      >
+                        Check Existing Status
+                      </button>
+                    </div>
+                  );
+                })()}
+
                 {/* Section: Basic Applicant Info */}
                 <div>
                   <h4 className="text-xs font-bold text-slate-400 uppercase tracking-wider mb-3">1. Personal & Contact Information</h4>
@@ -9221,171 +10290,39 @@ export default function App() {
                     <CitizenSubmissionNextStageCard
                       kind="application"
                       refId={lastSubmittedApp.id}
+                      trackingCode={lastSubmittedApp.trackingCode}
                       title={`${lastSubmittedApp.applicantName} (${lastSubmittedApp.category})`}
                       constituency={lastSubmittedApp.constituency}
                       stage={lastSubmittedApp.stage}
                       appCategory={lastSubmittedApp.category}
+                      onOpenLiveDashboard={openLiveStatusDashboard}
                     />
                   )}
                 </div>
               </form>
             </div>
 
-            {/* Check Application Status Section */}
-            <div className="bg-white border border-bo rounded-2xl p-6 shadow-sm">
-              <h3 className="font-serif font-bold text-base text-ink mb-3 flex items-center gap-1.5">
-                🔎 Look Up Application Status
-              </h3>
-              <p className="text-xs text-mu leading-relaxed mb-4">
-                Enter your National Registration Card (NRC) number below to check the real-time status and evaluation report of your empowerment application.
-              </p>
-
-              <div className="max-w-md space-y-4">
-                <div className="flex gap-2">
-                  <input
-                    type="text"
-                    id="search-nrc-input"
-                    value={nrcLookupQuery}
-                    onChange={(e) => setNrcLookupQuery(e.target.value)}
-                    onKeyDown={(e) => {
-                      if (e.key === 'Enter') {
-                        e.preventDefault();
-                        setNrcLookupMessage('');
-                        const val = nrcLookupQuery.trim();
-                        if (!val) {
-                          setNrcLookupMessage('Please enter an NRC number to check status.');
-                          return;
-                        }
-                        const match = applications.find(a => a.nrc.toLowerCase() === val.toLowerCase());
-                        if (match) {
-                          setSelectedApplication(match);
-                          handleAnalyzeApplication(match);
-                        } else {
-                          setSelectedApplication(null);
-                          setNrcLookupMessage(`No application found matching NRC "${val}".`);
-                        }
-                      }
-                    }}
-                    placeholder="e.g. 123456/11/1"
-                    className="flex-1 bg-slate-50 border border-bo rounded-xl px-3 py-2 text-xs focus:bg-white focus:outline-none focus:ring-1 focus:ring-emerald-500"
-                  />
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setNrcLookupMessage('');
-                      const val = nrcLookupQuery.trim();
-                      if (!val) {
-                        setNrcLookupMessage('Please enter an NRC number to check status.');
-                        return;
-                      }
-                      const match = applications.find(a => a.nrc.toLowerCase() === val.toLowerCase());
-                      if (match) {
-                        setSelectedApplication(match);
-                        handleAnalyzeApplication(match);
-                      } else {
-                        setSelectedApplication(null);
-                        setNrcLookupMessage(`No application found matching NRC "${val}".`);
-                      }
-                    }}
-                    className="bg-indigo-600 hover:bg-indigo-700 text-white font-semibold text-xs rounded-xl px-4 py-2 transition-colors cursor-pointer"
-                  >
-                    Check Status
-                  </button>
-                </div>
-                {nrcLookupMessage && (
-                  <p className="text-xs text-red-600 bg-red-50 border border-red-100 rounded-xl px-3 py-2 font-medium">
-                    {nrcLookupMessage}
-                  </p>
-                )}
-
-                {selectedApplication && (
-                  <div className="bg-slate-50 border border-bo rounded-xl p-4 space-y-3">
-                    <div className="flex items-center justify-between">
-                      <span className="text-xs font-bold text-ink">Application ID: {selectedApplication.id}</span>
-                      <span className={`px-2 py-0.5 rounded text-[10px] font-bold uppercase ${
-                        selectedApplication.status === 'Approved' ? 'bg-green-100 text-green-800' :
-                        selectedApplication.status === 'Rejected' ? 'bg-red-100 text-red-800' :
-                        'bg-yellow-100 text-yellow-800'
-                      }`}>
-                        {selectedApplication.status}
-                      </span>
-                    </div>
-
-                    <div className="grid grid-cols-2 gap-2 text-xs border-t border-bo pt-2.5">
-                      <div><span className="text-mu">Applicant:</span> <strong className="text-ink">{selectedApplication.applicantName}</strong></div>
-                      <div><span className="text-mu">Category:</span> <strong className="text-ink">{selectedApplication.category}</strong></div>
-                      <div><span className="text-mu">Constituency:</span> <strong className="text-ink">{selectedApplication.constituency}</strong></div>
-                      <div><span className="text-mu">Amount requested:</span> <strong className="text-ink">{selectedApplication.amount ? zmw(Number(selectedApplication.amount)) : 'N/A'}</strong></div>
-                    </div>
-
-                    <PipelineStageStepper
-                      kind="application"
-                      currentStage={resolveApplicationStage(selectedApplication)}
-                      appCategory={selectedApplication.category}
-                      compact
-                    />
-
-                    {(() => {
-                      const lookupCoords = resolveApplicationCoordinates(selectedApplication);
-                      return (
-                        <div className="border-t border-bo pt-2.5 space-y-1.5">
-                          <div className="flex items-center justify-between text-[11px]">
-                            <span className="font-semibold text-mu">Recorded Location Pin:</span>
-                            <span className="font-mono text-ink">
-                              {lookupCoords.lat.toFixed(4)}, {lookupCoords.lng.toFixed(4)} ({lookupCoords.source === 'gps' ? 'Exact GPS' : 'Constituency Area'})
-                            </span>
-                          </div>
-                          <LocationMap
-                            testId="support-status-map"
-                            heightClass="h-[190px]"
-                            markers={[
-                              {
-                                id: selectedApplication.id,
-                                lat: lookupCoords.lat,
-                                lng: lookupCoords.lng,
-                                title: `${selectedApplication.category} (${selectedApplication.id})`,
-                                subtitle: `${selectedApplication.constituency} Constituency`,
-                                color: getApplicationCategoryColor(selectedApplication.category),
-                                badge: selectedApplication.status,
-                                source: lookupCoords.source,
-                                details: [
-                                  `Applicant: ${selectedApplication.applicantName}`,
-                                ],
-                              },
-                            ]}
-                          />
-                        </div>
-                      );
-                    })()}
-
-                    {/* AI Evaluation result */}
-                    <div className="border-t border-bo pt-3 mt-1.5 space-y-2">
-                      <h5 className="text-[10px] font-bold text-indigo-700 uppercase tracking-wider flex items-center gap-1">
-                        🤖 AI Support Evaluation Report
-                      </h5>
-                      {aiAppAnalysisLoading ? (
-                        <div className="flex items-center gap-1.5 py-1 text-xs text-mu">
-                          <span className="animate-spin inline-block w-4 h-4 border-2 border-indigo-600 border-t-transparent rounded-full"></span>
-                          Evaluating application against CDF empowerment rules...
-                        </div>
-                      ) : aiAppAnalysis ? (
-                        <div className="space-y-2">
-                          {aiAppNotice && (
-                            <div className="bg-amber-50 border border-amber-200 rounded-lg px-3 py-2 text-[11px] text-amber-900">
-                              {aiAppNotice}
-                            </div>
-                          )}
-                          <div className="bg-white border border-indigo-50 rounded-xl p-3 text-xs text-slate-700 leading-relaxed whitespace-pre-line prose max-w-none">
-                            {aiAppAnalysis}
-                          </div>
-                        </div>
-                      ) : (
-                        <p className="text-[11px] text-mu">Review details pending.</p>
-                      )}
-                    </div>
-                  </div>
-                )}
-              </div>
+            <div className="bg-slate-50 border border-bo rounded-xl px-5 py-3.5 flex flex-wrap items-center justify-between gap-3 text-xs">
+              <span className="text-mu">
+                After submitting, keep your printed QR verification pass or sign in to view your live status and watchlisted projects in <strong className="text-ink">My Dashboard</strong>.
+              </span>
+              {citizenAccount || currentUser ? (
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('dashboard')}
+                  className="px-3 py-1.5 rounded-lg bg-forest hover:bg-leaf text-white font-semibold cursor-pointer whitespace-nowrap"
+                >
+                  Open My Dashboard →
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => setShowCitizenLoginModal(true)}
+                  className="px-3 py-1.5 rounded-lg border border-bo bg-white hover:bg-slate-100 text-ink font-semibold cursor-pointer whitespace-nowrap"
+                >
+                  Citizen Sign In →
+                </button>
+              )}
             </div>
           </div>
         )}
@@ -9430,257 +10367,173 @@ export default function App() {
 
             {/* 6 GRZ / MLGRD Institutional Actor Role Bar */}
             <InstitutionalRoleLensBar
-              activeTab={adminSubTab as AdminWorkflowTabId}
+              activeTab={(adminSubTab === 'inbox' ? 'support' : adminSubTab) as AdminWorkflowTabId}
               tabCounts={adminTabIncoming.counts}
               onNavigateTab={(t) => setAdminSubTab(t)}
             />
 
-            {/* Nested Sub-Tab Row */}
-            <div className="flex overflow-x-auto md:flex-wrap custom-scrollbar border-b border-bo gap-1 pb-0.5">
-              <button
-                onClick={() => setAdminSubTab('projects')}
-                className={`px-3.5 py-2.5 text-xs font-semibold border-b-2 -mb-px whitespace-nowrap transition-all cursor-pointer shrink-0 ${
-                  adminSubTab === 'projects'
-                    ? 'border-forest text-forest bg-forest/5'
-                    : 'border-transparent text-mu hover:text-ink hover:bg-bg/40'
-                }`}
-              >
-                📂 Projects &amp; Registry
-              </button>
-              <button
-                onClick={() => setAdminSubTab('requests')}
-                className={`px-3.5 py-2.5 text-xs font-semibold border-b-2 -mb-px whitespace-nowrap transition-all cursor-pointer flex items-center gap-1.5 shrink-0 ${
-                  adminSubTab === 'requests'
-                    ? 'border-amber-600 text-amber-800 bg-amber-50/60'
-                    : 'border-transparent text-mu hover:text-ink hover:bg-bg/40'
-                }`}
-              >
-                <span>🗣️ Citizen Requests</span>
-                <span
-                  className={`text-[10px] font-bold px-1.5 py-0.5 rounded-full tabular-nums ${
-                    adminTabIncoming.counts.requests > 0
-                      ? 'bg-amber-600 text-white'
-                      : 'bg-slate-100 text-mu'
-                  }`}
-                >
-                  {adminTabIncoming.counts.requests > 0 ? adminTabIncoming.counts.requests : requests.length}
-                </span>
-              </button>
-              <button
-                onClick={() => setAdminSubTab('reports')}
-                className={`px-3.5 py-2.5 text-xs font-semibold border-b-2 -mb-px whitespace-nowrap transition-all cursor-pointer flex items-center gap-1.5 shrink-0 ${
-                  adminSubTab === 'reports'
-                    ? 'border-red-600 text-red-700 bg-red-50/50'
-                    : 'border-transparent text-mu hover:text-ink hover:bg-bg/40'
-                }`}
-              >
-                <span>🛡️ Misuse Reports (ACC)</span>
-                <span
-                  className={`text-[10px] font-bold px-1.5 py-0.5 rounded-full tabular-nums ${
-                    reports.some((r) => r.status !== 'Closed')
-                      ? 'bg-red-600 text-white'
-                      : 'bg-slate-100 text-mu'
-                  }`}
-                >
-                  {reports.length}
-                </span>
-              </button>
-              <button
-                onClick={() => setAdminSubTab('flagged')}
-                className={`px-3.5 py-2.5 text-xs font-semibold border-b-2 -mb-px whitespace-nowrap transition-all cursor-pointer flex items-center gap-1.5 shrink-0 ${
-                  adminSubTab === 'flagged'
-                    ? 'border-red-600 text-red-700 bg-red-50/40'
-                    : 'border-transparent text-mu hover:text-ink hover:bg-bg/40'
-                }`}
-              >
-                <span>🚩 Flagged Audit</span>
-                <span
-                  className={`text-[10px] font-bold px-1.5 py-0.5 rounded-full tabular-nums ${
-                    flaggedAuditRows.length > 0 ? 'bg-red-600 text-white' : 'bg-slate-100 text-mu'
-                  }`}
-                >
-                  {flaggedAuditRows.length}
-                </span>
-              </button>
-              <button
-                onClick={() => setAdminSubTab('support')}
-                className={`px-3.5 py-2.5 text-xs font-semibold border-b-2 -mb-px whitespace-nowrap transition-all cursor-pointer flex items-center gap-1.5 shrink-0 ${
-                  adminSubTab === 'support'
-                    ? 'border-forest text-forest bg-forest/5'
-                    : 'border-transparent text-mu hover:text-ink hover:bg-bg/40'
-                }`}
-              >
-                <span>🤝 Support Apps</span>
-                <span
-                  className={`text-[10px] font-bold px-1.5 py-0.5 rounded-full tabular-nums ${
-                    adminTabIncoming.counts.support > 0
-                      ? 'bg-emerald-600 text-white'
-                      : 'bg-slate-100 text-mu'
-                  }`}
-                >
-                  {adminTabIncoming.counts.support > 0 ? adminTabIncoming.counts.support : applications.length}
-                </span>
-              </button>
-              <button
-                onClick={() => setAdminSubTab('fund_loan_tracker')}
-                className={`px-3.5 py-2.5 text-xs font-semibold border-b-2 -mb-px whitespace-nowrap transition-all cursor-pointer flex items-center gap-1.5 shrink-0 ${
-                  adminSubTab === 'fund_loan_tracker'
-                    ? 'border-forest text-forest bg-forest/5'
-                    : 'border-transparent text-mu hover:text-ink hover:bg-bg/40'
-                }`}
-              >
-                <span>💰 Fund &amp; Loan Tracking</span>
-                {adminTabIncoming.counts.fund_loan_tracker > 0 && (
-                  <span className="text-[10px] font-bold px-1.5 py-0.5 rounded-full tabular-nums bg-emerald-600 text-white">
-                    {adminTabIncoming.counts.fund_loan_tracker}
-                  </span>
-                )}
-              </button>
-              <button
-                onClick={() => setAdminSubTab('wdc_appraisals')}
-                className={`px-3.5 py-2.5 text-xs font-semibold border-b-2 -mb-px whitespace-nowrap transition-all cursor-pointer flex items-center gap-1.5 shrink-0 ${
-                  adminSubTab === 'wdc_appraisals'
-                    ? 'border-forest text-forest bg-forest/5'
-                    : 'border-transparent text-mu hover:text-ink hover:bg-bg/40'
-                }`}
-              >
-                <span>🏛️ WDC &amp; Appraisals</span>
-                {adminTabIncoming.counts.wdc_appraisals > 0 && (
-                  <span className="text-[10px] font-bold px-1.5 py-0.5 rounded-full tabular-nums bg-indigo-600 text-white">
-                    {adminTabIncoming.counts.wdc_appraisals}
-                  </span>
-                )}
-              </button>
-              <button
-                onClick={() => setAdminSubTab('contracts_ipc')}
-                className={`px-3.5 py-2.5 text-xs font-semibold border-b-2 -mb-px whitespace-nowrap transition-all cursor-pointer flex items-center gap-1.5 shrink-0 ${
-                  adminSubTab === 'contracts_ipc'
-                    ? 'border-forest text-forest bg-forest/5'
-                    : 'border-transparent text-mu hover:text-ink hover:bg-bg/40'
-                }`}
-              >
-                <span>📑 Contracts &amp; IPCs</span>
-                {adminTabIncoming.counts.contracts_ipc > 0 && (
-                  <span className="text-[10px] font-bold px-1.5 py-0.5 rounded-full tabular-nums bg-indigo-600 text-white">
-                    {adminTabIncoming.counts.contracts_ipc}
-                  </span>
-                )}
-              </button>
-              <button
-                onClick={() => setAdminSubTab('tender_bids')}
-                className={`px-3.5 py-2.5 text-xs font-semibold border-b-2 -mb-px whitespace-nowrap transition-all cursor-pointer flex items-center gap-1.5 shrink-0 ${
-                  adminSubTab === 'tender_bids'
-                    ? 'border-forest text-forest bg-forest/5'
-                    : 'border-transparent text-mu hover:text-ink hover:bg-bg/40'
-                }`}
-              >
-                <span>🔨 Tender Bids ({tenderBids.length})</span>
-                {adminTabIncoming.counts.tender_bids > 0 && (
-                  <span className="text-[10px] font-bold px-1.5 py-0.5 rounded-full tabular-nums bg-indigo-600 text-white">
-                    {adminTabIncoming.counts.tender_bids}
-                  </span>
-                )}
-              </button>
-              <button
-                onClick={() => setAdminSubTab('cashbook_vouchers')}
-                className={`px-3.5 py-2.5 text-xs font-semibold border-b-2 -mb-px whitespace-nowrap transition-all cursor-pointer flex items-center gap-1.5 shrink-0 ${
-                  adminSubTab === 'cashbook_vouchers'
-                    ? 'border-forest text-forest bg-forest/5'
-                    : 'border-transparent text-mu hover:text-ink hover:bg-bg/40'
-                }`}
-              >
-                <span>📒 CDF Cashbook &amp; Vouchers</span>
-                {adminTabIncoming.counts.cashbook_vouchers > 0 && (
-                  <span className="text-[10px] font-bold px-1.5 py-0.5 rounded-full tabular-nums bg-emerald-700 text-white">
-                    {adminTabIncoming.counts.cashbook_vouchers}
-                  </span>
-                )}
-              </button>
-              <button
-                onClick={() => setAdminSubTab('sep_queries')}
-                className={`px-3.5 py-2.5 text-xs font-semibold border-b-2 -mb-px whitespace-nowrap transition-all cursor-pointer shrink-0 ${
-                  adminSubTab === 'sep_queries'
-                    ? 'border-forest text-forest bg-forest/5'
-                    : 'border-transparent text-mu hover:text-ink hover:bg-bg/40'
-                }`}
-              >
-                📊 SEP &amp; Data Queries
-              </button>
-              <button
-                onClick={() => setAdminSubTab('requisitions_suppliers')}
-                className={`px-3.5 py-2.5 text-xs font-semibold border-b-2 -mb-px whitespace-nowrap transition-all cursor-pointer flex items-center gap-1.5 shrink-0 ${
-                  adminSubTab === 'requisitions_suppliers'
-                    ? 'border-forest text-forest bg-forest/5'
-                    : 'border-transparent text-mu hover:text-ink hover:bg-bg/40'
-                }`}
-              >
-                <span>🧾 Requisitions &amp; Suppliers</span>
-                {adminTabIncoming.counts.requisitions_suppliers > 0 && (
-                  <span className="text-[10px] font-bold px-1.5 py-0.5 rounded-full tabular-nums bg-indigo-600 text-white">
-                    {adminTabIncoming.counts.requisitions_suppliers}
-                  </span>
-                )}
-              </button>
-              <button
-                onClick={() => setAdminSubTab('bursary_schedules')}
-                className={`px-3.5 py-2.5 text-xs font-semibold border-b-2 -mb-px whitespace-nowrap transition-all cursor-pointer flex items-center gap-1.5 shrink-0 ${
-                  adminSubTab === 'bursary_schedules'
-                    ? 'border-forest text-forest bg-forest/5'
-                    : 'border-transparent text-mu hover:text-ink hover:bg-bg/40'
-                }`}
-              >
-                <span>🎓 Bursary Schedules</span>
-                {adminTabIncoming.counts.bursary_schedules > 0 && (
-                  <span className="text-[10px] font-bold px-1.5 py-0.5 rounded-full tabular-nums bg-indigo-600 text-white">
-                    {adminTabIncoming.counts.bursary_schedules}
-                  </span>
-                )}
-              </button>
-              <button
-                onClick={() => setAdminSubTab('announcements')}
-                className={`px-3.5 py-2.5 text-xs font-semibold border-b-2 -mb-px whitespace-nowrap transition-all cursor-pointer shrink-0 ${
-                  adminSubTab === 'announcements'
-                    ? 'border-forest text-forest bg-forest/5'
-                    : 'border-transparent text-mu hover:text-ink hover:bg-bg/40'
-                }`}
-              >
-                📣 Announcements ({activeAnnouncements.length})
-              </button>
-              <button
-                onClick={() => setAdminSubTab('constituencies')}
-                className={`px-3.5 py-2.5 text-xs font-semibold border-b-2 -mb-px whitespace-nowrap transition-all cursor-pointer shrink-0 ${
-                  adminSubTab === 'constituencies'
-                    ? 'border-forest text-forest bg-forest/5'
-                    : 'border-transparent text-mu hover:text-ink hover:bg-bg/40'
-                }`}
-              >
-                🗺️ Constituencies
-              </button>
-              <button
-                onClick={() => setAdminSubTab('payments')}
-                className={`px-3.5 py-2.5 text-xs font-semibold border-b-2 -mb-px whitespace-nowrap transition-all cursor-pointer shrink-0 ${
-                  adminSubTab === 'payments'
-                    ? 'border-forest text-forest bg-forest/5'
-                    : 'border-transparent text-mu hover:text-ink hover:bg-bg/40'
-                }`}
-              >
-                📱 Payment Gateways
-              </button>
-              <button
-                onClick={() => setAdminSubTab('logs')}
-                className={`px-3.5 py-2.5 text-xs font-semibold border-b-2 -mb-px whitespace-nowrap transition-all cursor-pointer shrink-0 ${
-                  adminSubTab === 'logs'
-                    ? 'border-forest text-forest bg-forest/5'
-                    : 'border-transparent text-mu hover:text-ink hover:bg-bg/40'
-                }`}
-              >
-                📢 Live Feed
-              </button>
-            </div>
+            {/* Grouped Admin Workspace Clusters (Unified Inbox + 4 Focused Clusters) */}
+            {(() => {
+              const WORKSPACE_CLUSTERS = [
+                {
+                  id: 'oversight' as const,
+                  label: 'Oversight & Audit',
+                  tabs: ['flagged', 'reports', 'logs'] as const,
+                  badge: flaggedAuditRows.length + reports.filter((r) => r.status !== 'Closed').length,
+                },
+                {
+                  id: 'intake' as const,
+                  label: 'Citizen Intake & Wards',
+                  tabs: ['requests', 'support', 'announcements', 'constituencies'] as const,
+                  badge: adminTabIncoming.counts.requests + adminTabIncoming.counts.support,
+                },
+                {
+                  id: 'engineering' as const,
+                  label: 'Appraisals, Tenders & IPCs',
+                  tabs: ['wdc_appraisals', 'tender_bids', 'contracts_ipc', 'projects'] as const,
+                  badge: adminTabIncoming.counts.wdc_appraisals + adminTabIncoming.counts.tender_bids + adminTabIncoming.counts.contracts_ipc,
+                },
+                {
+                  id: 'treasury' as const,
+                  label: 'Treasury, Bursaries & Funds',
+                  tabs: ['cashbook_vouchers', 'requisitions_suppliers', 'bursary_schedules', 'fund_loan_tracker', 'sep_queries', 'payments'] as const,
+                  badge: adminTabIncoming.counts.cashbook_vouchers + adminTabIncoming.counts.requisitions_suppliers + adminTabIncoming.counts.bursary_schedules,
+                },
+              ];
+
+              const activeCluster =
+                WORKSPACE_CLUSTERS.find((cl) => (cl.tabs as readonly string[]).includes(adminSubTab)) || null;
+
+              const renderSubTabBtn = (tabId: typeof adminSubTab) => {
+                const isActive = adminSubTab === tabId;
+                const badgeMap: Partial<Record<typeof adminSubTab, number>> = {
+                  requests: adminTabIncoming.counts.requests > 0 ? adminTabIncoming.counts.requests : requests.length,
+                  reports: reports.length,
+                  flagged: flaggedAuditRows.length,
+                  support: adminTabIncoming.counts.support > 0 ? adminTabIncoming.counts.support : applications.length,
+                  fund_loan_tracker: adminTabIncoming.counts.fund_loan_tracker,
+                  wdc_appraisals: adminTabIncoming.counts.wdc_appraisals,
+                  contracts_ipc: adminTabIncoming.counts.contracts_ipc,
+                  tender_bids: adminTabIncoming.counts.tender_bids > 0 ? adminTabIncoming.counts.tender_bids : tenderBids.length,
+                  cashbook_vouchers: adminTabIncoming.counts.cashbook_vouchers,
+                  requisitions_suppliers: adminTabIncoming.counts.requisitions_suppliers,
+                  bursary_schedules: adminTabIncoming.counts.bursary_schedules,
+                  announcements: activeAnnouncements.length,
+                };
+                const labelMap: Record<typeof adminSubTab, string> = {
+                  inbox: 'Action Inbox',
+                  projects: 'Projects & Registry',
+                  requests: 'Citizen Requests',
+                  reports: 'Misuse Reports (ACC)',
+                  flagged: 'Flagged Audit',
+                  support: 'Support Apps',
+                  fund_loan_tracker: 'Fund & Loan Tracking',
+                  wdc_appraisals: 'WDC & Appraisals',
+                  contracts_ipc: 'Contracts & IPCs',
+                  tender_bids: 'Tender Bids',
+                  cashbook_vouchers: 'CDF Cashbook & Vouchers',
+                  sep_queries: 'SEP & Data Queries',
+                  requisitions_suppliers: 'Requisitions & Suppliers',
+                  bursary_schedules: 'Bursary Schedules',
+                  announcements: 'Announcements',
+                  constituencies: 'Constituencies',
+                  payments: 'Payment Gateways',
+                  logs: 'Live Feed',
+                };
+                const count = badgeMap[tabId];
+                return (
+                  <button
+                    key={tabId}
+                    type="button"
+                    onClick={() => setAdminSubTab(tabId)}
+                    className={`px-3.5 py-2 text-xs font-semibold border-b-2 -mb-px whitespace-nowrap transition-colors cursor-pointer inline-flex items-center gap-1.5 shrink-0 ${
+                      isActive
+                        ? 'border-forest text-forest bg-forest/5'
+                        : 'border-transparent text-mu hover:text-ink hover:bg-bg/40'
+                    }`}
+                  >
+                    <span>{labelMap[tabId]}</span>
+                    {typeof count === 'number' && count > 0 && (
+                      <span
+                        className={`text-[10px] font-mono font-bold px-1.5 py-0.5 rounded tabular-nums ${
+                          isActive ? 'bg-forest text-white' : 'bg-slate-100 text-ink'
+                        }`}
+                      >
+                        {count}
+                      </span>
+                    )}
+                  </button>
+                );
+              };
+
+              return (
+                <div className="bg-white border border-bo rounded-xl overflow-hidden">
+                  {/* Primary Workspace Selector: Unified Action Inbox + 4 Clusters */}
+                  <div className="px-3 py-2.5 bg-slate-50/70 border-b border-bo flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      data-testid="admin-inbox-btn"
+                      onClick={() => setAdminSubTab('inbox')}
+                      className={`px-3.5 py-2 rounded-lg text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer transition-colors whitespace-nowrap shrink-0 ${
+                        adminSubTab === 'inbox'
+                          ? 'bg-forest text-white'
+                          : 'bg-white border border-bo text-ink hover:bg-slate-100'
+                      }`}
+                    >
+                      <Inbox className="w-3.5 h-3.5 shrink-0" />
+                      <span>Action Inbox</span>
+                      <span
+                        className={`font-mono text-[10px] px-1.5 py-0.5 rounded tabular-nums ${
+                          adminSubTab === 'inbox' ? 'bg-white/20 text-white' : 'bg-emerald-50 text-emerald-800'
+                        }`}
+                      >
+                        {unifiedActionInboxItems.length}
+                      </span>
+                    </button>
+
+                    <span className="h-5 w-px bg-bo hidden sm:inline-block" aria-hidden="true" />
+
+                    {WORKSPACE_CLUSTERS.map((cl) => {
+                      const clusterActive = activeCluster?.id === cl.id;
+                      return (
+                        <button
+                          key={cl.id}
+                          type="button"
+                          onClick={() => setAdminSubTab(cl.tabs[0])}
+                          className={`px-3 py-2 rounded-lg text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer transition-colors whitespace-nowrap shrink-0 ${
+                            clusterActive
+                              ? 'bg-slate-900 text-white font-semibold'
+                              : 'bg-white border border-bo text-mu hover:text-ink hover:bg-slate-100'
+                          }`}
+                        >
+                          <span>{cl.label}</span>
+                          {cl.badge > 0 && (
+                            <span
+                              className={`font-mono text-[10px] px-1.5 py-0.5 rounded tabular-nums ${
+                                clusterActive ? 'bg-white/20 text-white' : 'bg-slate-100 text-ink'
+                              }`}
+                            >
+                              {cl.badge}
+                            </span>
+                          )}
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  {/* Contextual Cluster Sub-Tab Rail (only 3-6 relevant tabs shown at once) */}
+                  {activeCluster && (
+                    <div className="px-3 flex overflow-x-auto md:flex-wrap custom-scrollbar border-b border-bo gap-1 bg-white">
+                      {activeCluster.tabs.map((tabId) => renderSubTabBtn(tabId))}
+                    </div>
+                  )}
+                </div>
+              );
+            })()}
 
             <AdminProgressDispatchBanner
               dispatch={adminProgressDispatch}
-              activeTabId={adminSubTab as AdminWorkflowTabId}
+              activeTabId={adminSubTab as AdminProgressTabId}
               onNavigateTab={(tabId, focusTargetId) => {
                 if (focusTargetId && tabId === 'cashbook_vouchers') {
                   setFocusedVoucherId(focusTargetId);
@@ -9691,6 +10544,17 @@ export default function App() {
               }}
               onDismiss={() => setAdminProgressDispatch(null)}
             />
+
+            {/* TAB CONTENT: UNIFIED OFFICER ACTION INBOX */}
+            {adminSubTab === 'inbox' && (
+              <UnifiedActionInbox
+                items={unifiedActionInboxItems}
+                statutoryAlerts={statutoryComplianceAlerts}
+                scopeLabel={constScope || 'National CDF Registry'}
+                onInspectItem={handleInspectInboxItem}
+                onOpenAdminSubTab={(sub) => setAdminSubTab(sub)}
+              />
+            )}
 
             {/* TAB CONTENT: GRZ iCDFMIS SUPPORT FUND UTILIZATION & LOAN RECOVERY */}
             {adminSubTab === 'fund_loan_tracker' && (
@@ -9730,6 +10594,7 @@ export default function App() {
                     setSelectedConstName(c);
                     setActiveTab('constituencies');
                   }}
+                  onOpenLiveDashboard={openLiveStatusDashboard}
                 />
               </div>
             )}
@@ -9761,6 +10626,7 @@ export default function App() {
                     setNewAnnType('Tender');
                     setAdminSubTab('announcements');
                   }}
+                  onOpenLiveDashboard={openLiveStatusDashboard}
                 />
               </div>
             )}
@@ -9821,6 +10687,7 @@ export default function App() {
                   }
                   onReviewLinkedItem={openDepartmentReviewById}
                   onReviewModuleRecord={(rec) => setReviewingModuleRecord(rec)}
+                  onOpenLiveDashboard={openLiveStatusDashboard}
                 />
               </div>
             )}
@@ -9858,6 +10725,7 @@ export default function App() {
                   onOpenCashbook={(targetVoucherId) =>
                     handleOpenCashbookFromModule('bursary_schedules', targetVoucherId)
                   }
+                  onOpenLiveDashboard={openLiveStatusDashboard}
                 />
               </div>
             )}
@@ -9913,6 +10781,7 @@ export default function App() {
                   onDeleteCommittee={handleDeleteIcdfmisCommittee}
                   onReviewLinkedItem={openDepartmentReviewById}
                   onReviewModuleRecord={(rec) => setReviewingModuleRecord(rec)}
+                  onOpenLiveDashboard={openLiveStatusDashboard}
                 />
               </div>
             )}
@@ -9959,6 +10828,17 @@ export default function App() {
                   onOpenCashbook={(targetVoucherId) =>
                     handleOpenCashbookFromModule('contracts_ipc', targetVoucherId)
                   }
+                  onOpenGeoProofUpload={(projectId) => {
+                    const matched =
+                      allProjects.find((p) => p.id === projectId) ||
+                      projects.find((p) => p.id === projectId);
+                    if (matched) {
+                      setEditingAdminProject(matched);
+                    } else {
+                      showToast(`Project ${projectId} could not be opened — open Projects & Registry to add photo proof.`, 'info');
+                    }
+                  }}
+                  onOpenLiveDashboard={openLiveStatusDashboard}
                 />
               </div>
             )}
@@ -10031,6 +10911,7 @@ export default function App() {
                       ...(focusTargetId ? { focusTargetId } : {}),
                     });
                   }}
+                  onOpenLiveDashboard={openLiveStatusDashboard}
                 />
               </div>
             )}
@@ -10263,6 +11144,15 @@ export default function App() {
                                   className="w-full px-2 py-1 border border-bo rounded-lg text-xs focus:outline-none focus:border-forest bg-white"
                                 />
                                 <p className="text-[9px] text-mu px-1 flex flex-wrap items-center gap-1">
+                                  <QrTrackingModalTrigger
+                                    refId={p.id}
+                                    trackingCode={getRecordTrackingCode(p.id, p.trackingCode)}
+                                    kindLabel="CDF Registry Project"
+                                    title={p.name}
+                                    constituency={p.constituency}
+                                    status={p.status}
+                                    onOpenLiveDashboard={openLiveStatusDashboard}
+                                  />
                                   <span>
                                     {p.id} · {p.constituency} · {p.sector}
                                     {liveMetrics.latestContractor ? ` · ${liveMetrics.latestContractor}` : ''}
@@ -10535,17 +11425,33 @@ export default function App() {
 
             {/* TAB CONTENT: DEDICATED CITIZEN REQUESTS DESK */}
             {adminSubTab === 'requests' && (() => {
-              const q = adminReqSearch.trim().toLowerCase();
-              const filteredAdminRequests = [...requests]
+              const q = adminReqSearch.trim();
+              const { activeQueue, approved, deleted } = partitionAdminRequests(requests, deletedRequests);
+
+              const folderItems =
+                adminReqFolder === 'approved'
+                  ? approved
+                  : adminReqFolder === 'active'
+                    ? activeQueue
+                    : [];
+
+              const filteredAdminRequests = [...folderItems]
                 .filter((r) => {
-                  const matchesStatus = adminReqStatusFilter === 'ALL' || r.status === adminReqStatusFilter;
+                  const matchesStatus =
+                    adminReqFolder !== 'active' ||
+                    adminReqStatusFilter === 'ALL' ||
+                    adminReqStatusFilter === 'Approved' ||
+                    r.status === adminReqStatusFilter;
                   const matchesQuery =
                     !q ||
-                    r.name.toLowerCase().includes(q) ||
-                    r.id.toLowerCase().includes(q) ||
-                    r.constituency.toLowerCase().includes(q) ||
-                    (r.submitterName || '').toLowerCase().includes(q) ||
-                    (r.desc || '').toLowerCase().includes(q);
+                    matchesRecordSearch(q, {
+                      id: r.id,
+                      trackingCode: getRecordTrackingCode(r.id, r.trackingCode),
+                      extraIds: [r.linkedProjectId],
+                      phone: r.submitterContact,
+                      email: r.submitterEmail,
+                      textFields: [r.name, r.constituency, r.submitterName, r.desc],
+                    });
                   return matchesStatus && matchesQuery;
                 })
                 .sort((a, b) =>
@@ -10554,18 +11460,30 @@ export default function App() {
                     : (b.date || '').localeCompare(a.date || '')
                 );
 
+              const filteredDeletedRequests = deleted.filter((d) => {
+                if (!q) return true;
+                return matchesRecordSearch(q, {
+                  id: d.id,
+                  trackingCode: getRecordTrackingCode(d.id, d.trackingCode),
+                  extraIds: [d.linkedProjectId],
+                  phone: d.submitterContact,
+                  email: d.submitterEmail,
+                  textFields: [d.name, d.constituency, d.submitterName, d.deletedBy, d.deletionReason],
+                });
+              });
+
               return (
                 <div className="space-y-5">
                   <div className="bg-amber-50/70 border border-amber-200 rounded-2xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                     <div className="space-y-1">
                       <div className="flex items-center gap-2 text-xs font-bold text-amber-950">
-                        <span>✉️ Intake &amp; Email Decision Desk (No Stage Processing Here)</span>
-                        <span className="bg-white border border-amber-200 text-amber-900 text-[10px] font-mono px-2 py-0.5 rounded-full tabular-nums">
-                          {adminTabIncoming.counts.requests} awaiting screening
+                        <span>✉️ Intake &amp; Email Decision Desk</span>
+                        <span className="text-[11px] font-mono text-amber-900 tabular-nums">
+                          {adminTabIncoming.counts.requests} awaiting screening · {approved.length} approved · {deleted.length} deleted
                         </span>
                       </div>
                       <p className="text-[11px] text-amber-900 leading-relaxed">
-                        Use this tab only to review citizen infrastructure proposals and email an <strong>Approved</strong>, <strong>Under Review</strong>, or <strong>Rejected</strong> decision to the applicant. Approved requests automatically enter <strong>WDC &amp; Appraisals</strong> and proceed through <strong>Requisitions → Cashbook Release → Contracts &amp; IPCs → Live Projects</strong>.
+                        Review citizen infrastructure proposals and email an <strong>Approved</strong>, <strong>Under Review</strong>, or <strong>Rejected</strong> decision. Approved proposals move into the <strong>Approved</strong> sub-tab and enter <strong>WDC &amp; Appraisals</strong>. Deleting a request archives it in the <strong>Deleted</strong> sub-tab without deleting downstream projects or departmental records.
                       </p>
                     </div>
                     <button
@@ -10583,52 +11501,148 @@ export default function App() {
                         <h3 className="font-serif font-bold text-lg text-ink flex items-center gap-2">
                           <span>🗣️ Citizen Project Requests Desk</span>
                           {constScope && (
-                            <span className="text-[10px] font-semibold text-yellow-700 bg-yellow-50 border border-yellow-200 px-2.5 py-0.5 rounded-full">
-                              📍 {constScope} only
+                            <span className="text-xs font-medium text-amber-800">
+                              · {constScope} scope
                             </span>
                           )}
                         </h3>
                         <p className="text-xs text-mu mt-0.5">
-                          Communicate Approved or Rejected intake decisions via Email with an optional note; departmental tabs execute appraisal, procurement, and Treasury payment.
+                          Active proposals stay in the inbox until approved or archived; Approved and Deleted have dedicated small tabs below.
                         </p>
                       </div>
-                      <div className="inline-flex bg-bg border border-bo rounded-xl p-1 text-xs">
-                        <button
-                          type="button"
-                          onClick={() => setRequestSortMode('votes')}
-                          className={`px-3 py-1.5 rounded-lg font-semibold cursor-pointer ${
-                            requestSortMode === 'votes' ? 'bg-white shadow-sm text-ink' : 'text-mu'
-                          }`}
+                      <div className="flex flex-wrap items-center gap-2">
+                        {/* Segmented Folder Tabs: Active Queue | Approved | Deleted */}
+                        <div
+                          className="inline-flex bg-slate-100 border border-bo rounded-xl p-1 text-xs"
+                          role="tablist"
+                          aria-label="Admin Citizen Request Folders"
                         >
-                          👍 Most Supported
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => setRequestSortMode('date')}
-                          className={`px-3 py-1.5 rounded-lg font-semibold cursor-pointer ${
-                            requestSortMode === 'date' ? 'bg-white shadow-sm text-ink' : 'text-mu'
-                          }`}
-                        >
-                          🕒 Newest
-                        </button>
+                          <button
+                            type="button"
+                            role="tab"
+                            aria-selected={adminReqFolder === 'active'}
+                            onClick={() => {
+                              setAdminReqFolder('active');
+                              if (adminReqStatusFilter === 'Approved') setAdminReqStatusFilter('ALL');
+                            }}
+                            className={`px-3 py-1.5 rounded-lg font-semibold cursor-pointer whitespace-nowrap shrink-0 tabular-nums transition-colors ${
+                              adminReqFolder === 'active'
+                                ? 'bg-white shadow-sm text-ink'
+                                : 'text-mu hover:text-ink'
+                            }`}
+                          >
+                            Active Queue ({activeQueue.length})
+                          </button>
+                          <button
+                            type="button"
+                            role="tab"
+                            aria-selected={adminReqFolder === 'approved'}
+                            onClick={() => setAdminReqFolder('approved')}
+                            data-testid="admin-requests-approved-tab"
+                            className={`px-3 py-1.5 rounded-lg font-semibold cursor-pointer whitespace-nowrap shrink-0 tabular-nums transition-colors ${
+                              adminReqFolder === 'approved'
+                                ? 'bg-white shadow-sm text-emerald-800'
+                                : 'text-mu hover:text-ink'
+                            }`}
+                          >
+                            Approved ({approved.length})
+                          </button>
+                          <button
+                            type="button"
+                            role="tab"
+                            aria-selected={adminReqFolder === 'deleted'}
+                            onClick={() => setAdminReqFolder('deleted')}
+                            data-testid="admin-requests-deleted-tab"
+                            className={`px-3 py-1.5 rounded-lg font-semibold cursor-pointer whitespace-nowrap shrink-0 tabular-nums transition-colors ${
+                              adminReqFolder === 'deleted'
+                                ? 'bg-white shadow-sm text-red-700'
+                                : 'text-mu hover:text-ink'
+                            }`}
+                          >
+                            Deleted ({deleted.length})
+                          </button>
+                        </div>
+
+                        {adminReqFolder !== 'deleted' && (
+                          <div className="inline-flex bg-bg border border-bo rounded-xl p-1 text-xs">
+                            <button
+                              type="button"
+                              onClick={() => setRequestSortMode('votes')}
+                              className={`px-3 py-1.5 rounded-lg font-semibold cursor-pointer whitespace-nowrap shrink-0 ${
+                                requestSortMode === 'votes' ? 'bg-white shadow-sm text-ink' : 'text-mu'
+                              }`}
+                            >
+                              👍 Most Supported
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setRequestSortMode('date')}
+                              className={`px-3 py-1.5 rounded-lg font-semibold cursor-pointer whitespace-nowrap shrink-0 ${
+                                requestSortMode === 'date' ? 'bg-white shadow-sm text-ink' : 'text-mu'
+                              }`}
+                            >
+                              🕒 Newest
+                            </button>
+                          </div>
+                        )}
                       </div>
                     </div>
 
                     {/* KPI Summary Strip */}
                     <div className="grid grid-cols-2 sm:grid-cols-5 gap-2.5 text-center">
                       {([
-                        { key: 'ALL', label: 'All Requests', count: requests.length, color: 'text-ink border-bo bg-slate-50/70' },
-                        { key: 'Pending', label: 'Pending', count: requests.filter((r) => r.status === 'Pending').length, color: 'text-amber-800 border-amber-200 bg-amber-50/60' },
-                        { key: 'Under Review', label: 'Under Review', count: requests.filter((r) => r.status === 'Under Review').length, color: 'text-sky-800 border-sky-200 bg-sky-50/60' },
-                        { key: 'Approved', label: 'Approved', count: requests.filter((r) => r.status === 'Approved').length, color: 'text-emerald-800 border-emerald-200 bg-emerald-50/60' },
-                        { key: 'Rejected', label: 'Rejected', count: requests.filter((r) => r.status === 'Rejected').length, color: 'text-red-800 border-red-200 bg-red-50/60' },
+                        {
+                          key: 'ALL',
+                          folder: 'active',
+                          label: 'Open Queue',
+                          count: activeQueue.length,
+                          color: 'text-ink border-bo bg-slate-50/70',
+                          isActive: adminReqFolder === 'active' && adminReqStatusFilter === 'ALL',
+                        },
+                        {
+                          key: 'Pending',
+                          folder: 'active',
+                          label: 'Pending',
+                          count: activeQueue.filter((r) => r.status === 'Pending').length,
+                          color: 'text-amber-800 border-amber-200 bg-amber-50/60',
+                          isActive: adminReqFolder === 'active' && adminReqStatusFilter === 'Pending',
+                        },
+                        {
+                          key: 'Under Review',
+                          folder: 'active',
+                          label: 'Under Review',
+                          count: activeQueue.filter((r) => r.status === 'Under Review').length,
+                          color: 'text-sky-800 border-sky-200 bg-sky-50/60',
+                          isActive: adminReqFolder === 'active' && adminReqStatusFilter === 'Under Review',
+                        },
+                        {
+                          key: 'Approved',
+                          folder: 'approved',
+                          label: 'Approved',
+                          count: approved.length,
+                          color: 'text-emerald-800 border-emerald-200 bg-emerald-50/60',
+                          isActive: adminReqFolder === 'approved',
+                        },
+                        {
+                          key: 'Deleted',
+                          folder: 'deleted',
+                          label: 'Deleted Archive',
+                          count: deleted.length,
+                          color: 'text-red-800 border-red-200 bg-red-50/60',
+                          isActive: adminReqFolder === 'deleted',
+                        },
                       ] as const).map((kpi) => (
                         <button
                           key={kpi.key}
                           type="button"
-                          onClick={() => setAdminReqStatusFilter(kpi.key)}
+                          onClick={() => {
+                            setAdminReqFolder(kpi.folder);
+                            if (kpi.folder === 'active') {
+                              setAdminReqStatusFilter(kpi.key as 'ALL' | 'Pending' | 'Under Review');
+                            }
+                          }}
                           className={`rounded-xl border p-2.5 cursor-pointer transition-all ${kpi.color} ${
-                            adminReqStatusFilter === kpi.key ? 'ring-2 ring-forest/40 shadow-sm' : 'opacity-85 hover:opacity-100'
+                            kpi.isActive ? 'ring-2 ring-forest/40 shadow-sm' : 'opacity-85 hover:opacity-100'
                           }`}
                         >
                           <span className="text-[10px] font-bold uppercase block">{kpi.label}</span>
@@ -10641,12 +11655,16 @@ export default function App() {
                     <div className="flex flex-col sm:flex-row gap-2.5 items-stretch sm:items-center">
                       <input
                         type="text"
-                        placeholder="Search by project name, request ID, constituency, submitter, or description..."
+                        placeholder={
+                          adminReqFolder === 'deleted'
+                            ? 'Search deleted requests by name, ID, constituency, or admin...'
+                            : 'Search by project name, request ID, constituency, submitter, or description...'
+                        }
                         value={adminReqSearch}
                         onChange={(e) => setAdminReqSearch(e.target.value)}
                         className="flex-1 px-3.5 py-2 border border-bo rounded-xl text-xs bg-white focus:outline-none focus:border-forest"
                       />
-                      {(adminReqSearch || adminReqStatusFilter !== 'ALL') && (
+                      {(adminReqSearch || (adminReqFolder === 'active' && adminReqStatusFilter !== 'ALL')) && (
                         <button
                           type="button"
                           onClick={() => { setAdminReqSearch(''); setAdminReqStatusFilter('ALL'); }}
@@ -10658,7 +11676,105 @@ export default function App() {
                     </div>
                   </div>
 
-                  {filteredAdminRequests.length > 0 ? (
+                  {adminReqFolder === 'deleted' ? (
+                    filteredDeletedRequests.length > 0 ? (
+                      <div className="grid grid-cols-1 xl:grid-cols-2 gap-4" data-testid="admin-deleted-requests-list">
+                        {filteredDeletedRequests.map((d) => (
+                          <div
+                            key={d.id}
+                            className="bg-white border border-bo rounded-2xl p-5 shadow-sm space-y-3 flex flex-col justify-between"
+                          >
+                            <div className="space-y-2.5">
+                              <div className="flex justify-between items-start gap-3">
+                                <div className="min-w-0">
+                                  <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-mu mb-1">
+                                    <QrTrackingModalTrigger
+                                      refId={d.id}
+                                      trackingCode={getRecordTrackingCode(d.id, d.trackingCode)}
+                                      kindLabel="Archived Project Request"
+                                      title={d.name}
+                                      constituency={d.constituency}
+                                      status={d.status}
+                                      submittedDate={d.date}
+                                      onOpenLiveDashboard={openLiveStatusDashboard}
+                                    />
+                                    <span className="font-mono font-bold text-ink">{d.id}</span>
+                                    <span>·</span>
+                                    <span className="font-semibold text-forest">{d.constituency}</span>
+                                    {d.sector && (
+                                      <>
+                                        <span>·</span>
+                                        <span>{d.sector}</span>
+                                      </>
+                                    )}
+                                    <span>·</span>
+                                    <span>Filed {d.date}</span>
+                                  </div>
+                                  <h4 className="font-serif font-bold text-base text-ink leading-snug">{d.name}</h4>
+                                  <p className="text-[11px] text-mu mt-1">
+                                    {d.submitterName ? `Submitted by ${d.submitterName}` : 'Citizen proposal'}
+                                    {d.cost ? ` · Est. Budget: ${zmw(Number(d.cost))}` : ''}
+                                    {` · Prior status: ${d.status}`}
+                                  </p>
+                                </div>
+                                <span className="text-[10px] uppercase font-bold px-2.5 py-0.5 rounded-md bg-red-50 text-red-700 border border-red-200 shrink-0">
+                                  Deleted
+                                </span>
+                              </div>
+
+                              {d.desc && (
+                                <p className="text-xs text-ink leading-relaxed bg-slate-50/70 border border-bo/60 rounded-xl p-3">
+                                  {d.desc}
+                                </p>
+                              )}
+
+                              <div className="bg-slate-50 border border-bo rounded-xl px-3 py-2 text-[11px] space-y-1">
+                                <div className="flex flex-wrap items-center justify-between gap-2 text-mu">
+                                  <span>
+                                    Archived by <strong className="text-ink">{d.deletedBy}</strong>
+                                  </span>
+                                  <span className="font-mono tabular-nums">{d.deletedAt.slice(0, 10)}</span>
+                                </div>
+                                {d.deletionReason && (
+                                  <p className="text-ink">
+                                    <strong>Note:</strong> {d.deletionReason}
+                                  </p>
+                                )}
+                                <p className={d.hadDownstreamRecords ? 'text-emerald-800 font-medium' : 'text-mu'}>
+                                  {d.hadDownstreamRecords
+                                    ? 'Downstream Projects, Constituencies & departmental records were preserved intact.'
+                                    : 'Intake record archived in deleted_requests collection.'}
+                                </p>
+                              </div>
+                            </div>
+
+                            <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-bo/60">
+                              <button
+                                type="button"
+                                onClick={() => handleRestoreDeletedRequest(d.id)}
+                                className="inline-flex items-center gap-1.5 bg-emerald-100 hover:bg-emerald-200 text-emerald-900 text-[11px] font-bold px-3 py-1.5 rounded-lg cursor-pointer transition-colors whitespace-nowrap shrink-0"
+                              >
+                                <RotateCcw className="w-3.5 h-3.5" /> Restore to Requests
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => handlePurgeDeletedRequest(d.id)}
+                                className="inline-flex items-center gap-1 bg-red-50 hover:bg-red-100 text-red-700 text-[11px] font-bold px-3 py-1.5 rounded-lg cursor-pointer transition-colors ml-auto whitespace-nowrap shrink-0"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" /> Purge Permanently
+                              </button>
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    ) : (
+                      <div className="bg-white border border-bo rounded-2xl p-10 text-center text-xs text-mu">
+                        {deleted.length === 0
+                          ? 'No citizen requests have been deleted. Deleted proposals move here without affecting Projects or departmental tabs.'
+                          : 'No deleted requests match your search query.'}
+                      </div>
+                    )
+                  ) : filteredAdminRequests.length > 0 ? (
                     <div className="grid grid-cols-1 xl:grid-cols-2 gap-4">
                       {filteredAdminRequests.map((r) => {
                         const reqStage = resolveRequestStage(r);
@@ -10671,6 +11787,17 @@ export default function App() {
                             <div className="flex justify-between items-start gap-3">
                               <div className="min-w-0">
                                 <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-mu mb-1">
+                                  <QrTrackingModalTrigger
+                                    refId={r.id}
+                                    trackingCode={getRecordTrackingCode(r.id, r.trackingCode)}
+                                    kindLabel="Project Request"
+                                    title={r.name}
+                                    constituency={r.constituency}
+                                    status={r.status}
+                                    stageLabel={reqStage}
+                                    submittedDate={r.date}
+                                    onOpenLiveDashboard={openLiveStatusDashboard}
+                                  />
                                   <span className="font-mono font-bold text-ink">{r.id}</span>
                                   <span>·</span>
                                   <span className="font-semibold text-forest">{r.constituency}</span>
@@ -10697,7 +11824,7 @@ export default function App() {
                                     ✉️ <strong className="text-ink">{r.submitterEmail?.trim() || 'No email on file'}</strong>
                                   </span>
                                   {r.decisionEmailStatus && (
-                                    <span className={`text-[10px] font-bold px-2 py-0.5 rounded-full border ${
+                                    <span className={`text-[10px] font-bold px-2 py-0.5 rounded-md border ${
                                       r.decisionEmailStatus === 'Sent'
                                         ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
                                         : r.decisionEmailStatus === 'Failed'
@@ -10711,15 +11838,16 @@ export default function App() {
                                 </div>
                               </div>
                               <div className="flex flex-col items-end gap-1 shrink-0">
-                                <span className={`text-[10px] uppercase font-bold px-2.5 py-0.5 rounded-full ${
+                                <span className={`text-[10px] uppercase font-bold px-2.5 py-0.5 rounded-md ${
                                   r.status === 'Approved' ? 'bg-emerald-100 text-emerald-800' :
                                   r.status === 'Rejected' ? 'bg-red-100 text-red-800' :
                                   r.status === 'Under Review' ? 'bg-blue-100 text-blue-800' :
                                   'bg-amber-100 text-amber-800'
                                 }`}>{r.status}</span>
-                                <div className="flex items-center gap-1">
-                                  <span className="text-[10px] font-bold text-emerald-800 bg-emerald-50 border border-emerald-200 px-2 py-0.5 rounded-full tabular-nums">👍 {r.votes || 0}</span>
-                                  <span className="text-[10px] font-bold text-red-700 bg-red-50 border border-red-200 px-2 py-0.5 rounded-full tabular-nums">👎 {r.rejects || 0}</span>
+                                <div className="flex items-center gap-2 text-[11px] font-mono tabular-nums text-mu">
+                                  <span className="text-emerald-800 font-semibold">👍 {r.votes || 0}</span>
+                                  <span>·</span>
+                                  <span className="text-red-700 font-semibold">👎 {r.rejects || 0}</span>
                                 </div>
                               </div>
                             </div>
@@ -10746,13 +11874,14 @@ export default function App() {
                                   </>
                                 ) : (
                                   <>
-                                    Notified Department: <strong className="text-forest">{reqRoute.currentTab.label}</strong>
+                                    Current Stage: <strong className="text-forest">{reqStage}</strong> · Desk:{' '}
+                                    <strong className="text-ink">{reqRoute.currentTab.label}</strong>
                                   </>
                                 )}
                               </span>
-                              {r.decisionEmailSentAt && (
-                                <span className="text-[10px] font-mono text-mu">
-                                  Email {r.decisionEmailStatus || 'Logged'} · {r.decisionEmailSentAt.slice(0, 10)}
+                              {r.linkedProjectId && (
+                                <span className="text-[10px] font-mono font-semibold text-forest">
+                                  Project {r.linkedProjectId}
                                 </span>
                               )}
                             </div>
@@ -10776,7 +11905,7 @@ export default function App() {
                               type="text"
                               value={noteValue}
                               onChange={(e) => setReqEmailNotes((prev) => ({ ...prev, [r.id]: e.target.value }))}
-                              placeholder="Optional email note to citizen (e.g. reason for approval/rejection or missing BOQ details)..."
+                              placeholder="Optional note (emailed on decision, or saved as archive reason on Delete)..."
                               className="w-full px-3 py-1.5 border border-bo rounded-lg text-[11px] bg-slate-50 focus:bg-white focus:outline-none focus:border-forest"
                             />
                             <div className="flex flex-wrap gap-1.5">
@@ -10787,30 +11916,36 @@ export default function App() {
                               >
                                 <Eye className="w-3.5 h-3.5" /> Full Review
                               </button>
-                              <button
-                                type="button"
-                                disabled={isBusy}
-                                onClick={() => handleUpdateReqStatus(r.id, 'Approved', noteValue)}
-                                className="bg-emerald-100 hover:bg-emerald-200 disabled:opacity-50 text-emerald-800 text-[11px] font-bold px-3 py-1.5 rounded-lg cursor-pointer transition-colors whitespace-nowrap shrink-0"
-                              >
-                                {isBusy ? 'Sending...' : '✉️ Approve & Email'}
-                              </button>
-                              <button
-                                type="button"
-                                disabled={isBusy}
-                                onClick={() => handleUpdateReqStatus(r.id, 'Under Review', noteValue)}
-                                className="bg-blue-50 hover:bg-blue-100 disabled:opacity-50 text-blue-700 text-[11px] font-bold px-3 py-1.5 rounded-lg cursor-pointer transition-colors whitespace-nowrap shrink-0"
-                              >
-                                🔍 Under Review &amp; Email
-                              </button>
-                              <button
-                                type="button"
-                                disabled={isBusy}
-                                onClick={() => handleUpdateReqStatus(r.id, 'Rejected', noteValue)}
-                                className="bg-red-100 hover:bg-red-200 disabled:opacity-50 text-red-800 text-[11px] font-bold px-3 py-1.5 rounded-lg cursor-pointer transition-colors whitespace-nowrap shrink-0"
-                              >
-                                ❌ Reject &amp; Email
-                              </button>
+                              {r.status !== 'Approved' && (
+                                <button
+                                  type="button"
+                                  disabled={isBusy}
+                                  onClick={() => handleUpdateReqStatus(r.id, 'Approved', noteValue)}
+                                  className="bg-emerald-100 hover:bg-emerald-200 disabled:opacity-50 text-emerald-800 text-[11px] font-bold px-3 py-1.5 rounded-lg cursor-pointer transition-colors whitespace-nowrap shrink-0"
+                                >
+                                  {isBusy ? 'Sending...' : '✉️ Approve & Email'}
+                                </button>
+                              )}
+                              {r.status !== 'Under Review' && r.status !== 'Approved' && (
+                                <button
+                                  type="button"
+                                  disabled={isBusy}
+                                  onClick={() => handleUpdateReqStatus(r.id, 'Under Review', noteValue)}
+                                  className="bg-blue-50 hover:bg-blue-100 disabled:opacity-50 text-blue-700 text-[11px] font-bold px-3 py-1.5 rounded-lg cursor-pointer transition-colors whitespace-nowrap shrink-0"
+                                >
+                                  🔍 Under Review &amp; Email
+                                </button>
+                              )}
+                              {r.status !== 'Rejected' && (
+                                <button
+                                  type="button"
+                                  disabled={isBusy}
+                                  onClick={() => handleUpdateReqStatus(r.id, 'Rejected', noteValue)}
+                                  className="bg-red-100 hover:bg-red-200 disabled:opacity-50 text-red-800 text-[11px] font-bold px-3 py-1.5 rounded-lg cursor-pointer transition-colors whitespace-nowrap shrink-0"
+                                >
+                                  ❌ Reject &amp; Email
+                                </button>
+                              )}
                               {r.submitterEmail?.trim() && (
                                 <button
                                   type="button"
@@ -10841,6 +11976,7 @@ export default function App() {
                                 type="button"
                                 onClick={() => handleDeleteRequest(r.id)}
                                 className="flex items-center gap-1 bg-red-50 hover:bg-red-100 text-red-600 text-[11px] font-bold px-3 py-1.5 rounded-lg cursor-pointer transition-colors ml-auto whitespace-nowrap shrink-0"
+                                title="Archive to Deleted tab without removing downstream Projects or departmental records"
                               >
                                 <Trash2 className="w-3.5 h-3.5" /> Delete
                               </button>
@@ -10880,9 +12016,13 @@ export default function App() {
                     </div>
                   ) : (
                     <div className="bg-white border border-bo rounded-2xl p-10 text-center text-xs text-mu">
-                      {requests.length === 0
-                        ? 'No community project requests have been submitted yet.'
-                        : 'No citizen requests match the current search or status filter.'}
+                      {adminReqFolder === 'approved'
+                        ? approved.length === 0
+                          ? 'No citizen requests have been approved yet. Approve a request from Active Queue to move it here.'
+                          : 'No approved requests match your search query.'
+                        : activeQueue.length === 0
+                          ? 'All pending requests have been screened — check the Approved or Deleted sub-tabs.'
+                          : 'No citizen requests match the current search or status filter.'}
                     </div>
                   )}
 
@@ -10917,18 +12057,20 @@ export default function App() {
 
             {/* TAB CONTENT: DEDICATED MISUSE REPORTS (ACC) DESK */}
             {adminSubTab === 'reports' && (() => {
-              const q = adminRepSearch.trim().toLowerCase();
+              const q = adminRepSearch.trim();
               const filteredAdminReports = [...reports]
                 .filter((r) => {
                   const matchesStatus = adminRepStatusFilter === 'ALL' || r.status === adminRepStatusFilter;
                   const matchesAcc = !adminRepAccOnly || Boolean(r.acc);
                   const matchesQuery =
                     !q ||
-                    r.id.toLowerCase().includes(q) ||
-                    r.type.toLowerCase().includes(q) ||
-                    r.constituency.toLowerCase().includes(q) ||
-                    (r.proj || '').toLowerCase().includes(q) ||
-                    (r.desc || '').toLowerCase().includes(q);
+                    matchesRecordSearch(q, {
+                      id: r.id,
+                      trackingCode: getRecordTrackingCode(r.id, r.trackingCode),
+                      phone: r.contact,
+                      email: r.email,
+                      textFields: [r.type, r.constituency, r.proj, r.desc],
+                    });
                   return matchesStatus && matchesAcc && matchesQuery;
                 })
                 .sort((a, b) => (b.date || '').localeCompare(a.date || ''));
@@ -11239,6 +12381,24 @@ export default function App() {
                               <td className="py-2 px-2 text-right space-x-1 whitespace-nowrap">
                                 <button
                                   type="button"
+                                  onClick={() =>
+                                    setInspectedAdminConstName((prev) =>
+                                      prev && normalizeConstituencyKey(prev) === normalizeConstituencyKey(c.name)
+                                        ? null
+                                        : c.name
+                                    )
+                                  }
+                                  className={`px-2 py-1 rounded-lg font-semibold text-[10px] cursor-pointer ${
+                                    inspectedAdminConstName &&
+                                    normalizeConstituencyKey(inspectedAdminConstName) === normalizeConstituencyKey(c.name)
+                                      ? 'bg-emerald-700 text-white'
+                                      : 'bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-200'
+                                  }`}
+                                >
+                                  Projects ({cm.projectsCount})
+                                </button>
+                                <button
+                                  type="button"
                                   onClick={() => handleUpdateConstituency(c.name, {
                                     mp: edit.mp.trim() || c.mp,
                                     allocated: previewAlloc,
@@ -11263,6 +12423,87 @@ export default function App() {
                       </tbody>
                     </table>
                   </div>
+
+                  {inspectedAdminConstName && (() => {
+                    const targetKey = normalizeConstituencyKey(inspectedAdminConstName);
+                    const inspectedProjects = projects.filter(
+                      (p) => normalizeConstituencyKey(p.constituency) === targetKey
+                    );
+                    return (
+                      <div
+                        data-testid="admin-constituency-projects-panel"
+                        className="border-t border-bo pt-4 space-y-3"
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div>
+                            <h4 className="font-serif font-bold text-sm text-ink">
+                              Linked CDF Projects in {inspectedAdminConstName} ({inspectedProjects.length})
+                            </h4>
+                            <p className="text-[11px] text-mu">
+                              Synchronized live with Projects &amp; Registry and citizen Constituencies view.
+                            </p>
+                          </div>
+                          <div className="flex items-center gap-2">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setSelectedConstName(inspectedAdminConstName);
+                                setActiveTab('constituencies');
+                              }}
+                              className="bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-200 px-2.5 py-1 rounded-lg text-[11px] font-semibold cursor-pointer"
+                            >
+                              Open Public Constituency View →
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setInspectedAdminConstName(null)}
+                              className="bg-slate-100 hover:bg-slate-200 text-slate-700 px-2.5 py-1 rounded-lg text-[11px] font-semibold cursor-pointer"
+                            >
+                              Close
+                            </button>
+                          </div>
+                        </div>
+                        {inspectedProjects.length > 0 ? (
+                          <div className="divide-y divide-bo border border-bo rounded-xl max-h-[260px] overflow-y-auto bg-slate-50/40">
+                            {inspectedProjects.map((p) => {
+                              const pm = calculateProjectMetrics(p);
+                              return (
+                                <div
+                                  key={p.id}
+                                  className="p-3 flex flex-wrap items-center justify-between gap-2 hover:bg-white transition-colors"
+                                >
+                                  <div className="min-w-0 flex-grow">
+                                    <div className="font-semibold text-xs text-ink truncate">
+                                      {p.name} <span className="font-mono text-[10px] text-mu">({p.id})</span>
+                                    </div>
+                                    <div className="text-[11px] text-mu font-mono tabular-nums mt-0.5">
+                                      {p.sector} · Budget {zmw(pm.budget)} · Used {zmw(pm.spent)} ({pm.utilizationPct.toFixed(1)}%) · {pm.transparencyPct}% transp
+                                    </div>
+                                  </div>
+                                  <div className="flex items-center gap-2 shrink-0">
+                                    <span className={`text-[10px] px-2 py-0.5 rounded-md ${sClass(p.status)}`}>
+                                      {sLabel(p.status)}
+                                    </span>
+                                    <button
+                                      type="button"
+                                      onClick={() => setEditingAdminProject(p)}
+                                      className="bg-forest hover:bg-leaf text-white px-2.5 py-1 rounded-lg text-[10px] font-semibold cursor-pointer"
+                                    >
+                                      Edit / Log Spend
+                                    </button>
+                                  </div>
+                                </div>
+                              );
+                            })}
+                          </div>
+                        ) : (
+                          <p className="text-xs text-mu italic">
+                            No projects linked to {inspectedAdminConstName} yet.
+                          </p>
+                        )}
+                      </div>
+                    );
+                  })()}
                 </div>
 
                 {/* Add Constituency Form */}
@@ -11705,20 +12946,57 @@ export default function App() {
                 })()}
 
                 {/* Submissions List */}
+                {(() => {
+                  const filteredAdminApps = adminAppSearch.trim()
+                    ? applications.filter((app) =>
+                        matchesRecordSearch(adminAppSearch, {
+                          id: app.id,
+                          trackingCode: getRecordTrackingCode(app.id, app.trackingCode),
+                          nrc: app.nrc,
+                          phone: app.contact,
+                          email: app.email,
+                          textFields: [app.applicantName, app.constituency, app.category, app.businessName, app.institution, app.purpose],
+                        })
+                      )
+                    : applications;
+
+                  return (
                 <div className="bg-white border border-bo rounded-2xl p-5 shadow-sm space-y-4">
-                  <div className="border-b border-bo pb-3 flex justify-between items-center">
+                  <div className="border-b border-bo pb-3 flex flex-wrap justify-between items-center gap-2">
                     <h3 className="font-serif font-bold text-base text-ink">
                       🤝 Citizen Empowerment Submissions
                       {constScope && <span className="ml-2 text-[11px] font-normal text-yellow-600 bg-yellow-50 px-2 py-0.5 rounded-full">📍 {constScope} only</span>}
                     </h3>
-                    <span className="text-xs bg-slate-100 border border-bo text-ink px-3 py-1 rounded-full font-bold">
-                      {applications.length} Submissions Live
+                    <span className="text-xs bg-slate-100 border border-bo text-ink px-3 py-1 rounded-full font-bold tabular-nums">
+                      {filteredAdminApps.length} / {applications.length} Live
                     </span>
                   </div>
 
-                  {applications.length > 0 ? (
+                  <div className="flex flex-col sm:flex-row gap-2">
+                    <div className="relative flex-1">
+                      <Search className="w-3.5 h-3.5 text-mu absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                      <input
+                        type="text"
+                        value={adminAppSearch}
+                        onChange={(e) => setAdminAppSearch(e.target.value)}
+                        placeholder="Search Tracking Code (TRK-APP-...), NRC, applicant name, phone, email, or constituency..."
+                        className="w-full pl-8 pr-3 py-2 border border-bo rounded-xl text-xs bg-slate-50 focus:bg-white focus:outline-none focus:border-forest"
+                      />
+                    </div>
+                    {adminAppSearch && (
+                      <button
+                        type="button"
+                        onClick={() => setAdminAppSearch('')}
+                        className="px-3 py-2 border border-bo rounded-xl text-xs font-semibold text-mu hover:text-ink bg-slate-50 cursor-pointer shrink-0"
+                      >
+                        Clear
+                      </button>
+                    )}
+                  </div>
+
+                  {filteredAdminApps.length > 0 ? (
                     <div className="space-y-4">
-                      {applications.map((app) => {
+                      {filteredAdminApps.map((app) => {
                         const appStage = resolveApplicationStage(app);
                         const appRoute = getStageRouteDescriptor('application', appStage, app.category);
                         const isAppBusy = appEmailBusyId === app.id;
@@ -11731,6 +13009,17 @@ export default function App() {
                             <div className="flex flex-wrap items-start justify-between gap-3">
                               <div className="space-y-1 min-w-0">
                                 <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-mu">
+                                  <QrTrackingModalTrigger
+                                    refId={app.id}
+                                    trackingCode={getRecordTrackingCode(app.id, app.trackingCode)}
+                                    kindLabel="Support Application"
+                                    title={`${app.category} — ${app.applicantName}`}
+                                    constituency={app.constituency}
+                                    status={app.status}
+                                    stageLabel={appStage}
+                                    submittedDate={app.date}
+                                    onOpenLiveDashboard={openLiveStatusDashboard}
+                                  />
                                   <span className="font-mono font-bold text-ink">{app.id}</span>
                                   <span aria-hidden="true">·</span>
                                   <span className="font-semibold text-forest">{app.constituency}</span>
@@ -11889,9 +13178,15 @@ export default function App() {
                       })}
                     </div>
                   ) : (
-                    <p className="text-xs text-mu italic py-4 text-center">No applications logged in the system yet.</p>
+                    <p className="text-xs text-mu italic py-4 text-center">
+                      {applications.length === 0
+                        ? 'No applications logged in the system yet.'
+                        : 'No support applications match that Tracking Code, NRC, name, or filter.'}
+                    </p>
                   )}
                 </div>
+                  );
+                })()}
 
                 {/* Expanded Detailed Application Review Panel */}
                 {selectedApplication && (() => {
@@ -12522,6 +13817,10 @@ export default function App() {
           onLogFailedLogin={(targetId, targetName, description, targetConst) => {
             logAdminAction('failed_login', targetId, targetName, description, 'Unknown (failed login)', { constituency: targetConst });
           }}
+          onSwitchToCitizenLogin={() => {
+            setShowLoginModal(false);
+            setShowCitizenLoginModal(true);
+          }}
         />
       )}
 
@@ -12535,9 +13834,7 @@ export default function App() {
             canAdminEdit={Boolean(currentUser && (!currentUser.constituency || currentUser.constituency === liveProject.constituency))}
             lowBandwidthMode={lowBandwidthMode}
             isWatched={watchlist.projectIds.includes(liveProject.id)}
-            onToggleWatch={() =>
-              setWatchlist((prev) => toggleWatchedProject(prev, liveProject.id))
-            }
+            onToggleWatch={() => handleToggleWatchProject(liveProject.id)}
             siteVerification={siteVerifications[liveProject.id]}
             onSiteVerify={(vote) =>
               setSiteVerifications((prev) =>
@@ -12554,6 +13851,18 @@ export default function App() {
               setContractorFilterSearch(contractorName);
               setActiveTab('contractors');
             }}
+            onInspectConstituency={(constituencyName) => {
+              setSelectedProject(null);
+              setSelectedConstName(
+                resolveCanonicalConstituencyName(constituencyName, activeConstituencies) ||
+                  constituencyName
+              );
+              setActiveTab('constituencies');
+            }}
+            onOpenLiveDashboard={(code) => {
+              setSelectedProject(null);
+              openLiveStatusDashboard(code);
+            }}
             onPreviewAttachment={(att) => setPreviewAttachment(att)}
           />
         );
@@ -12566,12 +13875,8 @@ export default function App() {
           projects={projects}
           updates={liveUpdates}
           announcements={activeAnnouncements}
-          onRemoveConstituency={(name) =>
-            setWatchlist((prev) => toggleWatchedConstituency(prev, name))
-          }
-          onRemoveProject={(projectId) =>
-            setWatchlist((prev) => toggleWatchedProject(prev, projectId))
-          }
+          onRemoveConstituency={handleToggleWatchConstituency}
+          onRemoveProject={handleToggleWatchProject}
           onInspectProject={(proj) => setSelectedProject(proj)}
           onInspectConstituency={(name) => {
             setSelectedConstName(name);
@@ -12770,8 +14075,25 @@ export default function App() {
             logAdminAction('login', account.email, account.name, methodDescription, `${account.name} (Citizen)`, { constituency: '' });
             setCitizenAccount(account);
             localStorage.setItem('citizen_account', JSON.stringify(account));
+            if (
+              Array.isArray(account.watchlistConstituencies) ||
+              Array.isArray(account.watchlistProjectIds)
+            ) {
+              setWatchlist((prev) => {
+                const next = {
+                  constituencies: Array.from(
+                    new Set([...(account.watchlistConstituencies || []), ...prev.constituencies])
+                  ),
+                  projectIds: Array.from(
+                    new Set([...(account.watchlistProjectIds || []), ...prev.projectIds])
+                  ),
+                };
+                saveWatchlist(next);
+                return next;
+              });
+            }
             setShowCitizenLoginModal(false);
-            setPricingStep(5);
+            setActiveTab('dashboard');
           }}
           onLogFailedLogin={(email, name) => {
             logAdminAction('failed_login', email, name, 'Failed citizen sign-in attempt (wrong username or password)', `${name} (Citizen)`, { constituency: '' });
@@ -12997,6 +14319,7 @@ export default function App() {
           constituencyOptions={activeConstituencies.map((c) => c.name)}
           onClose={() => setActiveBidTender(null)}
           onSubmitBid={handleSubmitTenderBid}
+          onOpenLiveDashboard={openLiveStatusDashboard}
         />
       )}
 

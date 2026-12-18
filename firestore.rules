@@ -1,110 +1,375 @@
 rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
-    // Global Safety Net
+    // Global Safety Net — deny any unmatched collection or subcollection by default
     match /{document=**} {
       allow read, write: if false;
     }
 
-    // Projects collection rules
+    // ── Shared Field & Document Validation Helpers ──────────────────────────────────
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 160 && !id.matches('.*[\\/<>#?].*');
+    }
+
+    function isShortStr(val, maxLen) {
+      return val is string && val.size() >= 1 && val.size() <= maxLen;
+    }
+
+    function isOptStr(data, field, maxLen) {
+      return !(field in data) || data[field] == null || (data[field] is string && data[field].size() <= maxLen);
+    }
+
+    function isNonNegNum(data, field) {
+      return !(field in data) || data[field] == null || ((data[field] is int || data[field] is float) && data[field] >= 0);
+    }
+
+    // ── Projects Registry ───────────────────────────────────────────────────────────
+    function isValidProjectPayload(data) {
+      return data is map
+        && data.keys().hasAll(['id', 'name', 'constituency', 'province', 'sector', 'budget', 'spent', 'status'])
+        && isShortStr(data.id, 128)
+        && isShortStr(data.name, 300)
+        && isShortStr(data.constituency, 160)
+        && isShortStr(data.province, 120)
+        && isShortStr(data.sector, 160)
+        && (data.budget is int || data.budget is float) && data.budget >= 0
+        && (data.spent is int || data.spent is float) && data.spent >= 0
+        && data.status in ['planned', 'ongoing', 'stalled', 'complete']
+        && (!('dailyLogs' in data) || data.dailyLogs is list)
+        && (!('milestonePhotos' in data) || data.milestonePhotos is list)
+        && (!('flagged' in data) || data.flagged is bool)
+        && isOptStr(data, 'contractor', 200)
+        && isOptStr(data, 'mp', 160)
+        && isOptStr(data, 'trackingCode', 64);
+    }
+
     match /projects/{projectId} {
-      allow read, write: if true;
+      allow read: if true;
+      allow create, update: if isValidId(projectId)
+        && (isValidProjectPayload(request.resource.data) || (resource != null && request.resource.data.keys().hasAll(['id', 'name', 'status'])))
+        && request.resource.data.id == projectId;
+      allow delete: if isValidId(projectId);
     }
 
-    // Payment methods collection rules
+    // ── Payment Methods ─────────────────────────────────────────────────────────────
     match /paymentMethods/{methodId} {
-      allow read, write: if true;
+      allow read: if true;
+      allow create, update: if isValidId(methodId)
+        && request.resource.data is map
+        && request.resource.data.keys().hasAll(['id', 'name', 'detailLabel', 'detail'])
+        && isShortStr(request.resource.data.id, 64)
+        && isShortStr(request.resource.data.name, 120)
+        && isShortStr(request.resource.data.detailLabel, 120)
+        && isShortStr(request.resource.data.detail, 240);
+      allow delete: if isValidId(methodId);
     }
 
-    // Reports collection rules
+    // ── Whistleblower & ACC Reports ─────────────────────────────────────────────────
+    function isValidReportPayload(data) {
+      return data is map
+        && data.keys().hasAll(['id', 'constituency', 'type'])
+        && isShortStr(data.id, 128)
+        && isShortStr(data.constituency, 160)
+        && isShortStr(data.type, 160)
+        && (!('desc' in data) || (data.desc is string && data.desc.size() <= 5000))
+        && (!('description' in data) || (data.description is string && data.description.size() <= 5000))
+        && (!('status' in data) || data.status in ['Received', 'Under review', 'Escalated to ACC', 'Closed'])
+        && (!('acc' in data) || data.acc is bool)
+        && isOptStr(data, 'email', 200)
+        && isOptStr(data, 'contact', 160)
+        && isOptStr(data, 'trackingCode', 64);
+    }
+
     match /reports/{reportId} {
-      allow read, write: if true;
+      allow read: if true;
+      allow create, update: if isValidId(reportId)
+        && isValidReportPayload(request.resource.data)
+        && request.resource.data.id == reportId;
+      allow delete: if isValidId(reportId);
     }
 
-    // Project requests collection rules
+    // ── Citizen Project Requests (intake, votes, comments, pipeline progression) ────
+    function isValidRequestPayload(data) {
+      return data is map
+        && data.keys().hasAll(['id', 'name', 'constituency'])
+        && isShortStr(data.id, 128)
+        && isShortStr(data.name, 300)
+        && isShortStr(data.constituency, 160)
+        && (!('desc' in data) || (data.desc is string && data.desc.size() <= 5000))
+        && (!('description' in data) || (data.description is string && data.description.size() <= 5000))
+        && (!('status' in data) || data.status in ['Pending', 'Approved', 'Rejected', 'Under Review'])
+        && isNonNegNum(data, 'votes')
+        && isNonNegNum(data, 'rejects')
+        && (!('comments' in data) || data.comments is list)
+        && (!('stageHistory' in data) || data.stageHistory is list)
+        && isOptStr(data, 'submitterEmail', 200)
+        && isOptStr(data, 'adminDecisionNote', 1000)
+        && isOptStr(data, 'trackingCode', 64);
+    }
+
     match /requests/{requestId} {
-      allow read, write: if true;
+      allow read: if true;
+      allow create, update: if isValidId(requestId)
+        && isValidRequestPayload(request.resource.data)
+        && request.resource.data.id == requestId;
+      allow delete: if isValidId(requestId);
     }
 
-    // Constituencies collection rules
+    // ── Deleted / Archived Citizen Project Requests (strict schema) ─────────────────
+    function isValidDeletedRequestId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidDeletedRequestPayload(data) {
+      return data is map
+        && data.keys().hasAll(['id', 'name', 'constituency', 'status', 'deletedAt', 'deletedBy'])
+        && data.keys().hasOnly([
+          'id', 'submitterName', 'submitterContact', 'submitterEmail',
+          'constituency', 'sector', 'name', 'cost', 'beneficiaries', 'desc', 'date', 'status',
+          'votes', 'rejects', 'comments', 'voters',
+          'pipelineStage', 'stageUpdatedAt', 'stageHistory', 'departmentalReviews',
+          'linkedProjectId', 'adminDecisionNote', 'decisionEmailSentAt', 'decisionEmailStatus',
+          'deletedAt', 'deletedBy', 'deletionReason', 'hadDownstreamRecords', 'trackingCode'
+        ])
+        && data.id is string && data.id.size() >= 1 && data.id.size() <= 128
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 300
+        && data.constituency is string && data.constituency.size() >= 1 && data.constituency.size() <= 120
+        && data.status in ['Pending', 'Approved', 'Rejected', 'Under Review']
+        && data.deletedAt is string && data.deletedAt.size() >= 1 && data.deletedAt.size() <= 64
+        && data.deletedBy is string && data.deletedBy.size() >= 1 && data.deletedBy.size() <= 120
+        && (!('deletionReason' in data) || (data.deletionReason is string && data.deletionReason.size() <= 500))
+        && (!('hadDownstreamRecords' in data) || data.hadDownstreamRecords is bool)
+        && isOptStr(data, 'trackingCode', 64);
+    }
+
+    match /deleted_requests/{requestId} {
+      allow read: if true;
+      allow create, update: if isValidDeletedRequestId(requestId)
+        && isValidDeletedRequestPayload(request.resource.data)
+        && request.resource.data.id == requestId;
+      allow delete: if isValidDeletedRequestId(requestId);
+    }
+
+    // ── Constituencies Registry ─────────────────────────────────────────────────────
     match /constituencies/{constituencyId} {
-      allow read, write: if true;
+      allow read: if true;
+      allow create, update: if isValidId(constituencyId)
+        && request.resource.data is map
+        && request.resource.data.keys().hasAll(['name', 'province', 'mp'])
+        && isShortStr(request.resource.data.name, 160)
+        && isShortStr(request.resource.data.province, 120)
+        && isShortStr(request.resource.data.mp, 160)
+        && isNonNegNum(request.resource.data, 'allocated')
+        && isNonNegNum(request.resource.data, 'score');
+      allow delete: if isValidId(constituencyId);
     }
 
-    // Applications collection rules
+    // ── Citizen Support Applications (Grants, Loans, Bursaries, Agriculture) ────────
+    function isValidApplicationPayload(data) {
+      return data is map
+        && data.keys().hasAll(['id', 'category', 'applicantName', 'nrc', 'contact', 'constituency', 'purpose', 'status'])
+        && isShortStr(data.id, 128)
+        && data.category in ['Grant', 'Empowerment Loan', 'Bursary', 'Agricultural Support']
+        && isShortStr(data.applicantName, 200)
+        && isShortStr(data.nrc, 64)
+        && isShortStr(data.contact, 120)
+        && isShortStr(data.constituency, 160)
+        && isShortStr(data.purpose, 4000)
+        && data.status in ['Pending', 'Approved', 'Rejected', 'Under Review']
+        && isOptStr(data, 'email', 200)
+        && isOptStr(data, 'adminDecisionNote', 1000)
+        && isOptStr(data, 'trackingCode', 64)
+        && (!('stageHistory' in data) || data.stageHistory is list);
+    }
+
     match /applications/{applicationId} {
-      allow read, write: if true;
+      allow read: if true;
+      allow create, update: if isValidId(applicationId)
+        && isValidApplicationPayload(request.resource.data)
+        && request.resource.data.id == applicationId;
+      allow delete: if isValidId(applicationId);
     }
 
-    // Live updates / audit logs rules
+    // ── Live Activity & Audit Feed ──────────────────────────────────────────────────
     match /updates/{updateId} {
-      allow read, write: if true;
+      allow read: if true;
+      allow create, update: if isValidId(updateId)
+        && request.resource.data is map
+        && request.resource.data.keys().hasAll(['id', 'adminName', 'actionType', 'description', 'timestamp'])
+        && isShortStr(request.resource.data.id, 128)
+        && isShortStr(request.resource.data.adminName, 160)
+        && isShortStr(request.resource.data.actionType, 80)
+        && isShortStr(request.resource.data.description, 2000);
+      allow delete: if isValidId(updateId);
     }
 
-    // Announcements board rules
+    // ── Public Announcements & Tenders Board ────────────────────────────────────────
     match /announcements/{announcementId} {
-      allow read, write: if true;
+      allow read: if true;
+      allow create, update: if isValidId(announcementId)
+        && request.resource.data is map
+        && request.resource.data.keys().hasAll(['id', 'title', 'body', 'type', 'postedBy', 'date'])
+        && isShortStr(request.resource.data.id, 128)
+        && isShortStr(request.resource.data.title, 300)
+        && isShortStr(request.resource.data.body, 10000)
+        && request.resource.data.type in ['Tender', 'Meeting', 'Budget Release', 'General']
+        && isNonNegNum(request.resource.data, 'tenderBudget')
+        && (!('attachments' in request.resource.data) || request.resource.data.attachments is list);
+      allow delete: if isValidId(announcementId);
     }
 
-    // Citizen accounts (subscription credentials) rules
+    // ── Citizen Accounts ────────────────────────────────────────────────────────────
     match /citizens/{citizenId} {
-      allow read, write: if true;
+      allow read: if true;
+      allow create, update: if isValidId(citizenId)
+        && request.resource.data is map
+        && request.resource.data.keys().hasAll(['email', 'name', 'username', 'passwordHash', 'verified', 'premium'])
+        && isShortStr(request.resource.data.email, 200)
+        && isShortStr(request.resource.data.name, 160)
+        && request.resource.data.verified is bool
+        && request.resource.data.premium is bool
+        && (!('watchlistConstituencies' in request.resource.data) || (request.resource.data.watchlistConstituencies is list && request.resource.data.watchlistConstituencies.size() <= 200))
+        && (!('watchlistProjectIds' in request.resource.data) || (request.resource.data.watchlistProjectIds is list && request.resource.data.watchlistProjectIds.size() <= 500));
+      allow delete: if isValidId(citizenId);
     }
 
-    // iCDFMIS Ward Development & Community Committees
+    // ── Public Ward Meeting Calendar & Citizen Resolution Log ───────────────────────
+    function isValidWardMeetingPayload(data) {
+      return data is map
+        && data.keys().hasAll(['id', 'constituency', 'wardName', 'title', 'meetingDate', 'venue', 'status', 'rsvpCount'])
+        && isShortStr(data.id, 128)
+        && isShortStr(data.constituency, 160)
+        && isShortStr(data.wardName, 160)
+        && isShortStr(data.title, 300)
+        && isShortStr(data.meetingDate, 32)
+        && isShortStr(data.venue, 240)
+        && data.status in ['Scheduled', 'Completed', 'Cancelled']
+        && (data.rsvpCount is int || data.rsvpCount is float) && data.rsvpCount >= 0
+        && (!('resolutions' in data) || data.resolutions is list)
+        && isOptStr(data, 'agendaSummary', 2000)
+        && isOptStr(data, 'chairpersonName', 160);
+    }
+
+    match /ward_meetings/{meetingId} {
+      allow read: if true;
+      allow create, update: if isValidId(meetingId)
+        && isValidWardMeetingPayload(request.resource.data)
+        && request.resource.data.id == meetingId;
+      allow delete: if isValidId(meetingId);
+    }
+
+    // ── iCDFMIS Governance Collections ──────────────────────────────────────────────
     match /icdfmis_committees/{committeeId} {
-      allow read, write: if true;
+      allow read: if true;
+      allow create, update: if isValidId(committeeId)
+        && request.resource.data is map
+        && request.resource.data.keys().hasAll(['id', 'constituency', 'wardName', 'chairpersonName', 'status'])
+        && isShortStr(request.resource.data.id, 128)
+        && request.resource.data.id == committeeId;
+      allow delete: if isValidId(committeeId);
     }
 
-    // iCDFMIS Desk & Field Appraisals
     match /icdfmis_appraisals/{appraisalId} {
-      allow read, write: if true;
+      allow read: if true;
+      allow create, update: if isValidId(appraisalId)
+        && request.resource.data is map
+        && request.resource.data.keys().hasAll(['id', 'targetId', 'targetTitle', 'constituency', 'stage', 'appraisalType'])
+        && isShortStr(request.resource.data.id, 128)
+        && isNonNegNum(request.resource.data, 'estimatedCost')
+        && request.resource.data.id == appraisalId;
+      allow delete: if isValidId(appraisalId);
     }
 
-    // iCDFMIS Contracts & Interim Payment Certificates (IPCs)
     match /icdfmis_contracts/{contractId} {
-      allow read, write: if true;
+      allow read: if true;
+      allow create, update: if isValidId(contractId)
+        && request.resource.data is map
+        && request.resource.data.keys().hasAll(['id', 'projectId', 'projectName', 'constituency', 'contractorName', 'contractSum', 'ipcNumber', 'ipcStatus'])
+        && isShortStr(request.resource.data.id, 128)
+        && isNonNegNum(request.resource.data, 'contractSum')
+        && isNonNegNum(request.resource.data, 'ipcCertifiedGross')
+        && request.resource.data.id == contractId;
+      allow delete: if isValidId(contractId);
     }
 
-    // iCDFMIS Constituency Cashbook & Payment Vouchers
     match /icdfmis_vouchers/{voucherId} {
-      allow read, write: if true;
+      allow read: if true;
+      allow create, update: if isValidId(voucherId)
+        && request.resource.data is map
+        && request.resource.data.keys().hasAll(['id', 'entryKind', 'voucherNo', 'accountType', 'constituency', 'payeeOrSource', 'amount', 'status', 'date'])
+        && isShortStr(request.resource.data.id, 128)
+        && isNonNegNum(request.resource.data, 'amount')
+        && request.resource.data.id == voucherId;
+      allow delete: if isValidId(voucherId);
     }
 
-    // iCDFMIS Support Fund Utilization & Loan Repayment Trackers
     match /icdfmis_support_trackers/{trackerId} {
       allow read: if true;
-      allow write: if trackerId.size() <= 128;
+      allow create, update: if isValidId(trackerId)
+        && request.resource.data is map
+        && request.resource.data.keys().hasAll(['id', 'sourceKind', 'sourceId', 'category', 'title', 'constituency', 'approvedAmount', 'disbursedAmount'])
+        && isShortStr(request.resource.data.id, 128)
+        && isNonNegNum(request.resource.data, 'approvedAmount')
+        && isNonNegNum(request.resource.data, 'disbursedAmount')
+        && request.resource.data.id == trackerId;
+      allow delete: if isValidId(trackerId);
     }
 
-    // iCDFMIS Registered Supplier Accounts
     match /icdfmis_suppliers/{supplierId} {
       allow read: if true;
-      allow write: if supplierId.size() <= 128;
+      allow create, update: if isValidId(supplierId)
+        && request.resource.data is map
+        && request.resource.data.keys().hasAll(['id', 'name', 'tpin', 'category', 'constituency', 'status'])
+        && isShortStr(request.resource.data.id, 128)
+        && request.resource.data.id == supplierId;
+      allow delete: if isValidId(supplierId);
     }
 
-    // iCDFMIS SEP, Project & Operating Cost Requisitions
     match /icdfmis_requisitions/{reqId} {
       allow read: if true;
-      allow write: if reqId.size() <= 128;
+      allow create, update: if isValidId(reqId)
+        && request.resource.data is map
+        && request.resource.data.keys().hasAll(['id', 'reqNo', 'stream', 'accountType', 'title', 'supplierName', 'constituency', 'amount', 'status'])
+        && isShortStr(request.resource.data.id, 128)
+        && isNonNegNum(request.resource.data, 'amount')
+        && request.resource.data.id == reqId;
+      allow delete: if isValidId(reqId);
     }
 
-    // iCDFMIS Primary, Secondary & Skills Bursary Schedules
     match /icdfmis_bursary_schedules/{scheduleId} {
       allow read: if true;
-      allow write: if scheduleId.size() <= 128;
+      allow create, update: if isValidId(scheduleId)
+        && request.resource.data is map
+        && request.resource.data.keys().hasAll(['id', 'stream', 'learnerName', 'institution', 'constituency', 'tuitionFee', 'status'])
+        && isShortStr(request.resource.data.id, 128)
+        && isNonNegNum(request.resource.data, 'tuitionFee')
+        && request.resource.data.id == scheduleId;
+      allow delete: if isValidId(scheduleId);
     }
 
-    // iCDFMIS CDF Process Status & Multi-Tier Workflows
     match /icdfmis_process_workflows/{workflowId} {
       allow read: if true;
-      allow write: if workflowId.size() <= 128;
+      allow create, update: if isValidId(workflowId)
+        && request.resource.data is map
+        && request.resource.data.keys().hasAll(['id', 'referenceId', 'title', 'stream', 'constituency', 'currentTier', 'progressPct'])
+        && isShortStr(request.resource.data.id, 128)
+        && isNonNegNum(request.resource.data, 'progressPct')
+        && request.resource.data.id == workflowId;
+      allow delete: if isValidId(workflowId);
     }
 
-    // Contractor Tender Applications replying to Tender Announcements
+    // ── Contractor Tender Applications ──────────────────────────────────────────────
     match /tender_applications/{bidId} {
       allow read: if true;
-      allow write: if bidId.size() >= 1 && bidId.size() <= 128;
+      allow create, update: if isValidId(bidId)
+        && request.resource.data is map
+        && request.resource.data.keys().hasAll(['id', 'tenderId', 'tenderTitle', 'constituency', 'companyName', 'tpin', 'nccGrade', 'bidAmount', 'submittedDate', 'status'])
+        && isShortStr(request.resource.data.id, 128)
+        && isShortStr(request.resource.data.companyName, 240)
+        && isNonNegNum(request.resource.data, 'bidAmount')
+        && isOptStr(request.resource.data, 'trackingCode', 64)
+        && request.resource.data.id == bidId;
+      allow delete: if isValidId(bidId);
     }
   }
 }

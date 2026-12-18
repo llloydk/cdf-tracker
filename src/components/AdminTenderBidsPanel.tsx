@@ -18,6 +18,9 @@ import {
 import { PipelineStageStepper } from './PipelineStageStepper';
 import { AdminWorkflowTabId } from '../lib/stageWorkflowRouting';
 import { computePlgoSlaStatus, evaluateTenderBidCompliance } from '../lib/mlgrdWorkflowRules';
+import { getRecordTrackingCode } from '../lib/statusTracker';
+import { matchesRecordSearch } from '../lib/trackingCode';
+import { QrTrackingModalTrigger } from './QrTrackingModalTrigger';
 import { zmw } from '../utils';
 
 interface AdminTenderBidsPanelProps {
@@ -27,6 +30,7 @@ interface AdminTenderBidsPanelProps {
   onOpenReviewModal: (bid: ContractorTenderApplication) => void;
   onDeleteBid: (bidId: string) => Promise<void>;
   onNavigateAdminTab?: (tabId: AdminWorkflowTabId) => void;
+  onOpenLiveDashboard?: (codeOrId: string) => void;
   onViewInProjects: () => void;
   onViewInConstituency: (constituency: string) => void;
   onJumpToContracts: () => void;
@@ -41,6 +45,7 @@ export const AdminTenderBidsPanel: React.FC<AdminTenderBidsPanelProps> = ({
   onOpenReviewModal,
   onDeleteBid,
   onNavigateAdminTab,
+  onOpenLiveDashboard,
   onViewInProjects,
   onViewInConstituency,
   onJumpToContracts,
@@ -77,19 +82,20 @@ export const AdminTenderBidsPanel: React.FC<AdminTenderBidsPanelProps> = ({
   }, [bids]);
 
   const filtered = useMemo(() => {
-    const q = search.trim().toLowerCase();
+    const q = search.trim();
     return [...bids]
       .filter((b) => {
         if (statusFilter !== 'ALL' && b.status !== statusFilter) return false;
         if (!q) return true;
-        return (
-          b.id.toLowerCase().includes(q) ||
-          b.companyName.toLowerCase().includes(q) ||
-          b.tpin.toLowerCase().includes(q) ||
-          b.tenderTitle.toLowerCase().includes(q) ||
-          (b.tenderCode || '').toLowerCase().includes(q) ||
-          b.constituency.toLowerCase().includes(q)
-        );
+        return matchesRecordSearch(q, {
+          id: b.id,
+          trackingCode: getRecordTrackingCode(b.id, b.trackingCode),
+          extraIds: [b.tenderCode, b.tenderId, b.linkedProjectId],
+          tpin: b.tpin,
+          email: b.email,
+          phone: b.phone,
+          textFields: [b.companyName, b.tenderTitle, b.constituency, b.contactPerson],
+        });
       })
       .sort((a, b) => (b.submittedDate || '').localeCompare(a.submittedDate || ''));
   }, [bids, search, statusFilter]);
@@ -156,7 +162,7 @@ export const AdminTenderBidsPanel: React.FC<AdminTenderBidsPanelProps> = ({
               type="text"
               value={search}
               onChange={(e) => setSearch(e.target.value)}
-              placeholder="Search contractor name, Bid ID, ZRA TPIN, Tender Code..."
+              placeholder="Search contractor, Tracking Code (TRK-...), Bid ID, TPIN, Tender Code..."
               className="w-full pl-9 pr-3 py-2 border border-bo rounded-lg text-xs text-ink focus:outline-none focus:border-forest"
             />
           </div>
@@ -204,6 +210,18 @@ export const AdminTenderBidsPanel: React.FC<AdminTenderBidsPanelProps> = ({
                   <div className="space-y-1 min-w-0">
                     <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-mu">
                       <span className="font-mono font-bold text-ink">{bid.id}</span>
+                      <QrTrackingModalTrigger
+                        refId={bid.id}
+                        trackingCode={getRecordTrackingCode(bid.id, bid.trackingCode)}
+                        kindLabel="Tender Bid"
+                        title={`${bid.companyName} — ${bid.tenderTitle}`}
+                        constituency={bid.constituency}
+                        status={bid.status}
+                        stageLabel={stage}
+                        maskedIdentity={bid.tpin ? `TPIN ${bid.tpin}` : bid.contactPerson}
+                        submittedDate={bid.submittedDate}
+                        onOpenLiveDashboard={onOpenLiveDashboard}
+                      />
                       <span aria-hidden="true">·</span>
                       <span className="font-mono font-semibold text-indigo-700">
                         {bid.tenderCode || bid.tenderId}

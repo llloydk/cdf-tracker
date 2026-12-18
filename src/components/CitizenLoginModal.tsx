@@ -3,7 +3,7 @@ import { doc, getDoc } from 'firebase/firestore';
 import { db } from '../lib/firebase';
 import { CitizenAccount } from '../types';
 import { hashPassword } from '../utils';
-import { sendOtpEmail } from '../lib/emailService';
+import { sendOtpEmailDetailed } from '../lib/emailService';
 
 interface CitizenLoginModalProps {
   onClose: () => void;
@@ -63,16 +63,18 @@ export const CitizenLoginModal: React.FC<CitizenLoginModalProps> = ({
       } else {
         const otp = Math.floor(100000 + Math.random() * 900000).toString();
         setGeneratedOtp(otp);
-        const success = await sendOtpEmail({
+        const emailRes = await sendOtpEmailDetailed({
           toEmail: account.email,
           toName: account.name,
           otp,
           purpose: 'Citizen Login',
         });
-        if (success) {
-          setOtpNotice(`📧 A login verification code was sent to ${account.email}. Check your inbox or spam folder.`);
+        if (emailRes.ok) {
+          setOtpNotice(`📧 A login verification code was sent to ${account.email} (${emailRes.provider}). Check your inbox or spam folder.`);
         } else {
-          setOtpNotice(`🔑 Simulation OTP code for ${account.email}: ${otp}`);
+          setOtpNotice(
+            `🔑 Simulation OTP code for ${account.email}: ${otp} (${emailRes.error || 'email relay unavailable'})`
+          );
         }
         setStage('otp');
       }

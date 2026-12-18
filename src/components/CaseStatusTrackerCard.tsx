@@ -1,19 +1,37 @@
-import React, { useMemo, useState } from 'react';
-import { ArrowRight, CheckCircle2, Clock, FileCheck2, Landmark, Search, ShieldCheck, X } from 'lucide-react';
-import { Application, ContractorTenderApplication, ProjectRequest, Report } from '../types';
+import React, { useEffect, useMemo, useState } from 'react';
+import {
+  ArrowRight,
+  CheckCircle2,
+  Clock,
+  FileCheck2,
+  Landmark,
+  QrCode,
+  Search,
+  ShieldCheck,
+  X,
+  XCircle,
+} from 'lucide-react';
+import { Application, ContractorTenderApplication, Project, ProjectRequest, Report } from '../types';
 import {
   lookupCitizenSubmissions,
+  lookupCitizenSubmissionsMulti,
   RecentSubmissionRef,
+  resolveCitizenDecisionBadge,
   TrackedSubmissionKind,
   TrackedSubmissionResult,
 } from '../lib/statusTracker';
+import { QrVerificationPass } from './QrVerificationPass';
+import { SmartDocumentScanner, SmartScanResult } from './SmartDocumentScanner';
 
 interface CaseStatusTrackerCardProps {
   applications: Application[];
   requests: ProjectRequest[];
   reports: Report[];
   tenderBids?: ContractorTenderApplication[];
+  projects?: Project[];
   recentRefs: RecentSubmissionRef[];
+  externalTrackRef?: string | null;
+  onOpenLiveDashboard?: (refId: string) => void;
   title?: string;
   subtitle?: string;
 }
@@ -23,6 +41,7 @@ const KIND_LABEL: Record<TrackedSubmissionKind, string> = {
   request: 'Project Request',
   report: 'Whistleblower Report',
   tender: 'Contractor Tender Bid',
+  project: 'CDF Registry Project',
 };
 
 export const CaseStatusTrackerCard: React.FC<CaseStatusTrackerCardProps> = ({
@@ -30,45 +49,102 @@ export const CaseStatusTrackerCard: React.FC<CaseStatusTrackerCardProps> = ({
   requests,
   reports,
   tenderBids = [],
+  projects = [],
   recentRefs,
-  title = 'Track Application, Request, Tender Bid & Report Status',
-  subtitle = 'Check real-time CDFC progress across Empowerment Grants, Bursaries, Community Requests, Contractor Bids, and Reports using your Reference ID, NRC/TPIN, or Email. Identities stay masked.',
+  externalTrackRef,
+  onOpenLiveDashboard,
+  title = 'Track Application, Request, Tender Bid, Project & Report Status',
+  subtitle = 'Check real-time approval status (Approved, Rejected, or Under Review), system presence, and desk progression using your Tracking Code (TRK-...), Reference ID, QR Pass, NRC/TPIN, or Email.',
 }) => {
-  const [query, setQuery] = useState('');
-  const [submittedQuery, setSubmittedQuery] = useState('');
+  const [query, setQuery] = useState(externalTrackRef || '');
+  const [submittedQuery, setSubmittedQuery] = useState(externalTrackRef || '');
+  const [scanCandidateQueries, setScanCandidateQueries] = useState<string[] | null>(null);
+  const [lastScanInfo, setLastScanInfo] = useState<SmartScanResult | null>(null);
+  const [openQrById, setOpenQrById] = useState<Record<string, boolean>>({});
+
+  useEffect(() => {
+    if (externalTrackRef && externalTrackRef.trim()) {
+      setQuery(externalTrackRef.trim());
+      setSubmittedQuery(externalTrackRef.trim());
+      setScanCandidateQueries(null);
+      setLastScanInfo(null);
+    }
+  }, [externalTrackRef]);
 
   const sampleRefs = useMemo(() => {
     const items: Array<{ id: string; label: string }> = [];
     for (const r of recentRefs.slice(0, 3)) {
-      items.push({ id: r.id, label: `${r.id} · ${r.label}` });
+      items.push({ id: r.trackingCode || r.id, label: `${r.trackingCode || r.id} · ${r.label}` });
     }
     if (items.length === 0) {
-      if (applications[0]) items.push({ id: applications[0].id, label: `${applications[0].id} · ${applications[0].category}` });
-      if (requests[0]) items.push({ id: requests[0].id, label: `${requests[0].id} · Request` });
-      if (tenderBids[0]) items.push({ id: tenderBids[0].id, label: `${tenderBids[0].id} · Tender Bid` });
-      if (reports[0]) items.push({ id: reports[0].id, label: `${reports[0].id} · Report` });
+      if (applications[0]) items.push({ id: applications[0].trackingCode || applications[0].id, label: `${applications[0].id} · ${applications[0].category}` });
+      if (requests[0]) items.push({ id: requests[0].trackingCode || requests[0].id, label: `${requests[0].id} · Request` });
+      if (tenderBids[0]) items.push({ id: tenderBids[0].trackingCode || tenderBids[0].id, label: `${tenderBids[0].id} · Tender Bid` });
+      if (reports[0]) items.push({ id: reports[0].trackingCode || reports[0].id, label: `${reports[0].id} · Report` });
+      if (projects[0]) items.push({ id: projects[0].trackingCode || projects[0].id, label: `${projects[0].id} · Project` });
     }
     return items;
-  }, [recentRefs, applications, requests, reports, tenderBids]);
+  }, [recentRefs, applications, requests, reports, tenderBids, projects]);
 
   const results: TrackedSubmissionResult[] = useMemo(() => {
+    if (scanCandidateQueries && scanCandidateQueries.length > 0) {
+      return lookupCitizenSubmissionsMulti(scanCandidateQueries, {
+        applications,
+        requests,
+        reports,
+        tenderBids,
+        projects,
+      }).results;
+    }
     if (!submittedQuery.trim()) return [];
-    return lookupCitizenSubmissions(submittedQuery, { applications, requests, reports, tenderBids });
-  }, [submittedQuery, applications, requests, reports, tenderBids]);
+    return lookupCitizenSubmissions(submittedQuery, { applications, requests, reports, tenderBids, projects });
+  }, [submittedQuery, scanCandidateQueries, applications, requests, reports, tenderBids, projects]);
 
   const handleSearch = (e: React.FormEvent) => {
     e.preventDefault();
+    setScanCandidateQueries(null);
+    setLastScanInfo(null);
     setSubmittedQuery(query.trim());
   };
 
   const handleQuickLookup = (id: string) => {
+    setScanCandidateQueries(null);
+    setLastScanInfo(null);
     setQuery(id);
     setSubmittedQuery(id);
+  };
+
+  const handleSmartScanApplied = (scan: SmartScanResult) => {
+    const candidates = [
+      ...scan.trackingCodes,
+      ...scan.referenceIds,
+      scan.nrc,
+      scan.tpin,
+      scan.email,
+      scan.phone,
+      scan.fullName,
+      scan.suggestedQuery,
+    ].filter((v) => v && v.trim().length >= 3);
+
+    const multi = lookupCitizenSubmissionsMulti(candidates, {
+      applications,
+      requests,
+      reports,
+      tenderBids,
+      projects,
+    });
+    const displayQuery = multi.matchedQuery || scan.suggestedQuery || candidates[0] || '';
+    setLastScanInfo(scan);
+    setScanCandidateQueries(candidates.length > 0 ? candidates : null);
+    setQuery(displayQuery);
+    setSubmittedQuery(displayQuery);
   };
 
   const handleClear = () => {
     setQuery('');
     setSubmittedQuery('');
+    setScanCandidateQueries(null);
+    setLastScanInfo(null);
   };
 
   return (
@@ -82,19 +158,17 @@ export const CaseStatusTrackerCard: React.FC<CaseStatusTrackerCardProps> = ({
             <FileCheck2 className="w-4 h-4 text-forest shrink-0" />
             <span>{title}</span>
           </h3>
-          <p className="text-xs text-mu leading-relaxed">
-            {subtitle}
-          </p>
+          <p className="text-xs text-mu leading-relaxed">{subtitle}</p>
         </div>
         <div className="text-xs text-mu font-mono tabular-nums whitespace-nowrap">
-          {applications.length + requests.length + reports.length + tenderBids.length} indexed records
+          {applications.length + requests.length + reports.length + tenderBids.length + projects.length} indexed records
         </div>
       </div>
 
-      <form onSubmit={handleSearch} className="flex flex-col sm:flex-row gap-2.5">
+      <form onSubmit={handleSearch} className="flex flex-col sm:flex-row gap-2.5 no-print">
         <div className="relative flex-1">
           <label htmlFor="citizen-case-tracker-input" className="sr-only">
-            Reference ID, NRC or TPIN number, or Email
+            Tracking Code, Reference ID, NRC or TPIN number, or Email
           </label>
           <Search className="w-4 h-4 text-mu absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
           <input
@@ -102,7 +176,7 @@ export const CaseStatusTrackerCard: React.FC<CaseStatusTrackerCardProps> = ({
             type="text"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
-            placeholder="Enter Reference ID (APP-001, REQ-001, BID-001), NRC/TPIN, or Email"
+            placeholder="Enter Tracking Code (TRK-...), Reference ID (APP-001, REQ-001, P001), NRC/TPIN, or Email"
             className="w-full pl-9 pr-9 py-2.5 border border-bo rounded-lg text-xs text-ink bg-slate-50 focus:bg-white focus:outline-none focus:border-forest"
           />
           {query && (
@@ -116,17 +190,50 @@ export const CaseStatusTrackerCard: React.FC<CaseStatusTrackerCardProps> = ({
             </button>
           )}
         </div>
-        <button
-          type="submit"
-          className="px-4 py-2.5 rounded-lg bg-forest hover:bg-leaf text-white text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap shrink-0 inline-flex items-center justify-center gap-1.5"
-        >
-          <span>Check Case Status</span>
-          <ArrowRight className="w-3.5 h-3.5" />
-        </button>
+        <div className="flex flex-wrap items-center gap-2 shrink-0">
+          <SmartDocumentScanner
+            scanContext="tracking"
+            buttonLabel="Scan NRC / Doc / QR"
+            onApplyScan={handleSmartScanApplied}
+          />
+          <button
+            type="submit"
+            className="px-4 py-2.5 rounded-lg bg-forest hover:bg-leaf text-white text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap shrink-0 inline-flex items-center justify-center gap-1.5"
+          >
+            <span>Check Case Status</span>
+            <ArrowRight className="w-3.5 h-3.5" />
+          </button>
+        </div>
       </form>
 
+      {lastScanInfo && (
+        <div
+          data-testid="tracker-smart-scan-banner"
+          className="bg-emerald-50/70 border border-emerald-200 rounded-lg px-3.5 py-2 text-xs text-emerald-950 flex flex-wrap items-center justify-between gap-2"
+        >
+          <span>
+            <strong>Scanned {lastScanInfo.documentType}:</strong>{' '}
+            {[
+              lastScanInfo.trackingCodes[0] && `Code ${lastScanInfo.trackingCodes[0]}`,
+              lastScanInfo.nrc && `NRC ${lastScanInfo.nrc}`,
+              lastScanInfo.fullName && lastScanInfo.fullName,
+              lastScanInfo.referenceIds[0] && `Ref ${lastScanInfo.referenceIds[0]}`,
+            ]
+              .filter(Boolean)
+              .join(' · ') || lastScanInfo.suggestedQuery}
+          </span>
+          <button
+            type="button"
+            onClick={handleClear}
+            className="text-[11px] font-semibold text-emerald-900 hover:underline cursor-pointer"
+          >
+            Reset scan
+          </button>
+        </div>
+      )}
+
       {(recentRefs.length > 0 || sampleRefs.length > 0) && (
-        <div className="flex flex-wrap items-center gap-2 text-xs">
+        <div className="flex flex-wrap items-center gap-2 text-xs no-print">
           <span className="text-mu font-medium">
             {recentRefs.length > 0 ? 'Your saved references:' : 'Quick lookup:'}
           </span>
@@ -155,100 +262,178 @@ export const CaseStatusTrackerCard: React.FC<CaseStatusTrackerCardProps> = ({
             </div>
           ) : (
             <div className="divide-y divide-bo border border-bo rounded-lg bg-slate-50/40">
-              {results.map((item) => (
-                <div key={`${item.kind}-${item.id}`} className="p-4 space-y-3 bg-white first:rounded-t-lg last:rounded-b-lg">
-                  <div className="flex flex-wrap items-start justify-between gap-2">
-                    <div className="space-y-0.5 min-w-0">
-                      <div className="text-[11px] text-mu flex flex-wrap items-center gap-1.5">
-                        <span className="font-mono font-semibold text-forest">{item.id}</span>
-                        <span aria-hidden="true">·</span>
-                        <span>{KIND_LABEL[item.kind]}</span>
-                        <span aria-hidden="true">·</span>
-                        <span>{item.constituency}</span>
-                        <span aria-hidden="true">·</span>
-                        <span className="font-mono tabular-nums">{item.date}</span>
-                      </div>
-                      <h4 className="font-semibold text-sm text-ink truncate">{item.title}</h4>
-                    </div>
-                    <div className="text-right shrink-0">
-                      <span
-                        className={`text-xs font-semibold font-mono ${
-                          item.status.toLowerCase().includes('approved') || item.status.toLowerCase().includes('closed')
-                            ? 'text-emerald-700'
-                            : item.status.toLowerCase().includes('reject') || item.status.toLowerCase().includes('acc')
-                              ? 'text-red-700'
-                              : 'text-amber-700'
-                        }`}
-                      >
-                        {item.pipelineStage || item.status}
-                      </span>
-                      {item.amountLabel && (
-                        <div className="text-[11px] font-mono text-mu tabular-nums">{item.amountLabel}</div>
-                      )}
-                    </div>
-                  </div>
+              {results.map((item) => {
+                const decision = resolveCitizenDecisionBadge(item.status, item.pipelineStage);
+                const qrExpanded = Boolean(openQrById[item.id] ?? (results.length === 1 && externalTrackRef));
+                const bannerStyle =
+                  decision.category === 'Approved'
+                    ? 'bg-emerald-50 border-emerald-200 text-emerald-950'
+                    : decision.category === 'Rejected'
+                      ? 'bg-red-50 border-red-200 text-red-950'
+                      : 'bg-amber-50 border-amber-200 text-amber-950';
 
-                  {/* Systematic progress rail */}
-                  <div className={`grid gap-2 pt-1 ${item.steps.length > 3 ? 'grid-cols-2 sm:grid-cols-3' : 'grid-cols-3'}`}>
-                    {item.steps.map((step, idx) => (
-                      <div
-                        key={step.label}
-                        className={`px-3 py-2 rounded-lg border text-[11px] flex items-center gap-1.5 ${
-                          step.active
-                            ? 'bg-emerald-50 border-emerald-200 text-emerald-900 font-semibold'
-                            : step.completed
-                              ? 'bg-slate-50 border-bo text-ink font-medium'
-                              : 'bg-white border-bo text-mu'
-                        }`}
-                      >
-                        {step.completed ? (
-                          <CheckCircle2 className="w-3.5 h-3.5 text-emerald-700 shrink-0" />
+                return (
+                  <div key={`${item.kind}-${item.id}`} className="p-4 space-y-3 bg-white first:rounded-t-lg last:rounded-b-lg">
+                    {/* Prominent Live Decision Dashboard Banner */}
+                    <div
+                      data-testid={`live-decision-banner-${item.id}`}
+                      className={`border rounded-lg px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs ${bannerStyle}`}
+                    >
+                      <div className="flex items-center gap-2">
+                        {decision.category === 'Approved' ? (
+                          <CheckCircle2 className="w-4 h-4 text-emerald-700 shrink-0" />
+                        ) : decision.category === 'Rejected' ? (
+                          <XCircle className="w-4 h-4 text-red-700 shrink-0" />
                         ) : (
-                          <Clock className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                          <Clock className="w-4 h-4 text-amber-700 shrink-0" />
                         )}
-                        <span className="truncate font-mono tabular-nums">
-                          {idx + 1}. {step.label}
+                        <div>
+                          <strong className="font-mono uppercase tracking-wider">
+                            {decision.category}
+                          </strong>
+                          <span className="mx-1.5" aria-hidden="true">·</span>
+                          <span>{decision.headline}</span>
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setOpenQrById((prev) => ({
+                            ...prev,
+                            [item.id]: !qrExpanded,
+                          }))
+                        }
+                        className="px-2.5 py-1 rounded-md border border-current/25 bg-white/80 hover:bg-white text-[11px] font-semibold inline-flex items-center gap-1.5 cursor-pointer no-print"
+                      >
+                        <QrCode className="w-3.5 h-3.5 shrink-0" />
+                        <span>{qrExpanded ? 'Hide QR Pass' : 'Show / Print QR Pass'}</span>
+                      </button>
+                    </div>
+
+                    {item.adminDecisionNote && (
+                      <div className="bg-slate-50 border border-bo rounded-lg px-3 py-2 text-xs text-ink">
+                        <span className="font-semibold">Official Decision Note: </span>
+                        <span>{item.adminDecisionNote}</span>
+                        {item.decisionEmailStatus && (
+                          <span className="text-mu font-mono text-[11px] ml-2">
+                            · Email: {item.decisionEmailStatus}
+                          </span>
+                        )}
+                      </div>
+                    )}
+
+                    <div className="flex flex-wrap items-start justify-between gap-2">
+                      <div className="space-y-0.5 min-w-0">
+                        <div className="text-[11px] text-mu flex flex-wrap items-center gap-1.5">
+                          <span className="font-mono font-bold text-forest bg-emerald-50 border border-emerald-200 px-1.5 py-0.5 rounded">
+                            {item.trackingCode}
+                          </span>
+                          <span className="font-mono font-semibold text-ink">{item.id}</span>
+                          <span aria-hidden="true">·</span>
+                          <span>{KIND_LABEL[item.kind]}</span>
+                          <span aria-hidden="true">·</span>
+                          <span>{item.constituency}</span>
+                          <span aria-hidden="true">·</span>
+                          <span className="font-mono tabular-nums">{item.date}</span>
+                        </div>
+                        <h4 className="font-semibold text-sm text-ink truncate">{item.title}</h4>
+                      </div>
+                      <div className="text-right shrink-0">
+                        <span
+                          className={`text-xs font-semibold font-mono ${
+                            decision.category === 'Approved'
+                              ? 'text-emerald-700'
+                              : decision.category === 'Rejected'
+                                ? 'text-red-700'
+                                : 'text-amber-700'
+                          }`}
+                        >
+                          {item.pipelineStage || item.status}
+                        </span>
+                        {item.amountLabel && (
+                          <div className="text-[11px] font-mono text-mu tabular-nums">{item.amountLabel}</div>
+                        )}
+                      </div>
+                    </div>
+
+                    {/* Systematic progress rail */}
+                    <div className={`grid gap-2 pt-1 ${item.steps.length > 3 ? 'grid-cols-2 sm:grid-cols-3' : 'grid-cols-3'}`}>
+                      {item.steps.map((step, idx) => (
+                        <div
+                          key={step.label}
+                          className={`px-3 py-2 rounded-lg border text-[11px] flex items-center gap-1.5 ${
+                            step.active
+                              ? 'bg-emerald-50 border-emerald-200 text-emerald-900 font-semibold'
+                              : step.completed
+                                ? 'bg-slate-50 border-bo text-ink font-medium'
+                                : 'bg-white border-bo text-mu'
+                          }`}
+                        >
+                          {step.completed ? (
+                            <CheckCircle2 className="w-3.5 h-3.5 text-emerald-700 shrink-0" />
+                          ) : (
+                            <Clock className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                          )}
+                          <span className="truncate font-mono tabular-nums">
+                            {idx + 1}. {step.label}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+
+                    {item.route && !item.route.isRejected && (
+                      <div className="border border-bo rounded-lg px-3 py-2 bg-slate-50/60 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-[11px]">
+                        <div className="flex flex-wrap items-center gap-1.5 text-slate-700">
+                          <Landmark className="w-3.5 h-3.5 text-forest shrink-0" />
+                          <span className="font-semibold text-ink">{item.route.fundReleaseInfo.cdfAccountType}</span>
+                          <span className="text-mu">·</span>
+                          <span>{item.route.fundReleaseInfo.disbursementChannel}</span>
+                        </div>
+                        <span
+                          className={`font-semibold text-[10px] px-2 py-0.5 rounded border whitespace-nowrap shrink-0 self-start sm:self-center ${
+                            item.route.isFundingLanded
+                              ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                              : 'bg-amber-50 border-amber-200 text-amber-800'
+                          }`}
+                        >
+                          {item.route.fundingStatusLabel}
                         </span>
                       </div>
-                    ))}
-                  </div>
+                    )}
 
-                  {item.route && !item.route.isRejected && (
-                    <div className="border border-bo rounded-lg px-3 py-2 bg-slate-50/60 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-[11px]">
-                      <div className="flex flex-wrap items-center gap-1.5 text-slate-700">
-                        <Landmark className="w-3.5 h-3.5 text-forest shrink-0" />
-                        <span className="font-semibold text-ink">{item.route.fundReleaseInfo.cdfAccountType}</span>
-                        <span className="text-mu">·</span>
-                        <span>{item.route.fundReleaseInfo.disbursementChannel}</span>
-                      </div>
-                      <span
-                        className={`font-semibold text-[10px] px-2 py-0.5 rounded border whitespace-nowrap shrink-0 self-start sm:self-center ${
-                          item.route.isFundingLanded
-                            ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
-                            : 'bg-amber-50 border-amber-200 text-amber-800'
-                        }`}
-                      >
-                        {item.route.fundingStatusLabel}
-                      </span>
-                    </div>
-                  )}
-
-                  <div className="bg-slate-50 border border-bo rounded-lg px-3 py-2 text-[11px] flex flex-wrap items-center justify-between gap-2">
-                    <div className="space-y-0.5 min-w-0">
-                      <div className="inline-flex items-center gap-1.5 font-medium text-ink">
-                        <ShieldCheck className="w-3.5 h-3.5 text-forest shrink-0" />
-                        <span>{item.nextGuidance}</span>
-                      </div>
-                      {item.route && !item.route.isRejected && item.route.nextStage && item.route.nextTab && (
-                        <div className="text-[10px] text-forest font-semibold pl-5">
-                          Current Desk: {item.route.currentTab.label} → Next Stage: {item.route.nextStage} ({item.route.nextTab.label} Admins notified)
+                    <div className="bg-slate-50 border border-bo rounded-lg px-3 py-2 text-[11px] flex flex-wrap items-center justify-between gap-2">
+                      <div className="space-y-0.5 min-w-0">
+                        <div className="inline-flex items-center gap-1.5 font-medium text-ink">
+                          <ShieldCheck className="w-3.5 h-3.5 text-forest shrink-0" />
+                          <span>{item.nextGuidance}</span>
                         </div>
-                      )}
+                        {item.route && !item.route.isRejected && item.route.nextStage && item.route.nextTab && (
+                          <div className="text-[10px] text-forest font-semibold pl-5">
+                            Current Desk: {item.route.currentTab.label} → Next Stage: {item.route.nextStage} ({item.route.nextTab.label} Admins notified)
+                          </div>
+                        )}
+                      </div>
+                      <span className="font-mono text-slate-600 shrink-0">{item.maskedIdentity}</span>
                     </div>
-                    <span className="font-mono text-slate-600 shrink-0">{item.maskedIdentity}</span>
+
+                    {qrExpanded && (
+                      <QrVerificationPass
+                        refId={item.id}
+                        trackingCode={item.trackingCode}
+                        kindLabel={KIND_LABEL[item.kind]}
+                        title={item.title}
+                        constituency={item.constituency}
+                        status={item.status}
+                        stageLabel={item.pipelineStage || item.status}
+                        maskedIdentity={item.maskedIdentity}
+                        submittedDate={item.date}
+                        onOpenLiveDashboard={onOpenLiveDashboard}
+                        compact
+                      />
+                    )}
                   </div>
-                </div>
-              ))}
+                );
+              })}
             </div>
           )}
         </div>
@@ -256,4 +441,3 @@ export const CaseStatusTrackerCard: React.FC<CaseStatusTrackerCardProps> = ({
     </section>
   );
 };
-

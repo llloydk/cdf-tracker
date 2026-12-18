@@ -16,7 +16,7 @@ import {
   SupportPipelineStage,
 } from '../types';
 import { ConstituencyInfo } from '../constituencies';
-import { calculateProjectMetrics, normalizeConstituencyKey } from './cdfCalculations';
+import { calculateProjectMetrics, normalizeConstituencyKey, resolveCanonicalConstituencyName } from './cdfCalculations';
 import { filterOutDeleted, toDeletedIdSet } from './deletedRecords';
 import { inferDistrictForConstituency } from './icdfmisData';
 import { ComputedSupportTrackerMetrics, parseTermMonths } from './icdfmisTrackingEngine';
@@ -167,6 +167,8 @@ export function deriveProjectFromRequest(
   const matchedConst = constituencies.find(
     (c) => normalizeConstituencyKey(c.name) === normalizeConstituencyKey(req.constituency)
   );
+  const resolvedConstName =
+    matchedConst?.name || resolveCanonicalConstituencyName(req.constituency, constituencies) || req.constituency;
   const province = existingProject?.province || matchedConst?.province || 'Lusaka';
   const mp = existingProject?.mp || matchedConst?.mp || 'Area MP';
   const parsedCost = parseMoneyAmount(req.cost);
@@ -177,14 +179,14 @@ export function deriveProjectFromRequest(
     existingProject && (existingProject.spent > 0 || (existingProject.dailyLogs && existingProject.dailyLogs.length > 0))
       ? existingProject.spent
       : initialReleaseSpent;
-  const center = resolveConstituencyCenter(req.constituency);
+  const center = resolveConstituencyCenter(resolvedConstName);
   const id = existingProject?.id || req.linkedProjectId || buildPromotedProjectId(req.id);
 
   const draft: Project = {
     ...(existingProject || {}),
     id,
     name: existingProject?.name || req.name,
-    constituency: matchedConst?.name || req.constituency,
+    constituency: resolvedConstName,
     province,
     sector: existingProject?.sector || normalizeProjectSector(req.sector),
     budget,
@@ -232,8 +234,15 @@ export function mergePromotedRequestProjects(
     );
 
     if (existingIdx >= 0) {
-      if (!result[existingIdx].sourceRequestId) {
-        result[existingIdx] = { ...result[existingIdx], sourceRequestId: req.id };
+      const resolvedConst =
+        resolveCanonicalConstituencyName(result[existingIdx].constituency || req.constituency, constituencies) ||
+        result[existingIdx].constituency;
+      if (!result[existingIdx].sourceRequestId || result[existingIdx].constituency !== resolvedConst) {
+        result[existingIdx] = {
+          ...result[existingIdx],
+          ...(result[existingIdx].sourceRequestId ? {} : { sourceRequestId: req.id }),
+          constituency: resolvedConst,
+        };
       }
       continue;
     }

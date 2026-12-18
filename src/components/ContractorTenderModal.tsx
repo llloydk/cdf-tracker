@@ -3,6 +3,7 @@ import { Building2, CheckCircle2, FileCheck2, Hammer, X } from 'lucide-react';
 import { Announcement, ContractorTenderApplication } from '../types';
 import { TENDER_PIPELINE_STAGES } from '../lib/tenderPipeline';
 import { CitizenSubmissionNextStageCard } from './CitizenSubmissionNextStageCard';
+import { SmartDocumentScanner, SmartScanResult } from './SmartDocumentScanner';
 import { zmw } from '../utils';
 
 export interface ContractorBidDraft {
@@ -38,6 +39,7 @@ interface ContractorTenderModalProps {
   constituencyOptions: string[];
   onClose: () => void;
   onSubmitBid: (draft: ContractorBidDraft) => Promise<{ ok: boolean; bidId?: string; message: string }>;
+  onOpenLiveDashboard?: (refId: string) => void;
 }
 
 const NCC_GRADES: ContractorTenderApplication['nccGrade'][] = [
@@ -54,6 +56,7 @@ export const ContractorTenderModal: React.FC<ContractorTenderModalProps> = ({
   constituencyOptions,
   onClose,
   onSubmitBid,
+  onOpenLiveDashboard,
 }) => {
   const [companyName, setCompanyName] = useState('');
   const [contactPerson, setContactPerson] = useState('');
@@ -206,6 +209,10 @@ export const ContractorTenderModal: React.FC<ContractorTenderModalProps> = ({
               title={`${companyName} — ${tender.title}`}
               constituency={tender.constituency || constituency}
               stage={TENDER_PIPELINE_STAGES[0]}
+              onOpenLiveDashboard={(refId) => {
+                onOpenLiveDashboard?.(refId);
+                onClose();
+              }}
             />
             <div className="flex justify-end">
               <button
@@ -219,6 +226,26 @@ export const ContractorTenderModal: React.FC<ContractorTenderModalProps> = ({
           </div>
         ) : (
           <form onSubmit={handleSubmit} className="p-5 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-2 bg-slate-50 border border-bo rounded-xl px-3.5 py-2.5">
+              <div className="text-[11px] text-mu">
+                <strong className="text-ink">Fast Bid Auto-Fill:</strong> Scan a ZRA Tax Clearance, PACRA certificate, or NCC card to populate contractor fields.
+              </div>
+              <SmartDocumentScanner
+                scanContext="tender"
+                buttonLabel="Scan TPIN / PACRA Doc"
+                compact
+                onApplyScan={(scan: SmartScanResult) => {
+                  if (scan.institutionOrBusiness) setCompanyName(scan.institutionOrBusiness);
+                  if (scan.fullName) setContactPerson(scan.fullName);
+                  if (scan.phone) setPhone(scan.phone);
+                  if (scan.email) setEmail(scan.email);
+                  if (scan.tpin) setTpin(scan.tpin);
+                  if (scan.receiptOrVoucherNo) setZraTaxClearanceRef(scan.receiptOrVoucherNo);
+                  if (scan.amountZmw > 0) setBidAmount(String(scan.amountZmw));
+                }}
+              />
+            </div>
+
             {tender.tenderRequirements && (
               <div className="bg-indigo-50/70 border border-indigo-200 rounded-xl px-3.5 py-2.5 text-xs text-indigo-950 flex items-start gap-2">
                 <FileCheck2 className="w-4 h-4 text-indigo-700 shrink-0 mt-0.5" />

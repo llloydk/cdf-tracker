@@ -20,6 +20,9 @@ import { ConstituencyInfo } from '../constituencies';
 import { ICDFMIS_CDF_PURPOSES, inferDistrictForConstituency } from '../lib/icdfmisData';
 import { exportIcdfmisCsv } from '../lib/icdfmisEngine';
 import type { ReviewableIcdfmisModuleRecord } from './IcdfmisRecordReviewModal';
+import { QrTrackingModalTrigger } from './QrTrackingModalTrigger';
+import { getRecordTrackingCode } from '../lib/statusTracker';
+import { matchesRecordSearch } from '../lib/trackingCode';
 
 function downloadCsv(filename: string, csvText: string) {
   const blob = new Blob([csvText], { type: 'text/csv;charset=utf-8;' });
@@ -54,6 +57,7 @@ interface RequisitionsSuppliersProps {
     preferredKind?: 'Application' | 'Request' | 'Tender'
   ) => void;
   onReviewModuleRecord?: (record: ReviewableIcdfmisModuleRecord) => void;
+  onOpenLiveDashboard?: (codeOrId: string) => void;
 }
 
 export const IcdfmisRequisitionsSuppliersPanel: React.FC<RequisitionsSuppliersProps> = ({
@@ -70,6 +74,7 @@ export const IcdfmisRequisitionsSuppliersPanel: React.FC<RequisitionsSuppliersPr
   onOpenCashbook,
   onReviewLinkedItem,
   onReviewModuleRecord,
+  onOpenLiveDashboard,
 }) => {
   const [viewMode, setViewMode] = useState<'requisitions' | 'suppliers'>('requisitions');
   const [streamFilter, setStreamFilter] = useState('ALL');
@@ -96,20 +101,33 @@ export const IcdfmisRequisitionsSuppliersPanel: React.FC<RequisitionsSuppliersPr
   const [savingSup, setSavingSup] = useState(false);
 
   const filteredRequisitions = useMemo(() => {
-    const q = search.trim().toLowerCase();
+    const q = search.trim();
     return requisitions.filter((r) => {
       if (streamFilter !== 'ALL' && r.stream !== streamFilter) return false;
-      if (q && !`${r.reqNo} ${r.title} ${r.supplierName} ${r.constituency} ${r.accountType}`.toLowerCase().includes(q)) {
-        return false;
+      if (q) {
+        const linkedRef = r.id.match(/^REQ-(SEP|PRJ|TND)-(.+)$/)?.[2] || r.id;
+        return matchesRecordSearch(q, {
+          id: linkedRef,
+          trackingCode: getRecordTrackingCode(linkedRef),
+          extraIds: [r.id, r.reqNo],
+          textFields: [r.title, r.supplierName, r.constituency, r.accountType, r.purpose],
+        });
       }
       return true;
     });
   }, [requisitions, streamFilter, search]);
 
   const filteredSuppliers = useMemo(() => {
-    const q = search.trim().toLowerCase();
+    const q = search.trim();
     return suppliers.filter((s) => {
-      if (q && !`${s.name} ${s.tpin} ${s.constituency} ${s.category}`.toLowerCase().includes(q)) return false;
+      if (q) {
+        return matchesRecordSearch(q, {
+          id: s.id,
+          trackingCode: getRecordTrackingCode(s.id),
+          tpin: s.tpin,
+          textFields: [s.name, s.constituency, s.category, s.bankOrMobile],
+        });
+      }
       return true;
     });
   }, [suppliers, search]);
@@ -309,8 +327,25 @@ export const IcdfmisRequisitionsSuppliersPanel: React.FC<RequisitionsSuppliersPr
                     <tr key={r.id} className="hover:bg-slate-50/70">
                       <td className="p-2.5">
                         <div className="font-bold text-ink">{r.title}</div>
-                        <div className="text-[11px] text-mu">
-                          <span className="font-mono">{r.reqNo}</span> · {r.constituency} · {r.date}
+                        <div className="text-[11px] text-mu flex flex-wrap items-center gap-1.5 mt-0.5">
+                          <span className="font-mono">{r.reqNo}</span>
+                          <span>· {r.constituency} · {r.date}</span>
+                          {(() => {
+                            const linkedRef = r.id.match(/^REQ-(SEP|PRJ|TND)-(.+)$/)?.[2] || r.id;
+                            return (
+                              <QrTrackingModalTrigger
+                                refId={linkedRef}
+                                trackingCode={getRecordTrackingCode(linkedRef)}
+                                kindLabel={r.stream}
+                                title={r.title}
+                                constituency={r.constituency}
+                                status={r.status}
+                                stageLabel={r.status}
+                                submittedDate={r.date}
+                                onOpenLiveDashboard={onOpenLiveDashboard}
+                              />
+                            );
+                          })()}
                         </div>
                       </td>
                       <td className="p-2.5">
@@ -698,6 +733,7 @@ interface BursarySchedulesProps {
   ) => void;
   onReviewModuleRecord?: (record: ReviewableIcdfmisModuleRecord) => void;
   onOpenCashbook?: (targetVoucherId?: string) => void;
+  onOpenLiveDashboard?: (codeOrId: string) => void;
 }
 
 export const IcdfmisBursarySchedulesPanel: React.FC<BursarySchedulesProps> = ({
@@ -710,6 +746,7 @@ export const IcdfmisBursarySchedulesPanel: React.FC<BursarySchedulesProps> = ({
   onReviewLinkedItem,
   onReviewModuleRecord,
   onOpenCashbook,
+  onOpenLiveDashboard,
 }) => {
   const [streamFilter, setStreamFilter] = useState('ALL');
   const [search, setSearch] = useState('');
@@ -726,11 +763,18 @@ export const IcdfmisBursarySchedulesPanel: React.FC<BursarySchedulesProps> = ({
   const [saving, setSaving] = useState(false);
 
   const filtered = useMemo(() => {
-    const q = search.trim().toLowerCase();
+    const q = search.trim();
     return schedules.filter((s) => {
       if (streamFilter !== 'ALL' && s.stream !== streamFilter) return false;
-      if (q && !`${s.learnerName} ${s.institution} ${s.constituency} ${s.nrcOrStudentId}`.toLowerCase().includes(q)) {
-        return false;
+      if (q) {
+        const linkedAppId = s.id.startsWith('BUR-APP-') ? s.id.replace(/^BUR-/, '') : s.id;
+        return matchesRecordSearch(q, {
+          id: linkedAppId,
+          trackingCode: getRecordTrackingCode(linkedAppId),
+          extraIds: [s.id],
+          nrc: s.nrcOrStudentId,
+          textFields: [s.learnerName, s.institution, s.constituency, s.wardName, s.academicTerm],
+        });
       }
       return true;
     });
@@ -866,8 +910,24 @@ export const IcdfmisBursarySchedulesPanel: React.FC<BursarySchedulesProps> = ({
                   <tr key={s.id} className="hover:bg-slate-50/70">
                     <td className="p-2.5">
                       <div className="font-bold text-ink">{s.learnerName}</div>
-                      <div className="text-[11px] text-mu">
-                        {s.stream} · <span className="font-mono">{s.nrcOrStudentId}</span>
+                      <div className="text-[11px] text-mu flex flex-wrap items-center gap-1.5 mt-0.5">
+                        <span>{s.stream} · <span className="font-mono">{s.nrcOrStudentId}</span></span>
+                        {(() => {
+                          const linkedAppId = s.id.startsWith('BUR-APP-') ? s.id.replace(/^BUR-/, '') : s.id;
+                          return (
+                            <QrTrackingModalTrigger
+                              refId={linkedAppId}
+                              trackingCode={getRecordTrackingCode(linkedAppId)}
+                              kindLabel="Bursary Schedule"
+                              title={`${s.learnerName} — ${s.institution}`}
+                              constituency={s.constituency}
+                              status={s.status}
+                              stageLabel={s.status}
+                              submittedDate={s.academicTerm}
+                              onOpenLiveDashboard={onOpenLiveDashboard}
+                            />
+                          );
+                        })()}
                       </div>
                     </td>
                     <td className="p-2.5">
@@ -1132,6 +1192,7 @@ interface ProcessWorkflowProps {
     preferredKind?: 'Application' | 'Request' | 'Tender'
   ) => void;
   onReviewModuleRecord?: (record: ReviewableIcdfmisModuleRecord) => void;
+  onOpenLiveDashboard?: (codeOrId: string) => void;
 }
 
 const PROCESS_TIERS: IcdfmisProcessWorkflowRecord['currentTier'][] = [
@@ -1151,6 +1212,7 @@ export const IcdfmisProcessWorkflowPanel: React.FC<ProcessWorkflowProps> = ({
   onDeleteWorkflow,
   onReviewLinkedItem,
   onReviewModuleRecord,
+  onOpenLiveDashboard,
 }) => {
   const [tierFilter, setTierFilter] = useState('ALL');
   const [streamFilter, setStreamFilter] = useState('ALL');
@@ -1174,12 +1236,17 @@ export const IcdfmisProcessWorkflowPanel: React.FC<ProcessWorkflowProps> = ({
   }, [workflows]);
 
   const filtered = useMemo(() => {
-    const q = search.trim().toLowerCase();
+    const q = search.trim();
     return workflows.filter((w) => {
       if (tierFilter !== 'ALL' && w.currentTier !== tierFilter) return false;
       if (streamFilter !== 'ALL' && w.stream !== streamFilter) return false;
-      if (q && !`${w.referenceId} ${w.title} ${w.constituency} ${w.district} ${w.dataEntryOfficer}`.toLowerCase().includes(q)) {
-        return false;
+      if (q) {
+        return matchesRecordSearch(q, {
+          id: w.referenceId || w.id,
+          trackingCode: getRecordTrackingCode(w.referenceId || w.id),
+          extraIds: [w.id, w.referenceId],
+          textFields: [w.title, w.constituency, w.district, w.dataEntryOfficer, w.wardName],
+        });
       }
       return true;
     });
@@ -1303,8 +1370,20 @@ export const IcdfmisProcessWorkflowPanel: React.FC<ProcessWorkflowProps> = ({
                   <tr key={w.id} className="hover:bg-slate-50/70">
                     <td className="p-2.5">
                       <div className="font-bold text-ink">{w.title}</div>
-                      <div className="text-[11px] text-mu">
-                        <span className="font-mono">{w.referenceId}</span> · {w.stream}
+                      <div className="text-[11px] text-mu flex flex-wrap items-center gap-1.5 mt-0.5">
+                        <span className="font-mono">{w.referenceId}</span>
+                        <span>· {w.stream}</span>
+                        <QrTrackingModalTrigger
+                          refId={w.referenceId || w.id}
+                          trackingCode={getRecordTrackingCode(w.referenceId || w.id)}
+                          kindLabel={w.stream}
+                          title={w.title}
+                          constituency={w.constituency}
+                          status={w.currentTier}
+                          stageLabel={`${w.currentTier} (${w.progressPct}%)`}
+                          submittedDate={w.lastActionDate}
+                          onOpenLiveDashboard={onOpenLiveDashboard}
+                        />
                       </div>
                     </td>
                     <td className="p-2.5">

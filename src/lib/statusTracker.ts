@@ -1,9 +1,11 @@
 import {
   Application,
   ContractorTenderApplication,
+  Project,
   ProjectRequest,
   Report,
 } from '../types';
+import { calculateProjectMetrics } from './cdfCalculations';
 import {
   PROJECT_PIPELINE_STAGES,
   resolveApplicationStage,
@@ -12,12 +14,24 @@ import {
 } from './systematicPipeline';
 import { resolveTenderStage, TENDER_PIPELINE_STAGES } from './tenderPipeline';
 import { getStageRouteDescriptor, StageRouteDescriptor } from './stageWorkflowRouting';
+import {
+  generateTrackingCode,
+  getRecordTrackingCode,
+  matchesRecordSearch,
+  normalizeTrackingSearchQuery,
+} from './trackingCode';
 
-export type TrackedSubmissionKind = 'application' | 'request' | 'report' | 'tender';
+export { generateTrackingCode, getRecordTrackingCode };
+
+export type TrackedSubmissionKind = 'application' | 'request' | 'report' | 'tender' | 'project';
+
+export const PUBLIC_DASHBOARD_QR_BASE_URL =
+  'http://zambia-cdf-tracker-system.netlify.app/dashboard';
 
 export interface TrackedSubmissionResult {
   kind: TrackedSubmissionKind;
   id: string;
+  trackingCode: string;
   title: string;
   constituency: string;
   status: string;
@@ -28,11 +42,14 @@ export interface TrackedSubmissionResult {
   maskedIdentity: string;
   steps: Array<{ label: string; completed: boolean; active: boolean }>;
   nextGuidance: string;
+  adminDecisionNote?: string;
+  decisionEmailStatus?: string;
   route?: StageRouteDescriptor;
 }
 
 export interface RecentSubmissionRef {
   id: string;
+  trackingCode?: string;
   kind: TrackedSubmissionKind;
   label: string;
   constituency: string;
@@ -40,6 +57,9 @@ export interface RecentSubmissionRef {
 }
 
 export const RECENT_REFS_STORAGE_KEY = 'cdf_recent_submission_refs_v1';
+
+const _TRACKING_CODE_REEXPORT_CHECK = true;
+void _TRACKING_CODE_REEXPORT_CHECK;
 
 export function maskNrc(raw?: string): string {
   const clean = (raw || '').trim();
@@ -67,6 +87,21 @@ export function getSubmissionTimelineSteps(
   pipelineStage?: string
 ): Array<{ label: string; completed: boolean; active: boolean }> {
   const s = (status || '').toLowerCase();
+  if (kind === 'project') {
+    const isComplete = s === 'complete';
+    const isOngoing = s === 'ongoing';
+    const isStalled = s === 'stalled';
+    return [
+      { label: 'Registry Charter', completed: true, active: s === 'planned' },
+      { label: 'Procurement & Mobilization', completed: isOngoing || isStalled || isComplete, active: isOngoing || isStalled },
+      {
+        label: isStalled ? 'Stalled · Audit Flagged' : isComplete ? 'Completed & Handed Over' : 'Delivery & Handover',
+        completed: isComplete || isStalled,
+        active: isComplete || isStalled,
+      },
+    ];
+  }
+
   if (kind === 'report') {
     const isUnderReview = s.includes('review');
     const isEscalatedOrClosed = s.includes('acc') || s.includes('closed');
@@ -145,9 +180,16 @@ function getNextGuidance(
   route?: StageRouteDescriptor
 ): string {
   const s = (status || '').toLowerCase();
+  if (kind === 'project') {
+    if (s === 'complete') return 'Project verified complete in the public registry & constituency ledger.';
+    if (s === 'stalled') return 'Project marked Stalled — flagged for constituency oversight & corrective action.';
+    if (s === 'ongoing') return 'Active works underway. Inspect daily logs, milestone photos, and IPC disbursements.';
+    return 'Planned project registered in constituency allocation schedule awaiting mobilization.';
+  }
+
   if (kind === 'report') {
     if (s.includes('acc')) return 'Case has been escalated to the Anti-Corruption Commission (ACC) for investigation.';
-    if (s.includes('closed')) return 'Investigation closed. Keep your reference ID if further evidence arises.';
+    if (s.includes('closed')) return 'Investigation closed. Keep your tracking code if further evidence arises.';
     if (s.includes('review')) return 'Audit officers are reviewing uploaded evidence and project ledger entries.';
     return 'Report logged securely. Whistleblower identity remains confidential.';
   }
@@ -170,7 +212,7 @@ function getNextGuidance(
     return 'Not approved in the current tranche. Review eligibility criteria and resubmit in the next cycle.';
   }
 
-  return 'Submission queued. Check back using your Reference ID or NRC.';
+  return 'Submission queued. Check back using your Tracking Code, Reference ID, or NRC.';
 }
 
 export function lookupCitizenSubmissions(
@@ -180,26 +222,35 @@ export function lookupCitizenSubmissions(
     requests: ProjectRequest[];
     reports: Report[];
     tenderBids?: ContractorTenderApplication[];
+    projects?: Project[];
   }
 ): TrackedSubmissionResult[] {
-  const q = rawQuery.trim().toLowerCase();
+  const normalizedQuery = normalizeTrackingSearchQuery(rawQuery);
+  const q = normalizedQuery.trim().toLowerCase();
   if (!q || q.length < 3) return [];
 
   const results: TrackedSubmissionResult[] = [];
+  const seen = new Set<string>();
 
   for (const app of stores.applications) {
-    const matches =
-      app.id.toLowerCase() === q ||
-      app.id.toLowerCase().includes(q) ||
-      (app.email || '').trim().toLowerCase() === q ||
-      (app.nrc || '').trim().toLowerCase() === q;
+    const trackingCode = getRecordTrackingCode(app.id, app.trackingCode);
+    const matches = matchesRecordSearch(normalizedQuery, {
+      id: app.id,
+      trackingCode,
+      nrc: app.nrc,
+      phone: app.contact,
+      email: app.email,
+      textFields: [app.applicantName, app.businessName, app.institution],
+    });
 
-    if (matches) {
+    if (matches && !seen.has(`application:${app.id}`)) {
+      seen.add(`application:${app.id}`);
       const stage = resolveApplicationStage(app);
       const route = getStageRouteDescriptor('application', stage, app.category);
       results.push({
         kind: 'application',
         id: app.id,
+        trackingCode,
         title: `${app.category} — ${app.businessName || app.institution || app.farmingType || app.purpose || 'CDF Support'}`.slice(0, 90),
         constituency: app.constituency,
         status: app.status,
@@ -209,23 +260,32 @@ export function lookupCitizenSubmissions(
         maskedIdentity: `NRC ${maskNrc(app.nrc)} · ${maskContact(app.email || app.contact)}`,
         steps: getSubmissionTimelineSteps('application', app.status, stage),
         nextGuidance: getNextGuidance('application', app.status, stage, undefined, route),
+        adminDecisionNote: app.adminDecisionNote,
+        decisionEmailStatus: app.decisionEmailStatus,
         route,
       });
     }
   }
 
   for (const req of stores.requests) {
-    const matches =
-      req.id.toLowerCase() === q ||
-      req.id.toLowerCase().includes(q) ||
-      (req.submitterEmail || '').trim().toLowerCase() === q;
+    const trackingCode = getRecordTrackingCode(req.id, req.trackingCode);
+    const matches = matchesRecordSearch(normalizedQuery, {
+      id: req.id,
+      trackingCode,
+      extraIds: [req.linkedProjectId],
+      phone: req.submitterContact,
+      email: req.submitterEmail,
+      textFields: [req.name, req.submitterName],
+    });
 
-    if (matches) {
+    if (matches && !seen.has(`request:${req.id}`)) {
+      seen.add(`request:${req.id}`);
       const stage = resolveRequestStage(req);
       const route = getStageRouteDescriptor('request', stage);
       results.push({
         kind: 'request',
         id: req.id,
+        trackingCode,
         title: req.name,
         constituency: req.constituency,
         status: req.status,
@@ -236,21 +296,29 @@ export function lookupCitizenSubmissions(
         maskedIdentity: `${req.submitterName || 'Citizen'} · ${maskContact(req.submitterEmail || req.submitterContact)}`,
         steps: getSubmissionTimelineSteps('request', req.status, stage),
         nextGuidance: getNextGuidance('request', req.status, stage, req.linkedProjectId, route),
+        adminDecisionNote: req.adminDecisionNote,
+        decisionEmailStatus: req.decisionEmailStatus,
         route,
       });
     }
   }
 
   for (const rep of stores.reports) {
-    const matches =
-      rep.id.toLowerCase() === q ||
-      rep.id.toLowerCase().includes(q) ||
-      (rep.email || '').trim().toLowerCase() === q;
+    const trackingCode = getRecordTrackingCode(rep.id, rep.trackingCode);
+    const matches = matchesRecordSearch(normalizedQuery, {
+      id: rep.id,
+      trackingCode,
+      phone: rep.contact,
+      email: rep.email,
+      textFields: [rep.proj, rep.type],
+    });
 
-    if (matches) {
+    if (matches && !seen.has(`report:${rep.id}`)) {
+      seen.add(`report:${rep.id}`);
       results.push({
         kind: 'report',
         id: rep.id,
+        trackingCode,
         title: `${rep.type} (${rep.proj || 'General'})`,
         constituency: rep.constituency,
         status: rep.status,
@@ -264,21 +332,25 @@ export function lookupCitizenSubmissions(
   }
 
   for (const bid of stores.tenderBids || []) {
-    const matches =
-      bid.id.toLowerCase() === q ||
-      bid.id.toLowerCase().includes(q) ||
-      (bid.tenderCode || '').trim().toLowerCase() === q ||
-      (bid.tpin || '').trim().toLowerCase() === q ||
-      (bid.email || '').trim().toLowerCase() === q ||
-      (bid.phone || '').trim().toLowerCase() === q ||
-      bid.companyName.toLowerCase().includes(q);
+    const trackingCode = getRecordTrackingCode(bid.id, bid.trackingCode);
+    const matches = matchesRecordSearch(normalizedQuery, {
+      id: bid.id,
+      trackingCode,
+      extraIds: [bid.tenderCode, bid.linkedProjectId],
+      tpin: bid.tpin,
+      email: bid.email,
+      phone: bid.phone,
+      textFields: [bid.companyName, bid.tenderTitle, bid.contactPerson],
+    });
 
-    if (matches) {
+    if (matches && !seen.has(`tender:${bid.id}`)) {
+      seen.add(`tender:${bid.id}`);
       const stage = resolveTenderStage(bid);
       const route = getStageRouteDescriptor('tender', stage);
       results.push({
         kind: 'tender',
         id: bid.id,
+        trackingCode,
         title: `${bid.companyName} — ${bid.tenderTitle}`.slice(0, 90),
         constituency: bid.constituency,
         status: bid.status,
@@ -294,7 +366,78 @@ export function lookupCitizenSubmissions(
     }
   }
 
+  for (const proj of stores.projects || []) {
+    const trackingCode = getRecordTrackingCode(proj.id, proj.trackingCode);
+    const matches = matchesRecordSearch(normalizedQuery, {
+      id: proj.id,
+      trackingCode,
+      extraIds: [proj.sourceRequestId],
+      textFields: [proj.name, proj.contractor, proj.mp],
+    });
+
+    if (matches && !seen.has(`project:${proj.id}`)) {
+      seen.add(`project:${proj.id}`);
+      const metrics = calculateProjectMetrics(proj);
+      const stageLabel =
+        proj.status === 'complete'
+          ? 'Completed · Live in Public Registry'
+          : proj.status === 'stalled'
+            ? 'Stalled · Audit Oversight'
+            : proj.status === 'ongoing'
+              ? `Active Implementation (${metrics.utilizationPct.toFixed(0)}% spent)`
+              : 'Planned · Registered in Constituency';
+
+      results.push({
+        kind: 'project',
+        id: proj.id,
+        trackingCode,
+        title: proj.name,
+        constituency: proj.constituency,
+        status: proj.status,
+        pipelineStage: stageLabel,
+        linkedProjectId: proj.id,
+        date: proj.lastUpdated || '2026',
+        amountLabel: `Budget K${Math.round(metrics.budget).toLocaleString()} · Spent K${Math.round(metrics.spent).toLocaleString()}`,
+        maskedIdentity: `${proj.sector} · ${proj.contractor || proj.mp}`,
+        steps: getSubmissionTimelineSteps('project', proj.status),
+        nextGuidance: getNextGuidance('project', proj.status),
+      });
+    }
+  }
+
   return results;
+}
+
+export function lookupCitizenSubmissionsMulti(
+  candidateQueries: Array<string | null | undefined>,
+  stores: {
+    applications: Application[];
+    requests: ProjectRequest[];
+    reports: Report[];
+    tenderBids?: ContractorTenderApplication[];
+    projects?: Project[];
+  }
+): { matchedQuery: string | null; results: TrackedSubmissionResult[] } {
+  const combined: TrackedSubmissionResult[] = [];
+  const seen = new Set<string>();
+  let matchedQuery: string | null = null;
+
+  for (const cand of candidateQueries) {
+    const clean = (cand || '').trim();
+    if (clean.length < 3) continue;
+    const found = lookupCitizenSubmissions(clean, stores);
+    if (found.length > 0 && !matchedQuery) {
+      matchedQuery = normalizeTrackingSearchQuery(clean);
+    }
+    for (const item of found) {
+      const key = `${item.kind}:${item.id}`;
+      if (!seen.has(key)) {
+        seen.add(key);
+        combined.push(item);
+      }
+    }
+  }
+  return { matchedQuery, results: combined };
 }
 
 export function loadRecentSubmissionRefs(): RecentSubmissionRef[] {
@@ -311,7 +454,11 @@ export function loadRecentSubmissionRefs(): RecentSubmissionRef[] {
 
 export function saveRecentSubmissionRef(item: RecentSubmissionRef): RecentSubmissionRef[] {
   const existing = loadRecentSubmissionRefs().filter((x) => x.id !== item.id);
-  const next = [item, ...existing].slice(0, 10);
+  const enriched: RecentSubmissionRef = {
+    ...item,
+    trackingCode: item.trackingCode || generateTrackingCode(item.id),
+  };
+  const next = [enriched, ...existing].slice(0, 12);
   if (typeof localStorage !== 'undefined') {
     try {
       localStorage.setItem(RECENT_REFS_STORAGE_KEY, JSON.stringify(next));
@@ -320,4 +467,108 @@ export function saveRecentSubmissionRef(item: RecentSubmissionRef): RecentSubmis
     }
   }
   return next;
+}
+
+export type CitizenDecisionCategory = 'Approved' | 'Rejected' | 'Under Review';
+
+export function resolveCitizenDecisionBadge(
+  status: string,
+  pipelineStage?: string
+): {
+  category: CitizenDecisionCategory;
+  headline: string;
+} {
+  const s = (status || '').toLowerCase();
+  const stage = (pipelineStage || '').toLowerCase();
+
+  if (
+    s.includes('reject') ||
+    s.includes('disqualif') ||
+    s === 'stalled' ||
+    stage.includes('reject') ||
+    stage.includes('disqualif') ||
+    stage.includes('deferred') ||
+    stage.includes('stalled')
+  ) {
+    return {
+      category: 'Rejected',
+      headline: s === 'stalled' ? 'Stalled / Escalated Oversight' : 'Not Approved / Deferred',
+    };
+  }
+
+  if (
+    s.includes('approved') ||
+    s.includes('paid') ||
+    s.includes('closed') ||
+    s === 'complete' ||
+    s === 'ongoing' ||
+    stage.includes('funding released') ||
+    stage.includes('funding & treasury release') ||
+    stage.includes('active tracking') ||
+    stage.includes('live in public registry') ||
+    stage.includes('active contract delivery') ||
+    stage.includes('mobilization & ipc tracking')
+  ) {
+    return {
+      category: 'Approved',
+      headline:
+        s === 'complete'
+          ? 'Completed · Verified in Registry'
+          : s === 'ongoing'
+            ? 'Active Project in Registry'
+            : s.includes('paid') || stage.includes('released')
+              ? 'Approved · Funds Released'
+              : 'Approved · Active Progression',
+    };
+  }
+
+  return {
+    category: 'Under Review',
+    headline: status === 'Received' ? 'Logged & Queued for Review' : 'Under Committee & Technical Review',
+  };
+}
+
+/**
+ * Generates the direct QR verification URL pointing to the Netlify `/dashboard`
+ * route with the record's unique tracking code (`?track=<CODE>`).
+ */
+export function buildTrackingDeepLinkUrl(refId: string, explicitTrackingCode?: string): string {
+  const cleanId = (refId || '').trim();
+  const code = getRecordTrackingCode(cleanId, explicitTrackingCode);
+  return `${PUBLIC_DASHBOARD_QR_BASE_URL}?track=${encodeURIComponent(code)}`;
+}
+
+export function parseTrackingRefFromUrl(search: string, pathname?: string): string | null {
+  try {
+    const params = new URLSearchParams(search || '');
+    const raw = (params.get('track') || params.get('ref') || '').trim();
+    if (raw.length >= 3) return raw;
+  } catch {
+    // ignore malformed query string
+  }
+
+  if (pathname) {
+    const cleaned = pathname.replace(/\/+$/, '');
+    const match = cleaned.match(/\/dashboard\/([^/?#]+)$/i);
+    if (match && match[1]) {
+      try {
+        const decoded = decodeURIComponent(match[1]).trim();
+        if (decoded.length >= 3) return decoded;
+      } catch {
+        return match[1].trim();
+      }
+    }
+  }
+  return null;
+}
+
+export function isDashboardRouteInUrl(search?: string, pathname?: string): boolean {
+  if (parseTrackingRefFromUrl(search || '', pathname)) return true;
+  if (pathname) {
+    const cleaned = pathname.replace(/\/+$/, '').toLowerCase();
+    if (cleaned === '/dashboard' || cleaned.startsWith('/dashboard/')) {
+      return true;
+    }
+  }
+  return false;
 }

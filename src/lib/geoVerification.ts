@@ -190,3 +190,64 @@ export async function extractJpegExifGps(
     return null;
   }
 }
+
+export interface DeviceGpsCaptureResult {
+  lat: number;
+  lng: number;
+  accuracyMeters: number;
+}
+
+export async function captureDeviceGpsCoordinates(
+  timeoutMs = 8000
+): Promise<DeviceGpsCaptureResult> {
+  if (typeof navigator === 'undefined' || !navigator.geolocation) {
+    throw new Error('Device GPS is not supported in this browser.');
+  }
+  return new Promise((resolve, reject) => {
+    navigator.geolocation.getCurrentPosition(
+      (pos) => {
+        resolve({
+          lat: Number(pos.coords.latitude.toFixed(6)),
+          lng: Number(pos.coords.longitude.toFixed(6)),
+          accuracyMeters: Math.round(pos.coords.accuracy || 0),
+        });
+      },
+      (err) => {
+        if (err.code === 1) {
+          reject(new Error('Location permission denied. Allow GPS access or enter coordinates manually.'));
+        } else if (err.code === 3) {
+          reject(new Error('GPS signal timed out. Step outdoors or retry tagging.'));
+        } else {
+          reject(new Error('Could not read device GPS coordinates.'));
+        }
+      },
+      { enableHighAccuracy: true, timeout: timeoutMs, maximumAge: 30000 }
+    );
+  });
+}
+
+export function summarizeProjectGeoProofs(project: Project): {
+  totalPhotos: number;
+  verifiedCount: number;
+  mismatchCount: number;
+  unverifiedCount: number;
+  verifiedPct: number;
+} {
+  const photos = project.milestonePhotos || [];
+  let verifiedCount = 0;
+  let mismatchCount = 0;
+  let unverifiedCount = 0;
+  for (const ph of photos) {
+    const status = ph.gpsStatus || verifyPhotoAgainstProjectGps(ph.lat, ph.lng, project).status;
+    if (status === 'verified') verifiedCount += 1;
+    else if (status === 'mismatch') mismatchCount += 1;
+    else unverifiedCount += 1;
+  }
+  return {
+    totalPhotos: photos.length,
+    verifiedCount,
+    mismatchCount,
+    unverifiedCount,
+    verifiedPct: photos.length > 0 ? Math.round((verifiedCount / photos.length) * 100) : 0,
+  };
+}

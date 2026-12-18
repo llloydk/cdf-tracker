@@ -25,7 +25,12 @@
         "lng": { "type": "number" },
         "flagged": { "type": "boolean" },
         "flaggedAt": { "type": "string" },
-        "sourceRequestId": { "type": "string" }
+        "sourceRequestId": { "type": "string" },
+        "trackingCode": { "type": "string", "maxLength": 64 },
+        "milestonePhotos": {
+          "type": "array",
+          "description": "Timestamped and geotagged contractor milestone proofs (before, during, after, receipt) with optional accuracyMeters, captureSource, and linkedIpcNumber"
+        }
       },
       "required": ["id", "name", "constituency", "province", "sector", "budget", "spent", "pct", "status", "mp"]
     },
@@ -42,6 +47,7 @@
         "amount": { "type": "number" },
         "contact": { "type": "string" },
         "anonymous": { "type": "boolean" },
+        "trackingCode": { "type": "string", "maxLength": 64 },
         "timestamp": { "type": "string" }
       },
       "required": ["id", "description", "constituency", "type"]
@@ -69,9 +75,47 @@
         "linkedProjectId": { "type": "string" },
         "adminDecisionNote": { "type": "string" },
         "decisionEmailSentAt": { "type": "string" },
-        "decisionEmailStatus": { "type": "string" }
+        "decisionEmailStatus": { "type": "string" },
+        "trackingCode": { "type": "string", "maxLength": 64 }
       },
       "required": ["id", "name", "description", "constituency"]
+    },
+    "DeletedProjectRequest": {
+      "title": "DeletedProjectRequest",
+      "description": "Archived citizen project proposal removed from the Citizen Requests tab while preserving downstream departmental and project records",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "submitterName": { "type": "string", "maxLength": 160 },
+        "submitterContact": { "type": "string", "maxLength": 120 },
+        "submitterEmail": { "type": "string", "maxLength": 200 },
+        "constituency": { "type": "string", "maxLength": 120 },
+        "sector": { "type": "string", "maxLength": 160 },
+        "name": { "type": "string", "maxLength": 300 },
+        "cost": { "type": "string", "maxLength": 64 },
+        "beneficiaries": { "type": "string", "maxLength": 64 },
+        "desc": { "type": "string", "maxLength": 4000 },
+        "date": { "type": "string", "maxLength": 32 },
+        "status": { "type": "string", "enum": ["Pending", "Approved", "Rejected", "Under Review"] },
+        "votes": { "type": "number" },
+        "rejects": { "type": "number" },
+        "comments": { "type": "array" },
+        "voters": { "type": "object" },
+        "pipelineStage": { "type": "string", "maxLength": 120 },
+        "stageUpdatedAt": { "type": "string", "maxLength": 32 },
+        "stageHistory": { "type": "array" },
+        "departmentalReviews": { "type": "array" },
+        "linkedProjectId": { "type": "string", "maxLength": 128 },
+        "adminDecisionNote": { "type": "string", "maxLength": 1000 },
+        "decisionEmailSentAt": { "type": "string", "maxLength": 64 },
+        "decisionEmailStatus": { "type": "string", "enum": ["Sent", "Failed", "No Email"] },
+        "deletedAt": { "type": "string", "maxLength": 64 },
+        "deletedBy": { "type": "string", "maxLength": 120 },
+        "deletionReason": { "type": "string", "maxLength": 500 },
+        "hadDownstreamRecords": { "type": "boolean" },
+        "trackingCode": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["id", "name", "constituency", "status", "deletedAt", "deletedBy"]
     },
     "PaymentMethod": {
       "title": "PaymentMethod",
@@ -125,7 +169,8 @@
         "departmentalReviews": { "type": "array" },
         "adminDecisionNote": { "type": "string" },
         "decisionEmailSentAt": { "type": "string" },
-        "decisionEmailStatus": { "type": "string" }
+        "decisionEmailStatus": { "type": "string" },
+        "trackingCode": { "type": "string", "maxLength": 64 }
       },
       "required": ["id", "category", "applicantName", "nrc", "contact", "constituency", "amount", "purpose", "status", "date"]
     },
@@ -434,9 +479,51 @@
         "linkedProjectId": { "type": "string" },
         "linkedRequestId": { "type": "string" },
         "linkedContractId": { "type": "string" },
-        "linkedSupplierId": { "type": "string" }
+        "linkedSupplierId": { "type": "string" },
+        "trackingCode": { "type": "string", "maxLength": 64 }
       },
       "required": ["id", "tenderId", "tenderTitle", "constituency", "companyName", "tpin", "nccGrade", "bidAmount", "submittedDate", "status"]
+    },
+    "Citizen": {
+      "title": "Citizen",
+      "description": "Registered citizen subscriber account",
+      "type": "object",
+      "properties": {
+        "email": { "type": "string" },
+        "name": { "type": "string" },
+        "username": { "type": "string" },
+        "passwordHash": { "type": "string" },
+        "wallet": { "type": "string" },
+        "plan": { "type": "string" },
+        "amount": { "type": "number" },
+        "verified": { "type": "boolean" },
+        "premium": { "type": "boolean" },
+        "createdAt": { "type": "string" },
+        "watchlistConstituencies": { "type": "array" },
+        "watchlistProjectIds": { "type": "array" }
+      },
+      "required": ["email", "name", "username", "passwordHash", "verified", "premium"]
+    },
+    "WardMeeting": {
+      "title": "WardMeeting",
+      "description": "Public WDC Ward Meeting Calendar & Citizen Resolution Log record",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "constituency": { "type": "string", "maxLength": 120 },
+        "wardName": { "type": "string", "maxLength": 160 },
+        "title": { "type": "string", "maxLength": 300 },
+        "meetingDate": { "type": "string", "maxLength": 32 },
+        "startTime": { "type": "string", "maxLength": 16 },
+        "venue": { "type": "string", "maxLength": 240 },
+        "agendaSummary": { "type": "string", "maxLength": 2000 },
+        "status": { "type": "string", "enum": ["Scheduled", "Completed", "Cancelled"] },
+        "rsvpCount": { "type": "number" },
+        "chairpersonName": { "type": "string", "maxLength": 160 },
+        "resolutions": { "type": "array" },
+        "recordedAt": { "type": "string", "maxLength": 32 }
+      },
+      "required": ["id", "constituency", "wardName", "title", "meetingDate", "venue", "status", "rsvpCount"]
     }
   },
   "firestore": {
@@ -451,6 +538,10 @@
     "requests": {
       "schema": "ProjectRequest",
       "description": "Collection of project requests"
+    },
+    "deleted_requests": {
+      "schema": "DeletedProjectRequest",
+      "description": "Collection of deleted/archived citizen project requests isolated from downstream departmental tabs and projects"
     },
     "paymentMethods": {
       "schema": "PaymentMethod",
@@ -511,6 +602,14 @@
     "tender_applications": {
       "schema": "ContractorTenderApplication",
       "description": "Collection of Contractor Tender Applications replying to Admin Tender Announcements"
+    },
+    "citizens": {
+      "schema": "Citizen",
+      "description": "Collection of registered citizen portal accounts"
+    },
+    "ward_meetings": {
+      "schema": "WardMeeting",
+      "description": "Collection of Public WDC Ward Meeting Calendar sittings and Citizen Resolution Logs"
     }
   }
 }

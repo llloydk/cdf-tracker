@@ -30,12 +30,14 @@ interface PortalGuideSectionProps {
     tab:
       | 'projects'
       | 'constituencies'
+      | 'ward_meetings'
       | 'contractors'
       | 'analytics'
       | 'report'
       | 'requests'
       | 'announcements'
       | 'support'
+      | 'dashboard'
       | 'pricing'
       | 'admin'
   ) => void;
@@ -426,7 +428,7 @@ export const PortalGuideSection: React.FC<PortalGuideSectionProps> = ({
                 className="px-3 py-1.5 rounded-lg border border-bo bg-slate-50 hover:bg-slate-100 text-xs font-semibold text-ink inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
               >
                 <FileCheck2 className="w-3.5 h-3.5 text-forest" />
-                <span>Support &amp; Status Lookup</span>
+                <span>Apply Support</span>
               </button>
               <button
                 type="button"

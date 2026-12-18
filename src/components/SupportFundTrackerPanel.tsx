@@ -35,6 +35,9 @@ import { exportIcdfmisCsv } from '../lib/icdfmisEngine';
 import { PipelineStageStepper } from './PipelineStageStepper';
 import { resolveApplicationStage, resolveRequestStage } from '../lib/systematicPipeline';
 import { getStageRouteDescriptor } from '../lib/stageWorkflowRouting';
+import { QrTrackingModalTrigger } from './QrTrackingModalTrigger';
+import { getRecordTrackingCode } from '../lib/statusTracker';
+import { SmartDocumentScanner, SmartScanResult } from './SmartDocumentScanner';
 
 interface SupportFundTrackerPanelProps {
   mode: 'public' | 'admin';
@@ -52,6 +55,7 @@ interface SupportFundTrackerPanelProps {
   onViewInProjects?: () => void;
   onViewInConstituency?: (constituency: string) => void;
   onNavigateToApply?: () => void;
+  onOpenLiveDashboard?: (codeOrId: string) => void;
 }
 
 const UTILIZATION_CATEGORIES: FundUtilizationItem['category'][] = [
@@ -96,6 +100,7 @@ export const SupportFundTrackerPanel: React.FC<SupportFundTrackerPanelProps> = (
   onViewInProjects,
   onViewInConstituency,
   onNavigateToApply,
+  onOpenLiveDashboard,
 }) => {
   const [categoryFilter, setCategoryFilter] = useState<string>('ALL');
   const [stateFilter, setStateFilter] = useState<string>('ALL');
@@ -366,6 +371,48 @@ export const SupportFundTrackerPanel: React.FC<SupportFundTrackerPanelProps> = (
     }
   };
 
+  const handleApplyTrackerScan = (scan: SmartScanResult) => {
+    setCategoryFilter('ALL');
+    setStateFilter('ALL');
+    const primaryCode = scan.trackingCodes[0] || scan.referenceIds[0] || '';
+    if (primaryCode) {
+      setSearchQuery(primaryCode);
+      setNrcFilter('');
+      setEmailFilter('');
+      setPhoneFilter('');
+    } else if (scan.nrc) {
+      setSearchQuery('');
+      setNrcFilter(scan.nrc);
+      setEmailFilter('');
+      setPhoneFilter('');
+    } else if (scan.email) {
+      setSearchQuery('');
+      setNrcFilter('');
+      setEmailFilter(scan.email);
+      setPhoneFilter('');
+    } else if (scan.phone) {
+      setSearchQuery('');
+      setNrcFilter('');
+      setEmailFilter('');
+      setPhoneFilter(scan.phone);
+    } else if (scan.suggestedQuery || scan.fullName) {
+      setSearchQuery(scan.suggestedQuery || scan.fullName);
+    }
+
+    if (mode === 'public' && (scan.nrc || scan.email || scan.phone || scan.referenceIds[0])) {
+      setUnlockedNrc(scan.nrc || scan.email || scan.phone || scan.referenceIds[0]);
+    }
+  };
+
+  const handleApplyReceiptScan = (scan: SmartScanResult) => {
+    if (scan.institutionOrBusiness) setUtilSupplier(scan.institutionOrBusiness);
+    if (scan.receiptOrVoucherNo) setUtilReceipt(scan.receiptOrVoucherNo);
+    if (scan.amountZmw > 0) setUtilAmount(String(scan.amountZmw));
+    if (scan.date && /^\d{4}-\d{2}-\d{2}$/.test(scan.date)) setUtilDate(scan.date);
+    if (scan.summary) setUtilDescription(scan.summary.slice(0, 120));
+    setActionFeedback('Populated receipt fields from scanned invoice. Verify amounts and click Add Fund Use.');
+  };
+
   const handleDeleteRepayment = async (repId: string) => {
     if (!selectedRow || !onSaveTracker) return;
     const updated: SupportFundTrackerRecord = {
@@ -552,6 +599,13 @@ export const SupportFundTrackerPanel: React.FC<SupportFundTrackerPanelProps> = (
               <option value="AWAITING">Funds: Awaiting Disbursement</option>
             </select>
 
+            <SmartDocumentScanner
+              scanContext="tracking"
+              buttonLabel="Smart Scan NRC / QR"
+              compact
+              onApplyScan={handleApplyTrackerScan}
+            />
+
             {(categoryFilter !== 'ALL' || stateFilter !== 'ALL' || searchQuery || nrcFilter || emailFilter || phoneFilter) && (
               <button
                 type="button"
@@ -580,8 +634,8 @@ export const SupportFundTrackerPanel: React.FC<SupportFundTrackerPanelProps> = (
               type="text"
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
-              placeholder="Track Name, ID, School, Collateral..."
-              aria-label="Track by applicant name, ID, business, school, collateral, farm, or receipt"
+              placeholder="Track TRK-..., Name, ID, School..."
+              aria-label="Track by applicant name, Tracking Code, ID, business, school, collateral, farm, or receipt"
               className="w-full pl-8 pr-3 py-1.5 text-xs bg-slate-50 border border-bo rounded-xl focus:bg-white focus:outline-none focus:border-forest"
             />
           </div>
@@ -728,6 +782,19 @@ export const SupportFundTrackerPanel: React.FC<SupportFundTrackerPanelProps> = (
                               )}
                             </div>
                           </button>
+                          <div className="mt-1 flex flex-wrap items-center gap-1.5">
+                            <QrTrackingModalTrigger
+                              refId={row.tracker.sourceId}
+                              trackingCode={getRecordTrackingCode(row.tracker.sourceId)}
+                              kindLabel={row.tracker.category}
+                              title={row.tracker.title}
+                              constituency={row.tracker.constituency}
+                              status={row.tracker.sourceStatus || (row.isLoan ? row.loanRecoveryState : row.utilizationState)}
+                              stageLabel={row.tracker.pipelineStage}
+                              maskedIdentity={canSeeFullNrc(row.tracker) ? row.tracker.nrc : maskNrcPublic(row.tracker.nrc)}
+                              onOpenLiveDashboard={onOpenLiveDashboard}
+                            />
+                          </div>
                         </td>
                         <td className="p-2.5 text-right font-mono tabular-nums font-semibold text-ink">
                           {zmw(row.tracker.disbursedAmount)}
@@ -807,6 +874,20 @@ export const SupportFundTrackerPanel: React.FC<SupportFundTrackerPanelProps> = (
                     <h4 className="font-serif font-bold text-base text-ink mt-0.5">
                       {selectedRow.tracker.title}
                     </h4>
+                    <div className="mt-1.5">
+                      <QrTrackingModalTrigger
+                        compact={false}
+                        refId={selectedRow.tracker.sourceId}
+                        trackingCode={getRecordTrackingCode(selectedRow.tracker.sourceId)}
+                        kindLabel={selectedRow.tracker.category}
+                        title={selectedRow.tracker.title}
+                        constituency={selectedRow.tracker.constituency}
+                        status={selectedRow.tracker.sourceStatus || (selectedRow.isLoan ? selectedRow.loanRecoveryState : selectedRow.utilizationState)}
+                        stageLabel={selectedRow.tracker.pipelineStage}
+                        maskedIdentity={canSeeFullNrc(selectedRow.tracker) ? selectedRow.tracker.nrc : maskNrcPublic(selectedRow.tracker.nrc)}
+                        onOpenLiveDashboard={onOpenLiveDashboard}
+                      />
+                    </div>
                   </div>
                   <span className={`text-xs font-bold shrink-0 ${stateBadgeTextColor(selectedRow)}`}>
                     {selectedRow.isLoan ? selectedRow.loanRecoveryState : selectedRow.utilizationState}
@@ -1267,9 +1348,17 @@ export const SupportFundTrackerPanel: React.FC<SupportFundTrackerPanelProps> = (
                 {/* Admin Form: Log Fund Usage */}
                 {mode === 'admin' && onSaveTracker && (
                   <form onSubmit={handleAddUtilization} className="border border-bo rounded-xl p-3 bg-slate-50/60 space-y-2.5">
-                    <div className="text-xs font-bold text-ink flex items-center gap-1">
-                      <Plus className="w-3.5 h-3.5 text-emerald-700" />
-                      <span>Log Fund Expenditure / Receipt</span>
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="text-xs font-bold text-ink flex items-center gap-1">
+                        <Plus className="w-3.5 h-3.5 text-emerald-700" />
+                        <span>Log Fund Expenditure / Receipt</span>
+                      </div>
+                      <SmartDocumentScanner
+                        scanContext="receipt"
+                        buttonLabel="Scan Receipt"
+                        compact
+                        onApplyScan={handleApplyReceiptScan}
+                      />
                     </div>
                     <div className="grid grid-cols-2 gap-2">
                       <select

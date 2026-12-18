@@ -1,8 +1,9 @@
-import { doc, getDoc, setDoc, collection, getDocs, writeBatch } from 'firebase/firestore';
+import { doc, setDoc, collection, getDocs, writeBatch } from 'firebase/firestore';
 import { db, handleFirestoreError, OperationType } from './firebase';
 import { isNetworkOfflineError } from './offlineQueue';
 import { Project, PaymentMethod } from '../types';
 import { ALL_CONSTITUENCIES_ENRICHED } from '../constituencies';
+import { normalizeConstituencyKey } from './cdfCalculations';
 import { resolveSeededContractor, enrichSeededProjectsWithContractors } from './contractorScorecard';
 export { resolveSeededContractor, enrichSeededProjectsWithContractors };
 
@@ -18,24 +19,24 @@ const CURATED_PROJECTS: Project[] = [
   {id:'P009',name:'Ndola Central Market Upgrade',constituency:'Ndola Central',province:'Copperbelt',sector:'Agriculture',budget:1800000,spent:0,pct:0,status:'planned',mp:'Hon. Frank Tayali'},
   {id:'P010',name:'Chipata Central Health Post',constituency:'Chipata Central',province:'Eastern',sector:'Health',budget:1500000,spent:1500000,pct:100,status:'complete',mp:'Hon. Reuben Mtolo Phiri'},
   {id:'P011',name:'Katete–Sinda Road Grading',constituency:'Sinda',province:'Eastern',sector:'Roads',budget:3200000,spent:1100000,pct:34,status:'stalled',mp:'Hon. Masautso K Tembo'},
-  {id:'P012',name:'Choma Girls School Dormitory',constituency:'Choma',province:'Southern',sector:'Education',budget:2100000,spent:1890000,pct:90,status:'ongoing',mp:'Hon. Cornelius Mweetwa'},
-  {id:'P013',name:'Livingstone Heritage Park',constituency:'Livingstone',province:'Southern',sector:'Youth',budget:890000,spent:0,pct:0,status:'planned',mp:'Hon. Rhodine Sikumba'},
+  {id:'P012',name:'Choma Girls School Dormitory',constituency:'Choma Central',province:'Southern',sector:'Education',budget:2100000,spent:1890000,pct:90,status:'ongoing',mp:'Hon. Cornelius Mweetwa'},
+  {id:'P013',name:'Livingstone Heritage Park',constituency:'Livingstone Central',province:'Southern',sector:'Youth',budget:890000,spent:0,pct:0,status:'planned',mp:'Hon. Rhodine Sikumba'},
   {id:'P014',name:'Mazabuka Irrigation Scheme',constituency:'Mazabuka Central',province:'Southern',sector:'Agriculture',budget:3400000,spent:2200000,pct:65,status:'ongoing',mp:'Hon. Gary Nkombo'},
-  {id:'P015',name:'Serenje Irrigation Canal',constituency:'Serenje',province:'Central',sector:'Agriculture',budget:4200000,spent:840000,pct:20,status:'stalled',mp:'Hon. George Kasabila Kandafula'},
-  {id:'P016',name:'Mansa Teacher Quarters',constituency:'Mansa Central',province:'Luapula',sector:'Education',budget:1100000,spent:1100000,pct:100,status:'complete',mp:'Hon. Chitalu Chilufya'},
+  {id:'P015',name:'Serenje Irrigation Canal',constituency:'Serenje',province:'Muchinga',sector:'Agriculture',budget:4200000,spent:840000,pct:20,status:'stalled',mp:'Hon. George Kasabila Kandafula'},
+  {id:'P016',name:'Mansa Teacher Quarters',constituency:'Mansa West',province:'Luapula',sector:'Education',budget:1100000,spent:1100000,pct:100,status:'complete',mp:'Hon. Chitalu Chilufya'},
   {id:'P017',name:'Nchelenge Fishing Coop Shed',constituency:'Nchelenge',province:'Luapula',sector:'Agriculture',budget:780000,spent:390000,pct:50,status:'ongoing',mp:'Hon. Simon Mwale'},
   {id:'P018',name:'Kasama Stadium Fencing',constituency:'Kasama Central',province:'Northern',sector:'Youth',budget:650000,spent:0,pct:0,status:'planned',mp:'Hon. Sibongile Mwamba'},
-  {id:'P019',name:'Mbala–Mpulungu Road Repair',constituency:'Mbala',province:'Northern',sector:'Roads',budget:5800000,spent:3480000,pct:60,status:'ongoing',mp:'Hon. Njavwa Simutowe'},
-  {id:'P020',name:'Solwezi Urban Drainage',constituency:'Solwezi Central',province:'Copperbelt',sector:'Water',budget:2200000,spent:2200000,pct:100,status:'complete',mp:'Hon. Stafford Mulusa'},
+  {id:'P019',name:'Mbala–Mpulungu Road Repair',constituency:'Mbala Central',province:'Northern',sector:'Roads',budget:5800000,spent:3480000,pct:60,status:'ongoing',mp:'Hon. Njavwa Simutowe'},
+  {id:'P020',name:'Solwezi Urban Drainage',constituency:'Solwezi Central',province:'North-Western',sector:'Water',budget:2200000,spent:2200000,pct:100,status:'complete',mp:'Hon. Stafford Mulusa'},
   {id:'P021',name:'Mongu Primary School Desks',constituency:'Mongu Central',province:'Western',sector:'Education',budget:280000,spent:0,pct:0,status:'planned',mp:'Hon. Oliver Amutike'},
   {id:'P022',name:'Kabwe Central Refuse Equipment',constituency:'Kabwe Central',province:'Central',sector:'Youth',budget:560000,spent:280000,pct:50,status:'ongoing',mp:'Hon. Chrizoster Halwindi'},
   {id:'P023',name:'Chipata–Lundazi Road Phase 1',constituency:'Lundazi',province:'Eastern',sector:'Roads',budget:6200000,spent:1860000,pct:30,status:'ongoing',mp:'Hon. Brenda Nyirenda'},
-  {id:'P024',name:'Monze Borehole Network',constituency:'Monze',province:'Southern',sector:'Water',budget:920000,spent:920000,pct:100,status:'complete',mp:'Hon. Jacob Jack Mwiimbu'},
-  {id:'P025',name:'Chilanga Agriculture Co-op',constituency:'Chilanga',province:'Lusaka',sector:'Agriculture',budget:740000,spent:370000,pct:50,status:'ongoing',mp:'Hon. Sipho Hlazo'},
-  {id:'P026',name:'Chingola Youth Sports Complex',constituency:'Chingola',province:'Copperbelt',sector:'Youth',budget:1200000,spent:480000,pct:40,status:'ongoing',mp:'Hon. Chipoka Mulenga'},
-  {id:'P027',name:'Mansa Health Clinic Renovation',constituency:'Mansa Central',province:'Luapula',sector:'Health',budget:950000,spent:950000,pct:100,status:'complete',mp:'Hon. Chitalu Chilufya'},
+  {id:'P024',name:'Monze Borehole Network',constituency:'Monze Central',province:'Southern',sector:'Water',budget:920000,spent:920000,pct:100,status:'complete',mp:'Hon. Jacob Jack Mwiimbu'},
+  {id:'P025',name:'Chilanga Agriculture Co-op',constituency:'Chilanga North',province:'Lusaka',sector:'Agriculture',budget:740000,spent:370000,pct:50,status:'ongoing',mp:'Hon. Sipho Hlazo'},
+  {id:'P026',name:'Chingola Youth Sports Complex',constituency:'Chingola Central',province:'Copperbelt',sector:'Youth',budget:1200000,spent:480000,pct:40,status:'ongoing',mp:'Hon. Chipoka Mulenga'},
+  {id:'P027',name:'Mansa Health Clinic Renovation',constituency:'Mansa West',province:'Luapula',sector:'Health',budget:950000,spent:950000,pct:100,status:'complete',mp:'Hon. Chitalu Chilufya'},
   {id:'P028',name:'Kawambwa Road Grading',constituency:'Kawambwa',province:'Luapula',sector:'Roads',budget:2800000,spent:700000,pct:25,status:'stalled',mp:'Hon. Nickson Chilangwa'},
-  {id:'P029',name:'Kapiri Mposhi Market Stalls',constituency:'Kapiri Mposhi',province:'Central',sector:'Agriculture',budget:880000,spent:660000,pct:75,status:'ongoing',mp:'Hon. Stanley Kasongo Kakubo'},
+  {id:'P029',name:'Kapiri Mposhi Market Stalls',constituency:'Kapiri Mposhi East',province:'Central',sector:'Agriculture',budget:880000,spent:660000,pct:75,status:'ongoing',mp:'Hon. Stanley Kasongo Kakubo'},
   {id:'P030',name:'Chibombo Borehole Network ×8',constituency:'Chisamba',province:'Central',sector:'Water',budget:1400000,spent:1400000,pct:100,status:'complete',mp:'Hon. Chushi C Kasanda'},
 ];
 
@@ -66,10 +67,10 @@ const PROJECT_NOUN: Record<typeof SECTORS[number], string> = {
   Youth: 'Youth Skills & Recreation Hub',
 };
 
-const coveredConstituencies = new Set(CURATED_PROJECTS.map((p) => p.constituency));
+const coveredConstituencies = new Set(CURATED_PROJECTS.map((p) => normalizeConstituencyKey(p.constituency)));
 
 const FILLER_PROJECTS: Project[] = ALL_CONSTITUENCIES_ENRICHED
-  .filter((c) => !coveredConstituencies.has(c.name))
+  .filter((c) => !coveredConstituencies.has(normalizeConstituencyKey(c.name)))
   .map((c, idx) => {
     const h = hashStr(c.name);
     const sector = SECTORS[h % SECTORS.length];
@@ -142,20 +143,25 @@ export async function seedDatabase() {
       const existingConstituencies = new Set<string>();
       projectSnapshot.forEach((d) => {
         const data = d.data() as Project;
-        if (data.constituency) existingConstituencies.add(data.constituency);
+        if (data.constituency) existingConstituencies.add(normalizeConstituencyKey(data.constituency));
       });
-      const gapFillers = DEF_PROJECTS.filter((p) => !existingConstituencies.has(p.constituency));
+      const gapFillers = DEF_PROJECTS.filter(
+        (p) => !existingConstituencies.has(normalizeConstituencyKey(p.constituency))
+      );
       if (gapFillers.length > 0) {
         console.log(`Topping up ${gapFillers.length} constituencies with no projects yet...`);
-        const batch = writeBatch(db);
-        gapFillers.forEach((proj) => {
-          const ref = doc(db, 'projects', proj.id);
-          batch.set(ref, proj);
-        });
-        try {
-          await batch.commit();
-        } catch (e) {
-          handleFirestoreError(e, OperationType.WRITE, 'projects');
+        for (let i = 0; i < gapFillers.length; i += 400) {
+          const chunk = gapFillers.slice(i, i + 400);
+          const batch = writeBatch(db);
+          chunk.forEach((proj) => {
+            const ref = doc(db, 'projects', proj.id);
+            batch.set(ref, proj);
+          });
+          try {
+            await batch.commit();
+          } catch (e) {
+            handleFirestoreError(e, OperationType.WRITE, 'projects');
+          }
         }
         console.log('Successfully topped up missing-constituency projects!');
       }
@@ -196,23 +202,31 @@ export async function seedDatabase() {
       return;
     }
 
-    if (constSnapshot.empty) {
-      console.log('Seeding constituencies to Firestore...');
-      // 226 constituencies is comfortably under Firestore's 500-writes-per-batch limit.
-      // Each doc includes a starting `score` (transparency rating) and `allocated`
-      // (CDF budget) so the Rankings view has real numbers from the first load,
-      // instead of every constituency showing "undefined%" until an admin edits it.
-      const batch = writeBatch(db);
-      ALL_CONSTITUENCIES_ENRICHED.forEach((c) => {
-        const ref = doc(db, 'constituencies', c.name);
-        batch.set(ref, c);
-      });
-      try {
-        await batch.commit();
-      } catch (e) {
-        handleFirestoreError(e, OperationType.WRITE, 'constituencies');
+    const existingConstKeys = new Set<string>();
+    constSnapshot.forEach((d) => {
+      const data = d.data() as { name?: string };
+      const key = normalizeConstituencyKey(data.name || d.id);
+      if (key) existingConstKeys.add(key);
+    });
+    const missingConstituencies = ALL_CONSTITUENCIES_ENRICHED.filter(
+      (c) => !existingConstKeys.has(normalizeConstituencyKey(c.name))
+    );
+    if (missingConstituencies.length > 0) {
+      console.log(`Seeding ${missingConstituencies.length} canonical constituencies to Firestore...`);
+      for (let i = 0; i < missingConstituencies.length; i += 400) {
+        const chunk = missingConstituencies.slice(i, i + 400);
+        const batch = writeBatch(db);
+        chunk.forEach((c) => {
+          const ref = doc(db, 'constituencies', c.name);
+          batch.set(ref, c, { merge: true });
+        });
+        try {
+          await batch.commit();
+        } catch (e) {
+          handleFirestoreError(e, OperationType.WRITE, 'constituencies');
+        }
       }
-      console.log('Successfully seeded constituencies!');
+      console.log('Successfully seeded canonical constituencies!');
     }
   } catch (error) {
     if (isNetworkOfflineError(error)) return;

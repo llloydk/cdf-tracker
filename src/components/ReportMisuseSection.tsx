@@ -2,6 +2,7 @@ import React, { useState, useEffect } from 'react';
 import { Camera, Eye, Lock, Shield, ShieldCheck, X } from 'lucide-react';
 import { ConstituencyInfo } from '../constituencies';
 import { processEvidencePhoto, resolvePreviewBlobUrl } from '../lib/imageUtils';
+import { QrVerificationPass } from './QrVerificationPass';
 
 export interface ReportDraftSubmission {
   constituency: string;
@@ -17,8 +18,9 @@ export interface ReportDraftSubmission {
 
 interface ReportMisuseSectionProps {
   constituencies: ConstituencyInfo[];
-  onSubmitReport: (payload: ReportDraftSubmission) => Promise<{ ok: boolean; message: string }>;
+  onSubmitReport: (payload: ReportDraftSubmission) => Promise<{ ok: boolean; reportId?: string; message: string }>;
   onPreviewPhoto?: (dataUrl: string) => void;
+  onOpenLiveDashboard?: (refId: string) => void;
 }
 
 const readInitialReportDraft = () => {
@@ -34,6 +36,7 @@ export const ReportMisuseSection: React.FC<ReportMisuseSectionProps> = ({
   constituencies,
   onSubmitReport,
   onPreviewPhoto,
+  onOpenLiveDashboard,
 }) => {
   const initialDraft = readInitialReportDraft();
   const [reportConst, setReportConst] = useState<string>(
@@ -52,8 +55,14 @@ export const ReportMisuseSection: React.FC<ReportMisuseSectionProps> = ({
   const [reportPhotoError, setReportPhotoError] = useState('');
   const [uploadingReportPhoto, setUploadingReportPhoto] = useState(false);
   const [localPreviewOpen, setLocalPreviewOpen] = useState(false);
+  const onOpenLiveDashboardProp = onOpenLiveDashboard;
   const [submitting, setSubmitting] = useState(false);
   const [reportFeedback, setReportFeedback] = useState('');
+  const [lastSubmittedReport, setLastSubmittedReport] = useState<{
+    id: string;
+    title: string;
+    constituency: string;
+  } | null>(null);
 
   useEffect(() => {
     if (!reportConst && constituencies.length > 0) {
@@ -143,6 +152,13 @@ export const ReportMisuseSection: React.FC<ReportMisuseSectionProps> = ({
       });
       setReportFeedback(result.message);
       if (result.ok) {
+        if (result.reportId) {
+          setLastSubmittedReport({
+            id: result.reportId,
+            title: `${reportType}${reportProj.trim() ? ` — ${reportProj.trim()}` : ''}`,
+            constituency: targetConst,
+          });
+        }
         setReportDesc('');
         setReportProj('');
         setReportAmount('');
@@ -357,6 +373,20 @@ export const ReportMisuseSection: React.FC<ReportMisuseSectionProps> = ({
             >
               {reportFeedback}
             </div>
+          )}
+
+          {lastSubmittedReport && (
+            <QrVerificationPass
+              refId={lastSubmittedReport.id}
+              kindLabel="Whistleblower Report"
+              title={lastSubmittedReport.title}
+              constituency={lastSubmittedReport.constituency}
+              status="Received"
+              stageLabel="Received"
+              maskedIdentity="Identity Confidential"
+              onOpenLiveDashboard={onOpenLiveDashboardProp}
+              compact
+            />
           )}
         </form>
 

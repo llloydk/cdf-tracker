@@ -58,8 +58,147 @@ export interface DashboardSummary {
   constituencyMetrics: ConstituencyMetrics[];
 }
 
+export const LEGACY_CONSTITUENCY_ALIASES: Record<string, string> = {
+  choma: 'Choma Central',
+  livingstone: 'Livingstone Central',
+  mansa: 'Mansa West',
+  'mansa central': 'Mansa West',
+  mbala: 'Mbala Central',
+  monze: 'Monze Central',
+  chilanga: 'Chilanga North',
+  chingola: 'Chingola Central',
+  'kapiri mposhi': 'Kapiri Mposhi East',
+  bwacha: 'Bwacha North',
+  keembe: 'Keembe East',
+  mumbwa: 'Mumbwa Central',
+  mwembezhi: 'Mwembezhi East',
+  lufwanyama: 'Lufwanyama East',
+  mpongwe: 'Mpongwe East',
+  chadiza: 'Chadiza East',
+  chipangali: 'Chipangali East',
+  malambo: 'Malambo East',
+  nyimba: 'Nyimba North',
+  kafue: 'Kafue East',
+  chongwe: 'Chongwe East',
+  chifunabuli: 'Chifunabuli North',
+  mpika: 'Mpika North',
+  mpulungu: 'Mpulungu North',
+  kabompo: 'Kabompo East',
+  mwinilunga: 'Mwinilunga East',
+  kalomo: 'Kalomo Central',
+  kazungula: 'Kazungula North',
+  magoye: 'Magoye East',
+  namwala: 'Namwala East',
+  solwezi: 'Solwezi Central',
+  chinsali: 'Chinsali Central',
+  kasama: 'Kasama Central',
+  luwingu: 'Luwingu Central',
+  mongu: 'Mongu Central',
+};
+
 export function normalizeConstituencyKey(name?: string | null): string {
-  return (name || '').trim().toLowerCase();
+  const cleaned = (name || '')
+    .trim()
+    .toLowerCase()
+    .replace(/[-–—]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .replace(/\s+constituency$/i, '')
+    .trim();
+  if (!cleaned) return '';
+  const aliased = LEGACY_CONSTITUENCY_ALIASES[cleaned];
+  if (aliased) {
+    return aliased
+      .trim()
+      .toLowerCase()
+      .replace(/[-–—]+/g, ' ')
+      .replace(/\s+/g, ' ');
+  }
+  return cleaned;
+}
+
+export function resolveCanonicalConstituencyName(
+  rawName: string | undefined | null,
+  constituencies: Pick<ConstituencyInfo, 'name'>[] = []
+): string {
+  const raw = (rawName || '').trim();
+  if (!raw) return '';
+  const targetKey = normalizeConstituencyKey(raw);
+  const matched = constituencies.find((c) => normalizeConstituencyKey(c.name) === targetKey);
+  if (matched) return matched.name;
+  const cleaned = raw
+    .toLowerCase()
+    .replace(/[-–—]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .replace(/\s+constituency$/i, '')
+    .trim();
+  return LEGACY_CONSTITUENCY_ALIASES[cleaned] || raw.replace(/\s+constituency$/i, '').trim();
+}
+
+export function mergeCanonicalAndDbConstituencies(
+  canonicalList: ConstituencyInfo[],
+  dbList: ConstituencyInfo[],
+  projects: Project[] = [],
+  deletedNames: ReadonlyArray<string> | Set<string> = []
+): ConstituencyInfo[] {
+  const deletedRaw = new Set(Array.from(deletedNames).map((s) => s.trim()).filter(Boolean));
+  const deletedKeys = new Set(
+    Array.from(deletedNames)
+      .map((s) => normalizeConstituencyKey(s))
+      .filter(Boolean)
+  );
+
+  const map = new Map<string, ConstituencyInfo>();
+
+  for (const c of canonicalList) {
+    const key = normalizeConstituencyKey(c.name);
+    if (!key || deletedKeys.has(key) || deletedRaw.has(c.name)) continue;
+    map.set(key, { ...c });
+  }
+
+  for (const item of dbList) {
+    const key = normalizeConstituencyKey(item.name);
+    if (!key || deletedKeys.has(key) || deletedRaw.has(item.name)) continue;
+    const existing = map.get(key);
+    if (existing) {
+      map.set(key, {
+        name: existing.name,
+        province: item.province || existing.province,
+        mp: item.mp || existing.mp,
+        party: item.party || existing.party,
+        score: typeof item.score === 'number' ? item.score : existing.score,
+        allocated:
+          typeof item.allocated === 'number' && item.allocated > 0
+            ? item.allocated
+            : existing.allocated,
+      });
+    } else {
+      map.set(key, {
+        ...item,
+        name: resolveCanonicalConstituencyName(item.name, canonicalList) || item.name.trim(),
+        score: typeof item.score === 'number' ? item.score : 0,
+        allocated:
+          typeof item.allocated === 'number' && item.allocated > 0
+            ? item.allocated
+            : CDF_PER_CONSTITUENCY,
+      });
+    }
+  }
+
+  for (const p of projects) {
+    const key = normalizeConstituencyKey(p.constituency);
+    if (!key || deletedKeys.has(key) || map.has(key)) continue;
+    const displayName = resolveCanonicalConstituencyName(p.constituency, canonicalList) || p.constituency.trim();
+    map.set(key, {
+      name: displayName,
+      province: p.province || 'Lusaka',
+      mp: p.mp || 'Hon. MP',
+      party: 'TBC',
+      score: 0,
+      allocated: CDF_PER_CONSTITUENCY,
+    });
+  }
+
+  return Array.from(map.values());
 }
 
 /**

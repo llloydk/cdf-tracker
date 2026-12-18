@@ -2,6 +2,7 @@ import type { AdminWorkflowTabId } from './stageWorkflowRouting';
 
 export type AdminProgressTabId =
   | AdminWorkflowTabId
+  | 'inbox'
   | 'reports'
   | 'flagged'
   | 'sep_queries'
@@ -26,6 +27,7 @@ export interface AdminProgressDispatch {
 }
 
 export const ADMIN_TAB_LABELS: Record<AdminProgressTabId, string> = {
+  inbox: 'Action Inbox',
   projects: 'Projects & Registry',
   requests: 'Citizen Requests',
   reports: 'Misuse Reports (ACC)',

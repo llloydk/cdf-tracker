@@ -1,17 +1,189 @@
 import emailjs from '@emailjs/browser';
 
-// EmailJS Configuration provided by the user
+// Public EmailJS configuration (client fallback when server relay has no SMTP/Resend key)
 export const EJS_CONFIG = {
   publicKey: 'adyboht6l9p8svkgW',
   serviceId: 'service_oes5mtu',
   templateId: 'template_o5plcyg',
-  adminEmail: 'kabandak3@gmail.com'
+  adminEmail: 'kabandak3@gmail.com',
 };
 
-// Initialize EmailJS with the public key
-emailjs.init({
-  publicKey: EJS_CONFIG.publicKey,
-});
+if (typeof window !== 'undefined' && typeof emailjs?.init === 'function') {
+  try {
+    emailjs.init({ publicKey: EJS_CONFIG.publicKey });
+  } catch {
+    // Ignore init failures in non-browser/test environments
+  }
+}
+
+export interface EmailSendResult {
+  ok: boolean;
+  provider: 'smtp' | 'resend' | 'emailjs-server' | 'emailjs-browser' | 'none';
+  status?: number;
+  error?: string;
+}
+
+export interface EmailValidationResult {
+  valid: boolean;
+  normalized: string;
+  error?: string;
+}
+
+export function validateEmailAddress(raw: string | undefined | null): EmailValidationResult {
+  const input = String(raw ?? '');
+  if (/[\r\n\0]/.test(input)) {
+    return { valid: false, normalized: '', error: 'Email contains invalid header characters.' };
+  }
+  const normalized = input.trim();
+  if (!normalized || normalized.length > 254 || !/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(normalized)) {
+    return { valid: false, normalized: '', error: 'Please provide a valid recipient email address.' };
+  }
+  return { valid: true, normalized };
+}
+
+function resolveEmailApiBase(): string {
+  try {
+    const rawBase = String((import.meta as any)?.env?.VITE_API_BASE_URL || '')
+      .trim()
+      .replace(/\/+$/, '');
+    if (!rawBase || rawBase.includes('your-app-xxxxx.run.app')) return '';
+    return rawBase;
+  } catch {
+    return '';
+  }
+}
+
+function sanitizeHeaderField(val: string | undefined | null, maxLen: number): string {
+  return String(val ?? '')
+    .replace(/[\r\n\0]+/g, ' ')
+    .trim()
+    .slice(0, maxLen);
+}
+
+export interface EmailRelayPayload {
+  toEmail: string;
+  toName: string;
+  subject: string;
+  message: string;
+  purpose: string;
+  otp: string;
+}
+
+export function buildEmailDeliveryPayload(params: {
+  toEmail: string;
+  toName?: string;
+  subject: string;
+  message: string;
+  purpose?: string;
+  otp?: string;
+}): EmailRelayPayload {
+  const toName = sanitizeHeaderField(params.toName || 'Recipient', 120) || 'Recipient';
+  const subject = sanitizeHeaderField(params.subject, 200);
+  const message = String(params.message ?? '').replace(/\0/g, '').trim().slice(0, 12_000);
+  const purpose = sanitizeHeaderField(params.purpose || subject, 200) || subject;
+  const otp = String(params.otp ?? message).replace(/\0/g, '').trim().slice(0, 12_000);
+  return {
+    toEmail: params.toEmail.trim(),
+    toName,
+    subject,
+    message,
+    purpose,
+    otp,
+  };
+}
+
+async function dispatchEmailWithRelay(payload: EmailRelayPayload): Promise<EmailSendResult> {
+  const validation = validateEmailAddress(payload.toEmail);
+  if (!validation.valid) {
+    return {
+      ok: false,
+      provider: 'none',
+      status: 400,
+      error: validation.error,
+    };
+  }
+
+  const normalizedPayload: EmailRelayPayload = {
+    ...payload,
+    toEmail: validation.normalized,
+  };
+
+  let serverError = '';
+  const apiBase = resolveEmailApiBase();
+
+  if (typeof fetch === 'function') {
+    try {
+      const resp = await fetch(`${apiBase}/api/email/send`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(normalizedPayload),
+      });
+      const data: any = await resp.json().catch(() => ({}));
+      if (resp.ok && data?.ok) {
+        return {
+          ok: true,
+          provider: data.provider || 'emailjs-server',
+          status: data.status || resp.status,
+        };
+      }
+      serverError =
+        typeof data?.error === 'string' && data.error.trim()
+          ? data.error.trim()
+          : `Server email relay returned HTTP ${resp.status}`;
+    } catch (err: any) {
+      serverError = err?.message || 'Could not reach server email relay';
+    }
+  }
+
+  if (typeof window !== 'undefined' && typeof emailjs?.send === 'function') {
+    try {
+      const templateParams = {
+        to_email: normalizedPayload.toEmail,
+        email: normalizedPayload.toEmail,
+        user_email: normalizedPayload.toEmail,
+        to_name: normalizedPayload.toName,
+        user_name: normalizedPayload.toName,
+        otp: normalizedPayload.otp,
+        code: normalizedPayload.otp,
+        otp_code: normalizedPayload.otp,
+        verification_code: normalizedPayload.otp,
+        subject: normalizedPayload.subject,
+        purpose: normalizedPayload.purpose,
+        message: normalizedPayload.message,
+        body: normalizedPayload.message,
+        from_name: 'CDF Fund Tracker',
+      };
+      const response = await emailjs.send(
+        EJS_CONFIG.serviceId,
+        EJS_CONFIG.templateId,
+        templateParams
+      );
+      return {
+        ok: true,
+        provider: 'emailjs-browser',
+        status: response?.status || 200,
+      };
+    } catch (browserErr: any) {
+      const browserMsg =
+        browserErr?.text || browserErr?.message || 'Browser EmailJS delivery failed';
+      const combined = [serverError, browserMsg].filter(Boolean).join(' | ');
+      console.error('Email delivery failed:', combined);
+      return {
+        ok: false,
+        provider: 'emailjs-browser',
+        status: Number(browserErr?.status || 502),
+        error: combined,
+      };
+    }
+  }
+
+  return {
+    ok: false,
+    provider: 'emailjs-server',
+    status: 502,
+    error: serverError || 'Email delivery failed.',
+  };
+}
 
 interface SendOtpParams {
   toEmail: string;
@@ -20,44 +192,30 @@ interface SendOtpParams {
   purpose: 'Admin Login' | 'Citizen Registration' | 'Citizen Login';
 }
 
-/**
- * Sends a verification OTP email using EmailJS.
- * Maps multiple common parameter keys to ensure compatibility with various template designs.
- */
-export async function sendOtpEmail({ toEmail, toName, otp, purpose }: SendOtpParams): Promise<boolean> {
-  const templateParams = {
-    // Recipient fields
-    to_email: toEmail,
-    email: toEmail,
-    user_email: toEmail,
-    to_name: toName,
-    user_name: toName,
-    
-    // OTP fields
-    otp: otp,
-    code: otp,
-    otp_code: otp,
-    verification_code: otp,
-    
-    // Subject and general message fields
+export async function sendOtpEmailDetailed({
+  toEmail,
+  toName,
+  otp,
+  purpose,
+}: SendOtpParams): Promise<EmailSendResult> {
+  const message = `Your verification code is ${otp}. This code is valid for 10 minutes. Please do not share it with anyone.`;
+  const payload = buildEmailDeliveryPayload({
+    toEmail,
+    toName,
     subject: `Your ${purpose} OTP Code - Zambia CDF Tracker`,
-    purpose: purpose,
-    message: `Your verification code is ${otp}. This code is valid for 10 minutes. Please do not share it with anyone.`,
-    body: `Your verification code is ${otp}. This code is valid for 10 minutes. Please do not share it with anyone.`,
-  };
+    purpose,
+    message,
+    otp,
+  });
+  return dispatchEmailWithRelay(payload);
+}
 
-  try {
-    const response = await emailjs.send(
-      EJS_CONFIG.serviceId,
-      EJS_CONFIG.templateId,
-      templateParams
-    );
-    console.log('EmailJS Success:', response.status, response.text);
-    return true;
-  } catch (error) {
-    console.error('EmailJS Error:', error);
-    return false;
-  }
+/**
+ * Sends a verification OTP email via server SMTP / Resend / EmailJS relay with browser fallback.
+ */
+export async function sendOtpEmail(params: SendOtpParams): Promise<boolean> {
+  const res = await sendOtpEmailDetailed(params);
+  return res.ok;
 }
 
 interface SendReportParams {
@@ -77,7 +235,7 @@ export interface SendDecisionParams {
   itemLabel: string;
   status: string;
   kind: 'application' | 'request' | 'report';
-  category?: string; // for applications: Grant / Bursary / Agricultural Support / Empowerment Loan
+  category?: string;
   pipelineStage?: string;
   nextStage?: string | null;
   nextAdminTab?: string | null;
@@ -178,79 +336,71 @@ export function buildDecisionEmailCopy({
   return { headline, fullMessage };
 }
 
+export async function sendDecisionEmailDetailed(
+  params: SendDecisionParams
+): Promise<EmailSendResult> {
+  const { toEmail, toName, refId } = params;
+  const validation = validateEmailAddress(toEmail);
+  if (!validation.valid) {
+    return {
+      ok: false,
+      provider: 'none',
+      status: 400,
+      error: validation.error,
+    };
+  }
+
+  const { headline, fullMessage } = buildDecisionEmailCopy(params);
+  const payload = buildEmailDeliveryPayload({
+    toEmail: validation.normalized,
+    toName: toName || 'Applicant',
+    subject: `${headline} [${refId}]`,
+    purpose: headline,
+    message: fullMessage,
+    otp: fullMessage,
+  });
+
+  return dispatchEmailWithRelay(payload);
+}
+
 /**
  * Emails the applicant / requester / reporter when an admin issues an intake
  * Approved/Rejected email decision or updates a departmental stage.
  */
 export async function sendDecisionEmail(params: SendDecisionParams): Promise<boolean> {
-  const { toEmail, toName, refId } = params;
-  if (!toEmail || !toEmail.trim()) return false;
+  const res = await sendDecisionEmailDetailed(params);
+  return res.ok;
+}
 
-  const { headline, fullMessage } = buildDecisionEmailCopy(params);
+export async function sendReportNotificationDetailed(
+  params: SendReportParams
+): Promise<EmailSendResult> {
+  const message =
+    `A new report has been submitted.\n\n` +
+    `Report ID: ${params.reportId}\n` +
+    `Constituency: ${params.constituency}\n` +
+    `Type: ${params.type}\n` +
+    `Project: ${params.project}\n` +
+    `Estimated Amount: ${params.amount}\n` +
+    `Contact Info: ${params.contact}\n` +
+    `Description:\n${params.desc}`;
 
-  // Mirror the OTP email params so any EmailJS template placeholder renders the decision cleanly.
-  const templateParams = {
-    to_email: toEmail,
-    email: toEmail,
-    user_email: toEmail,
-    to_name: toName || 'Applicant',
-    user_name: toName || 'Applicant',
-    otp: fullMessage,
-    code: fullMessage,
-    otp_code: fullMessage,
-    verification_code: fullMessage,
-    subject: `${headline} [${refId}]`,
-    purpose: headline,
-    message: fullMessage,
-    body: fullMessage,
-    from_name: 'CDF Fund Tracker',
-  };
+  const payload = buildEmailDeliveryPayload({
+    toEmail: EJS_CONFIG.adminEmail,
+    toName: 'Administrator',
+    subject: `New Corruption Report [${params.reportId}] Submitted`,
+    purpose: `Whistleblower Report ${params.reportId}`,
+    message,
+    otp: params.reportId,
+  });
 
-  try {
-    const response = await emailjs.send(
-      EJS_CONFIG.serviceId,
-      EJS_CONFIG.templateId,
-      templateParams
-    );
-    console.log('EmailJS Decision Email Success:', response.status, response.text);
-    return true;
-  } catch (error) {
-    console.error('EmailJS Decision Email Error:', error);
-    return false;
-  }
+  return dispatchEmailWithRelay(payload);
 }
 
 /**
  * Sends an email notification to the administrator when a corruption report is submitted.
  */
 export async function sendReportNotification(params: SendReportParams): Promise<boolean> {
-  const templateParams = {
-    to_email: EJS_CONFIG.adminEmail,
-    to_name: 'Administrator',
-    subject: `🚨 New Corruption Report [${params.reportId}] Submitted`,
-    message: `A new report has been submitted.\n\n` +
-             `Report ID: ${params.reportId}\n` +
-             `Constituency: ${params.constituency}\n` +
-             `Type: ${params.type}\n` +
-             `Project: ${params.project}\n` +
-             `Estimated Amount: ${params.amount}\n` +
-             `Contact Info: ${params.contact}\n` +
-             `Description:\n${params.desc}`,
-    // Alternate field names for flexibility
-    email: EJS_CONFIG.adminEmail,
-    otp: params.reportId, // Fallback if template expects an 'otp' placeholder
-  };
-
-  try {
-    const response = await emailjs.send(
-      EJS_CONFIG.serviceId,
-      EJS_CONFIG.templateId,
-      templateParams
-    );
-    console.log('EmailJS Report Notification Success:', response.status, response.text);
-    return true;
-  } catch (error) {
-    console.error('EmailJS Report Notification Error:', error);
-    return false;
-  }
+  const res = await sendReportNotificationDetailed(params);
+  return res.ok;
 }

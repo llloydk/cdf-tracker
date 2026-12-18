@@ -12,7 +12,7 @@ import {
   TenderPipelineStage,
 } from '../types';
 import { ConstituencyInfo } from '../constituencies';
-import { calculateProjectMetrics, normalizeConstituencyKey } from './cdfCalculations';
+import { calculateProjectMetrics, normalizeConstituencyKey, resolveCanonicalConstituencyName } from './cdfCalculations';
 import { filterOutDeleted, toDeletedIdSet } from './deletedRecords';
 import { inferDistrictForConstituency } from './icdfmisData';
 import {
@@ -127,9 +127,11 @@ export function buildTenderStageCascade(
   const matchedConst = constituencies.find(
     (c) => normalizeConstituencyKey(c.name) === normalizeConstituencyKey(bid.constituency)
   );
+  const resolvedConstName =
+    matchedConst?.name || resolveCanonicalConstituencyName(bid.constituency, constituencies) || bid.constituency;
   const province = matchedConst?.province || 'Lusaka';
   const mp = matchedConst?.mp || 'Area MP';
-  const district = inferDistrictForConstituency(bid.constituency, province);
+  const district = inferDistrictForConstituency(resolvedConstName, province);
   const actionDate = bid.stageUpdatedAt || bid.submittedDate || todayIso;
   const bidAmount = Math.max(0, Number(bid.bidAmount) || tenderAnnouncement?.tenderBudget || 250000);
   const sector = normalizeProjectSector(bid.sector || tenderAnnouncement?.tenderSector);
@@ -280,6 +282,9 @@ export function buildTenderStageCascade(
         idx >= 4 && existingProject.spent === 0 ? mobilizationAmount : existingProject.spent;
       const draft: Project = {
         ...existingProject,
+        constituency:
+          resolveCanonicalConstituencyName(existingProject.constituency || resolvedConstName, constituencies) ||
+          existingProject.constituency,
         contractor: bid.companyName,
         budget: existingProject.budget > 0 ? existingProject.budget : bidAmount,
         spent: nextSpent,
@@ -298,11 +303,11 @@ export function buildTenderStageCascade(
         transparencyPct: m.transparencyPct,
       };
     } else if (stage === 'Active Contract Delivery') {
-      const center = resolveConstituencyCenter(bid.constituency);
+      const center = resolveConstituencyCenter(resolvedConstName);
       const draft: Project = {
         id: targetProjectId,
         name: bid.tenderTitle,
-        constituency: matchedConst?.name || bid.constituency,
+        constituency: resolvedConstName,
         province,
         sector,
         budget: bidAmount,
@@ -525,6 +530,10 @@ export function mergeTenderProjects(
       const nextSpent = upd.spent > cur.spent ? upd.spent : cur.spent;
       const draft: Project = {
         ...cur,
+        constituency:
+          upd.constituency ||
+          resolveCanonicalConstituencyName(cur.constituency, constituencies) ||
+          cur.constituency,
         contractor: upd.contractor || cur.contractor,
         spent: nextSpent,
         baseSpent: cur.spent === 0 && nextSpent > 0 ? nextSpent : cur.baseSpent,

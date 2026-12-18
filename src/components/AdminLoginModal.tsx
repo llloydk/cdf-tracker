@@ -3,13 +3,14 @@ import { Shield, Eye, EyeOff } from 'lucide-react';
 import { ConstituencyInfo } from '../constituencies';
 import { LiveUpdate, SystemUser } from '../types';
 import { hashPassword } from '../utils';
-import { sendOtpEmail } from '../lib/emailService';
+import { sendOtpEmailDetailed } from '../lib/emailService';
 
 interface AdminLoginModalProps {
   constituencies: ConstituencyInfo[];
   onClose: () => void;
   onLoginSuccess: (user: SystemUser, auditDescription: string, actorOverride: string, constituency: string) => void;
   onLogFailedLogin: (targetId: string, targetName: string, description: string, constituency: string) => void;
+  onSwitchToCitizenLogin?: () => void;
 }
 
 const STATIC_CREDS: Record<string, { hash: string; name: string; role: 'Admin' | 'Officer' | 'ACC' }> = {
@@ -23,6 +24,7 @@ export const AdminLoginModal: React.FC<AdminLoginModalProps> = ({
   onClose,
   onLoginSuccess,
   onLogFailedLogin,
+  onSwitchToCitizenLogin,
 }) => {
   const [loginMode, setLoginMode] = useState<'national' | 'constituency'>('national');
   const [usernameInput, setUsernameInput] = useState('');
@@ -112,16 +114,18 @@ export const AdminLoginModal: React.FC<AdminLoginModalProps> = ({
     setConstOtpSent(true);
 
     try {
-      const success = await sendOtpEmail({
+      const emailRes = await sendOtpEmailDetailed({
         toEmail: cleanEmail,
         toName: `${targetConst} Admin`,
         otp,
         purpose: 'Admin Login',
       });
-      if (success) {
-        setConstOtpNotice(`📧 Verification code sent to ${cleanEmail}. Check your inbox or spam folder.`);
+      if (emailRes.ok) {
+        setConstOtpNotice(`📧 Verification code sent to ${cleanEmail} (${emailRes.provider}). Check your inbox or spam folder.`);
       } else {
-        setConstOtpNotice(`🔑 Simulation OTP code for ${cleanEmail}: ${otp}`);
+        setConstOtpNotice(
+          `🔑 Simulation OTP code for ${cleanEmail}: ${otp} (${emailRes.error || 'configure SMTP or Resend secrets for direct inbox delivery'})`
+        );
       }
     } finally {
       setConstSendingOtp(false);
@@ -348,6 +352,19 @@ export const AdminLoginModal: React.FC<AdminLoginModalProps> = ({
                 </div>
               </form>
             )}
+          </div>
+        )}
+
+        {onSwitchToCitizenLogin && (
+          <div className="pt-3 border-t border-bo text-center">
+            <button
+              type="button"
+              data-testid="switch-to-citizen-login-btn"
+              onClick={onSwitchToCitizenLogin}
+              className="text-xs font-semibold text-forest hover:underline cursor-pointer"
+            >
+              Citizen Account? Log in to My Dashboard →
+            </button>
           </div>
         )}
       </div>

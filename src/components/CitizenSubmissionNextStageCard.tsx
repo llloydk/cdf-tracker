@@ -2,36 +2,51 @@ import React from 'react';
 import { Bell, CheckCircle2, ArrowRight, Landmark } from 'lucide-react';
 import { Application } from '../types';
 import { getStageRouteDescriptor, WorkflowKind } from '../lib/stageWorkflowRouting';
+import { getRecordTrackingCode } from '../lib/statusTracker';
+import { QrVerificationPass } from './QrVerificationPass';
 
 interface CitizenSubmissionNextStageCardProps {
   kind: WorkflowKind;
   refId: string;
+  trackingCode?: string;
   title: string;
   constituency: string;
   stage: string;
+  status?: string;
   appCategory?: Application['category'];
+  onOpenLiveDashboard?: (refId: string) => void;
 }
+
+const KIND_HUMAN_LABEL: Record<WorkflowKind, string> = {
+  application: 'CDF Support Application',
+  request: 'Community Project Request',
+  tender: 'Contractor Tender Bid',
+};
 
 export const CitizenSubmissionNextStageCard: React.FC<CitizenSubmissionNextStageCardProps> = ({
   kind,
   refId,
+  trackingCode,
   title,
   constituency,
   stage,
+  status = 'Pending',
   appCategory,
+  onOpenLiveDashboard,
 }) => {
   const route = getStageRouteDescriptor(kind, stage, appCategory);
+  const resolvedCode = getRecordTrackingCode(refId, trackingCode);
 
   return (
     <div
       data-testid={`submission-landed-card-${kind}`}
-      className="border border-emerald-200 bg-emerald-50/70 rounded-xl p-4 space-y-2.5 text-xs"
+      className="border border-emerald-200 bg-emerald-50/70 rounded-xl p-4 space-y-3 text-xs"
     >
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="font-bold text-emerald-950 flex items-center gap-1.5">
+        <div className="font-bold text-emerald-950 flex flex-wrap items-center gap-1.5">
           <CheckCircle2 className="w-4 h-4 text-emerald-700 shrink-0" />
           <span>
-            Submission Landed ({refId}) · {constituency}
+            Submission Landed ({refId} · Code {resolvedCode}) · {constituency}
           </span>
         </div>
         <span className="font-mono text-[11px] font-semibold text-emerald-900 bg-white border border-emerald-200 px-2 py-0.5 rounded-md tabular-nums">
@@ -83,6 +98,19 @@ export const CitizenSubmissionNextStageCard: React.FC<CitizenSubmissionNextStage
       <p className="text-[11px] text-emerald-950 leading-relaxed pt-0.5">
         {route.citizenIndication}
       </p>
+
+      <QrVerificationPass
+        refId={refId}
+        trackingCode={resolvedCode}
+        kindLabel={KIND_HUMAN_LABEL[kind]}
+        title={title}
+        constituency={constituency}
+        status={status}
+        stageLabel={route.stage}
+        submittedDate={new Date().toISOString().split('T')[0]}
+        onOpenLiveDashboard={onOpenLiveDashboard}
+        compact
+      />
     </div>
   );
 };

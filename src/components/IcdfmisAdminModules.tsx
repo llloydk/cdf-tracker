@@ -16,6 +16,9 @@ import { resolveTenderStage } from '../lib/tenderPipeline';
 import type { AdminWorkflowTabId } from '../lib/stageWorkflowRouting';
 import { TreasuryVoucherReleaseModal } from './TreasuryVoucherReleaseModal';
 import type { ReviewableIcdfmisModuleRecord } from './IcdfmisRecordReviewModal';
+import { QrTrackingModalTrigger } from './QrTrackingModalTrigger';
+import { getRecordTrackingCode } from '../lib/statusTracker';
+import { matchesRecordSearch } from '../lib/trackingCode';
 import { ConstituencyInfo } from '../constituencies';
 import {
   GRZ_ICDFMIS_PROVINCES,
@@ -81,6 +84,7 @@ interface WdcAppraisalsProps {
     preferredKind?: 'Application' | 'Request' | 'Tender'
   ) => void;
   onReviewModuleRecord?: (record: ReviewableIcdfmisModuleRecord) => void;
+  onOpenLiveDashboard?: (codeOrId: string) => void;
 }
 
 export const IcdfmisWdcAppraisalsPanel: React.FC<WdcAppraisalsProps> = ({
@@ -100,6 +104,7 @@ export const IcdfmisWdcAppraisalsPanel: React.FC<WdcAppraisalsProps> = ({
   onDeleteCommittee,
   onReviewLinkedItem,
   onReviewModuleRecord,
+  onOpenLiveDashboard,
 }) => {
   const [subMode, setSubMode] = useState<'appraisals' | 'committees'>('appraisals');
   const [stageFilter, setStageFilter] = useState<string>('ALL');
@@ -153,11 +158,16 @@ export const IcdfmisWdcAppraisalsPanel: React.FC<WdcAppraisalsProps> = ({
   }, [appraisals]);
 
   const filteredAppraisals = useMemo(() => {
-    const q = searchQuery.trim().toLowerCase();
+    const q = searchQuery.trim();
     return appraisals.filter((a) => {
       if (stageFilter !== 'ALL' && a.stage !== stageFilter) return false;
-      if (q && !`${a.targetTitle} ${a.constituency} ${a.wardName} ${a.component} ${a.remarks}`.toLowerCase().includes(q)) {
-        return false;
+      if (q) {
+        return matchesRecordSearch(q, {
+          id: a.targetId || a.id,
+          trackingCode: getRecordTrackingCode(a.targetId || a.id),
+          extraIds: [a.id, a.targetId],
+          textFields: [a.targetTitle, a.constituency, a.wardName, a.component, a.remarks],
+        });
       }
       return true;
     });
@@ -377,7 +387,7 @@ export const IcdfmisWdcAppraisalsPanel: React.FC<WdcAppraisalsProps> = ({
                   type="text"
                   value={searchQuery}
                   onChange={(e) => setSearchQuery(e.target.value)}
-                  placeholder="Search project, ward, applicant or remarks..."
+                  placeholder="Search Tracking Code (TRK-...), project, ward, applicant or remarks..."
                   className="w-full pl-8 pr-3 py-2 text-xs bg-slate-50 border border-bo rounded-xl focus:bg-white focus:outline-none focus:border-forest"
                 />
               </div>
@@ -412,8 +422,19 @@ export const IcdfmisWdcAppraisalsPanel: React.FC<WdcAppraisalsProps> = ({
                       <tr key={a.id} className="hover:bg-slate-50/70">
                         <td className="p-2.5">
                           <div className="font-bold text-ink">{a.targetTitle}</div>
-                          <div className="text-[11px] text-mu">
-                            {a.constituency} · {a.wardName} · {a.targetId}
+                          <div className="text-[11px] text-mu flex flex-wrap items-center gap-1.5 mt-0.5">
+                            <span>{a.constituency} · {a.wardName} · {a.targetId}</span>
+                            <QrTrackingModalTrigger
+                              refId={a.targetId || a.id}
+                              trackingCode={getRecordTrackingCode(a.targetId || a.id)}
+                              kindLabel={a.targetType || 'Appraisal'}
+                              title={a.targetTitle}
+                              constituency={a.constituency}
+                              status={a.stage}
+                              stageLabel={a.stage}
+                              submittedDate={a.date}
+                              onOpenLiveDashboard={onOpenLiveDashboard}
+                            />
                           </div>
                         </td>
                         <td className="p-2.5">
@@ -979,6 +1000,8 @@ interface ContractsIpcProps {
   ) => void;
   onReviewModuleRecord?: (record: ReviewableIcdfmisModuleRecord) => void;
   onOpenCashbook?: (targetVoucherId?: string) => void;
+  onOpenGeoProofUpload?: (projectId: string) => void;
+  onOpenLiveDashboard?: (codeOrId: string) => void;
 }
 
 export const IcdfmisContractsIpcPanel: React.FC<ContractsIpcProps> = ({
@@ -993,6 +1016,8 @@ export const IcdfmisContractsIpcPanel: React.FC<ContractsIpcProps> = ({
   onReviewLinkedItem,
   onReviewModuleRecord,
   onOpenCashbook,
+  onOpenGeoProofUpload,
+  onOpenLiveDashboard,
 }) => {
   const [search, setSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState('ALL');
@@ -1012,11 +1037,16 @@ export const IcdfmisContractsIpcPanel: React.FC<ContractsIpcProps> = ({
   const summary = useMemo(() => computeIpcFinancialSummary(contracts), [contracts]);
 
   const filtered = useMemo(() => {
-    const q = search.trim().toLowerCase();
+    const q = search.trim();
     return contracts.filter((c) => {
       if (statusFilter !== 'ALL' && c.ipcStatus !== statusFilter) return false;
-      if (q && !`${c.projectName} ${c.contractorName} ${c.constituency} ${c.ipcNumber}`.toLowerCase().includes(q)) {
-        return false;
+      if (q) {
+        return matchesRecordSearch(q, {
+          id: c.projectId || c.id,
+          trackingCode: getRecordTrackingCode(c.projectId || c.id),
+          extraIds: [c.id, c.projectId, c.ipcNumber],
+          textFields: [c.projectName, c.contractorName, c.constituency, c.ipcNumber, c.contractorGrade],
+        });
       }
       return true;
     });
@@ -1116,7 +1146,7 @@ export const IcdfmisContractsIpcPanel: React.FC<ContractsIpcProps> = ({
                 type="text"
                 value={search}
                 onChange={(e) => setSearch(e.target.value)}
-                placeholder="Search contractor or project..."
+                placeholder="Search TRK code, contractor or project..."
                 className="text-xs bg-slate-50 border border-bo rounded-xl px-3 py-1.5"
               />
               <select
@@ -1152,7 +1182,20 @@ export const IcdfmisContractsIpcPanel: React.FC<ContractsIpcProps> = ({
                     <tr key={c.id} className="hover:bg-slate-50/70">
                       <td className="p-2.5">
                         <div className="font-bold text-ink">{c.projectName}</div>
-                        <div className="text-[11px] text-mu">{c.contractorName} · {c.constituency}</div>
+                        <div className="text-[11px] text-mu flex flex-wrap items-center gap-1.5 mt-0.5">
+                          <span>{c.contractorName} · {c.constituency}</span>
+                          <QrTrackingModalTrigger
+                            refId={c.projectId || c.id}
+                            trackingCode={getRecordTrackingCode(c.projectId || c.id)}
+                            kindLabel="Contract & IPC"
+                            title={c.projectName}
+                            constituency={c.constituency}
+                            status={c.ipcStatus}
+                            stageLabel={`${c.ipcNumber} (${c.ipcStatus})`}
+                            submittedDate={c.completionDate}
+                            onOpenLiveDashboard={onOpenLiveDashboard}
+                          />
+                        </div>
                       </td>
                       <td className="p-2.5">
                         <div className="font-medium text-ink">{c.contractType} · {c.ipcNumber}</div>
@@ -1174,6 +1217,19 @@ export const IcdfmisContractsIpcPanel: React.FC<ContractsIpcProps> = ({
                         </span>
                       </td>
                       <td className="p-2.5 text-right space-x-1 whitespace-nowrap">
+                        {onOpenGeoProofUpload && c.projectId && (
+                          <button
+                            type="button"
+                            onClick={() => onOpenGeoProofUpload(c.projectId)}
+                            className="bg-slate-50 hover:bg-emerald-50 text-forest border border-bo hover:border-emerald-300 text-[10px] font-semibold px-2 py-1 rounded-lg cursor-pointer whitespace-nowrap"
+                          >
+                            {(() => {
+                              const proj = projects.find((p) => p.id === c.projectId);
+                              const verifiedCount = (proj?.milestonePhotos || []).filter((ph) => ph.gpsVerified || ph.gpsStatus === 'verified').length;
+                              return `Geo-Proof (${verifiedCount})`;
+                            })()}
+                          </button>
+                        )}
                         {c.ipcStatus !== 'Paid' && (() => {
                           const linkedBid = tenderBids.find(
                             (b) => c.id === `CTR-TND-${b.id}` || (b.linkedProjectId && b.linkedProjectId === c.projectId)
@@ -1440,6 +1496,7 @@ interface CashbookVouchersProps {
   onClearFocusedVoucher?: () => void;
   onDeleteVoucher: (id: string) => Promise<void>;
   onNavigateAdminTab?: (tabId: AdminWorkflowTabId, focusTargetId?: string) => void;
+  onOpenLiveDashboard?: (codeOrId: string) => void;
 }
 
 export const IcdfmisCashbookVouchersPanel: React.FC<CashbookVouchersProps> = ({
@@ -1458,8 +1515,10 @@ export const IcdfmisCashbookVouchersPanel: React.FC<CashbookVouchersProps> = ({
   onClearFocusedVoucher,
   onDeleteVoucher,
   onNavigateAdminTab,
+  onOpenLiveDashboard,
 }) => {
   const [kindFilter, setKindFilter] = useState('ALL');
+  const [voucherSearch, setVoucherSearch] = useState('');
   const [entryKind, setEntryKind] = useState<CashbookVoucherRecord['entryKind']>('Payment Voucher');
   const [accountType, setAccountType] = useState<IcdfmisCdfAccountType>('Community Projects Account');
   const [constituency, setConstituency] = useState(constScope || constituencies[0]?.name || 'Lusaka Central');
@@ -1487,7 +1546,23 @@ export const IcdfmisCashbookVouchersPanel: React.FC<CashbookVouchersProps> = ({
   );
 
   const filteredVouchers = useMemo(() => {
-    const base = kindFilter === 'ALL' ? [...vouchers] : vouchers.filter((v) => v.entryKind === kindFilter);
+    const q = voucherSearch.trim();
+    const base = (kindFilter === 'ALL' ? [...vouchers] : vouchers.filter((v) => v.entryKind === kindFilter)).filter((v) => {
+      if (!q) return true;
+      const linkedRef = v.id.startsWith('PV-TND-')
+        ? v.id.replace(/^PV-TND-/, '')
+        : v.id.startsWith('PV-IPC-')
+          ? v.id.replace(/^PV-IPC-/, '')
+          : v.id.startsWith('PV-')
+            ? v.id.replace(/^PV-/, '')
+            : undefined;
+      return matchesRecordSearch(q, {
+        id: linkedRef || v.id,
+        trackingCode: getRecordTrackingCode(linkedRef || v.id),
+        extraIds: [v.id, v.voucherNo, linkedRef],
+        textFields: [v.payeeOrSource, v.particulars, v.constituency, v.accountType, v.district],
+      });
+    });
     const rank: Record<CashbookVoucherRecord['status'], number> = {
       'LA Approved': 0,
       'Audit Verified': 1,
@@ -1495,7 +1570,7 @@ export const IcdfmisCashbookVouchersPanel: React.FC<CashbookVouchersProps> = ({
       Paid: 3,
     };
     return base.sort((a, b) => (rank[a.status] ?? 9) - (rank[b.status] ?? 9));
-  }, [vouchers, kindFilter]);
+  }, [vouchers, kindFilter, voucherSearch]);
 
   const pendingReleaseVouchers = useMemo(
     () => vouchers.filter((v) => v.entryKind === 'Payment Voucher' && v.status !== 'Paid'),
@@ -1667,6 +1742,17 @@ export const IcdfmisCashbookVouchersPanel: React.FC<CashbookVouchersProps> = ({
             </div>
           </div>
 
+          <div className="relative">
+            <Search className="w-3.5 h-3.5 text-mu absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+            <input
+              type="text"
+              value={voucherSearch}
+              onChange={(e) => setVoucherSearch(e.target.value)}
+              placeholder="Search voucher by Tracking Code (TRK-...), Voucher No, Ref ID, Payee, or Constituency..."
+              className="w-full pl-8 pr-3 py-1.5 text-xs bg-slate-50 border border-bo rounded-xl focus:bg-white focus:outline-none focus:border-forest"
+            />
+          </div>
+
           {pendingReleaseVouchers.length > 0 && (
             <div className="bg-indigo-50/70 border border-indigo-200 rounded-xl px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
               <span className="font-semibold text-indigo-950">
@@ -1710,11 +1796,22 @@ export const IcdfmisCashbookVouchersPanel: React.FC<CashbookVouchersProps> = ({
                     <tr key={v.id} className="hover:bg-slate-50/70">
                       <td className="p-2.5">
                         <div className="font-mono font-bold text-ink">{v.voucherNo}</div>
-                        <div className="text-[11px] text-mu flex flex-wrap items-center gap-1">
+                        <div className="text-[11px] text-mu flex flex-wrap items-center gap-1.5 mt-0.5">
                           <span>{v.entryKind} · {v.date}</span>
                           {linkedRef && (
                             <span className="font-mono font-semibold text-forest">· {linkedRef}</span>
                           )}
+                          <QrTrackingModalTrigger
+                            refId={linkedRef || v.id}
+                            trackingCode={getRecordTrackingCode(linkedRef || v.id)}
+                            kindLabel={v.entryKind}
+                            title={`${v.voucherNo} — ${v.payeeOrSource}`}
+                            constituency={v.constituency}
+                            status={v.status}
+                            stageLabel={v.status}
+                            submittedDate={v.date}
+                            onOpenLiveDashboard={onOpenLiveDashboard}
+                          />
                         </div>
                       </td>
                       <td className="p-2.5">
