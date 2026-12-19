@@ -204,11 +204,10 @@ export interface PaymentMethod {
 export interface CitizenAccount {
   email: string;
   name: string;
-  /** Login identifier used for the fast username+password path (premium citizens). Defaults to the email's local part if not set explicitly. */
+  /** Login identifier used for the username+password path (premium citizens). */
   username: string;
-  /** SHA-256 hash of the citizen's password — the plaintext is never stored or transmitted anywhere. */
-  passwordHash: string;
   wallet: string;
+  walletMasked?: string;
   plan: 'monthly' | 'yearly';
   amount: number;
   verified: boolean;

@@ -1,13 +1,10 @@
 import React, { useState, useEffect } from 'react';
-import { doc, getDoc } from 'firebase/firestore';
-import { db } from '../lib/firebase';
 import { CitizenAccount } from '../types';
-import { hashPassword } from '../utils';
-import { sendOtpEmailDetailed } from '../lib/emailService';
+import { API_BASE_URL } from '../lib/apiBase';
 
 interface CitizenLoginModalProps {
   onClose: () => void;
-  onLoginSuccess: (account: CitizenAccount, methodDescription: string) => void;
+  onLoginSuccess: (account: CitizenAccount, token: string, methodDescription: string) => void;
   onLogFailedLogin: (email: string, name: string) => void;
 }
 
@@ -21,10 +18,9 @@ export const CitizenLoginModal: React.FC<CitizenLoginModalProps> = ({
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
   const [otpInput, setOtpInput] = useState('');
-  const [generatedOtp, setGeneratedOtp] = useState('');
   const [error, setError] = useState('');
   const [otpNotice, setOtpNotice] = useState('');
-  const [foundAccount, setFoundAccount] = useState<CitizenAccount | null>(null);
+  const [accountDisplayName, setAccountDisplayName] = useState('');
   const [busy, setBusy] = useState(false);
 
   useEffect(() => {
@@ -46,41 +42,44 @@ export const CitizenLoginModal: React.FC<CitizenLoginModalProps> = ({
     setUsername('');
     setPassword('');
     setOtpInput('');
-    setGeneratedOtp('');
-    setFoundAccount(null);
+    setAccountDisplayName('');
     setBusy(true);
     try {
-      const snap = await getDoc(doc(db, 'citizens', cleanEmail));
-      if (!snap.exists()) {
-        setError('No account found for that email. Use the signup flow above to register first.');
+      const res = await fetch(`${API_BASE_URL}/api/auth/citizen/lookup`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email: cleanEmail }),
+      });
+      const data = await res.json();
+      if (!res.ok || !data?.ok) {
+        setError(data?.error || 'Could not verify account status right now.');
         return;
       }
-      const account = snap.data() as CitizenAccount;
-      setFoundAccount(account);
+      if (!data.exists) {
+        setError('No account found for that email. Use the signup flow to register first.');
+        return;
+      }
 
-      if (account.premium && account.passwordHash) {
+      setAccountDisplayName(String(data.name || 'Citizen'));
+
+      if (data.loginMethod === 'password') {
         setStage('password');
       } else {
-        const otp = Math.floor(100000 + Math.random() * 900000).toString();
-        setGeneratedOtp(otp);
-        const emailRes = await sendOtpEmailDetailed({
-          toEmail: account.email,
-          toName: account.name,
-          otp,
-          purpose: 'Citizen Login',
+        const otpRes = await fetch(`${API_BASE_URL}/api/auth/citizen/otp/request`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ email: cleanEmail }),
         });
-        if (emailRes.ok) {
-          setOtpNotice(`📧 A login verification code was sent to ${account.email} (${emailRes.provider}). Check your inbox or spam folder.`);
-        } else {
-          setOtpNotice(
-            `🔑 Simulation OTP code for ${account.email}: ${otp} (${emailRes.error || 'email relay unavailable'})`
-          );
+        const otpData = await otpRes.json();
+        if (!otpRes.ok || !otpData?.ok) {
+          setError(otpData?.error || 'Could not send login code right now.');
+          return;
         }
+        setOtpNotice(otpData.message || 'A login verification code was sent to your email.');
         setStage('otp');
       }
-    } catch (err) {
-      console.error(err);
-      setError('Could not reach the database — please check your connection and try again.');
+    } catch {
+      setError('Could not reach the authentication server — please check your connection and try again.');
     } finally {
       setBusy(false);
     }
@@ -88,29 +87,74 @@ export const CitizenLoginModal: React.FC<CitizenLoginModalProps> = ({
 
   const handlePasswordSubmit = async () => {
     setError('');
-    if (!foundAccount) return;
+    const cleanEmail = email.trim().toLowerCase();
     if (!username.trim() || !password) {
       setError('Enter both your username and password.');
       return;
     }
-    const inputHash = await hashPassword(password);
-    const usernameMatches = username.trim().toLowerCase() === foundAccount.username.toLowerCase();
-    const passwordMatches = inputHash === foundAccount.passwordHash;
-    if (usernameMatches && passwordMatches) {
-      onLoginSuccess(foundAccount, 'Citizen signed in with username & password');
-    } else {
-      setError('Incorrect username or password.');
-      onLogFailedLogin(foundAccount.email, foundAccount.name);
+
+    setBusy(true);
+    try {
+      const res = await fetch(`${API_BASE_URL}/api/auth/citizen/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          email: cleanEmail,
+          username: username.trim(),
+          password,
+        }),
+      });
+      const data = await res.json();
+      if (res.ok && data?.ok && data?.token && data?.account) {
+        onLoginSuccess(
+          data.account as CitizenAccount,
+          String(data.token),
+          'Citizen signed in with server-verified password'
+        );
+      } else {
+        setError(data?.error || 'Incorrect username or password.');
+        onLogFailedLogin(cleanEmail, accountDisplayName || 'Citizen');
+      }
+    } catch {
+      setError('Could not reach the authentication server.');
+    } finally {
+      setBusy(false);
     }
   };
 
-  const handleOtpSubmit = () => {
+  const handleOtpSubmit = async () => {
     setError('');
-    if (!foundAccount) return;
-    if (otpInput.trim() === generatedOtp) {
-      onLoginSuccess(foundAccount, 'Citizen signed in with email verification code');
-    } else {
-      setError('Incorrect verification code.');
+    const cleanEmail = email.trim().toLowerCase();
+    const cleanCode = otpInput.replace(/\D/g, '').trim();
+    if (cleanCode.length !== 6) {
+      setError('Enter the 6-digit verification code from your email.');
+      return;
+    }
+
+    setBusy(true);
+    try {
+      const res = await fetch(`${API_BASE_URL}/api/auth/citizen/otp/verify`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          email: cleanEmail,
+          code: cleanCode,
+        }),
+      });
+      const data = await res.json();
+      if (res.ok && data?.ok && data?.token && data?.account) {
+        onLoginSuccess(
+          data.account as CitizenAccount,
+          String(data.token),
+          'Citizen signed in with server-verified email code'
+        );
+      } else {
+        setError(data?.error || 'Incorrect or expired verification code.');
+      }
+    } catch {
+      setError('Could not reach the authentication server.');
+    } finally {
+      setBusy(false);
     }
   };
 
@@ -123,7 +167,7 @@ export const CitizenLoginModal: React.FC<CitizenLoginModalProps> = ({
     >
       <div className="bg-white w-full max-w-sm rounded-2xl shadow-2xl overflow-hidden animate-modal-panel">
         <div className="p-5 border-b border-bo flex items-center justify-between">
-          <h3 className="font-serif font-bold text-lg">👤 Citizen Log In</h3>
+          <h3 className="font-serif font-bold text-lg">Citizen Log In</h3>
           <button
             type="button"
             onClick={onClose}
@@ -144,7 +188,7 @@ export const CitizenLoginModal: React.FC<CitizenLoginModalProps> = ({
               className="space-y-4"
             >
               <p className="text-xs text-mu">
-                Enter the email you registered with. Premium citizens log straight in with a password; free citizens verify with a one-time code, same as signup.
+                Enter the email you registered with. Premium citizens sign in with their password; free citizens receive a single-use email code.
               </p>
               <div className="space-y-1">
                 <label className="text-xs text-mu font-semibold block">Email Address</label>
@@ -155,13 +199,13 @@ export const CitizenLoginModal: React.FC<CitizenLoginModalProps> = ({
                   autoCapitalize="none"
                   autoCorrect="off"
                   spellCheck={false}
-                  placeholder="e.g. mary@example.com"
+                  placeholder="name@example.com"
                   value={email}
                   onChange={(e) => {
                     setEmail(e.target.value);
                     setUsername('');
                     setPassword('');
-                    setFoundAccount(null);
+                    setAccountDisplayName('');
                     setError('');
                   }}
                   className="w-full px-3 py-2 border border-bo rounded-xl text-sm focus:outline-none focus:border-sky-500"
@@ -178,7 +222,7 @@ export const CitizenLoginModal: React.FC<CitizenLoginModalProps> = ({
             </form>
           )}
 
-          {stage === 'password' && foundAccount && (
+          {stage === 'password' && (
             <form
               onSubmit={(e) => {
                 e.preventDefault();
@@ -187,7 +231,7 @@ export const CitizenLoginModal: React.FC<CitizenLoginModalProps> = ({
               className="space-y-4"
             >
               <p className="text-xs text-mu">
-                Welcome back, <strong>{foundAccount.name}</strong> 💎 — enter your username and password to continue.
+                Welcome back, <strong>{accountDisplayName}</strong> — enter your username and password to continue.
               </p>
               <div className="space-y-1">
                 <label className="text-xs text-mu font-semibold block">Username</label>
@@ -217,14 +261,15 @@ export const CitizenLoginModal: React.FC<CitizenLoginModalProps> = ({
               {error && <div className="text-xs text-red-600 bg-red-50 p-3 rounded-lg font-medium">{error}</div>}
               <button
                 type="submit"
-                className="w-full bg-sky-600 hover:bg-sky-500 text-white py-2.5 rounded-xl text-sm font-semibold cursor-pointer transition-colors"
+                disabled={busy}
+                className="w-full bg-sky-600 hover:bg-sky-500 disabled:opacity-60 text-white py-2.5 rounded-xl text-sm font-semibold cursor-pointer transition-colors"
               >
-                Log In
+                {busy ? 'Verifying…' : 'Log In'}
               </button>
             </form>
           )}
 
-          {stage === 'otp' && foundAccount && (
+          {stage === 'otp' && (
             <form
               onSubmit={(e) => {
                 e.preventDefault();
@@ -233,10 +278,10 @@ export const CitizenLoginModal: React.FC<CitizenLoginModalProps> = ({
               className="space-y-4"
             >
               <p className="text-xs text-mu text-center">
-                A login verification code was sent to <strong>{foundAccount.email}</strong>.
+                Enter the 6-digit single-use verification code sent to your email.
               </p>
               {otpNotice && (
-                <div className="text-xs text-amber-900 bg-amber-50 border border-amber-200 p-2.5 rounded-lg font-medium text-center">
+                <div className="text-xs text-emerald-900 bg-emerald-50 border border-emerald-200 p-2.5 rounded-lg font-medium text-center">
                   {otpNotice}
                 </div>
               )}
@@ -247,15 +292,16 @@ export const CitizenLoginModal: React.FC<CitizenLoginModalProps> = ({
                 placeholder="000000"
                 maxLength={6}
                 value={otpInput}
-                onChange={(e) => setOtpInput(e.target.value)}
+                onChange={(e) => setOtpInput(e.target.value.replace(/\D/g, '').slice(0, 6))}
                 className="px-4 py-3 border border-bo rounded-xl text-2xl font-bold tracking-widest text-center w-full focus:outline-none focus:border-sky-500"
               />
               {error && <div className="text-xs text-red-600 bg-red-50 p-3 rounded-lg font-medium">{error}</div>}
               <button
                 type="submit"
-                className="w-full bg-sky-600 hover:bg-sky-500 text-white py-2.5 rounded-xl text-sm font-semibold cursor-pointer transition-colors"
+                disabled={busy}
+                className="w-full bg-sky-600 hover:bg-sky-500 disabled:opacity-60 text-white py-2.5 rounded-xl text-sm font-semibold cursor-pointer transition-colors"
               >
-                Verify Code & Log In
+                {busy ? 'Verifying…' : 'Verify Code & Log In'}
               </button>
             </form>
           )}

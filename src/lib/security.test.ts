@@ -1,0 +1,145 @@
+import { describe, it } from 'node:test';
+import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import {
+  decryptAesGcm,
+  encryptAesGcm,
+  EncryptedAuthVault,
+  hashPasswordScrypt,
+  LoginLockoutTracker,
+  maskEmail,
+  maskWalletOrPhone,
+  OtpChallengeManager,
+  SessionTokenManager,
+  verifyPasswordScrypt,
+  verifySecretConstantTime,
+} from '../server/security';
+
+describe('server security cryptography & vault', () => {
+  it('hashes passwords with unique salted scrypt digests and rejects wrong passwords', async () => {
+    const h1 = await hashPasswordScrypt('StrongPass#2026');
+    const h2 = await hashPasswordScrypt('StrongPass#2026');
+    assert.ok(h1.startsWith('scrypt$16384$8$1$'));
+    assert.notEqual(h1, h2, 'each password hash must use a fresh random salt');
+    assert.equal(await verifyPasswordScrypt('StrongPass#2026', h1), true);
+    assert.equal(await verifyPasswordScrypt('WrongPass#2026', h1), false);
+    assert.equal(await verifyPasswordScrypt('StrongPass#2026', 'tampered'), false);
+  });
+
+  it('performs constant-time secret comparison safely across lengths', () => {
+    assert.equal(verifySecretConstantTime('top-secret-key', 'top-secret-key'), true);
+    assert.equal(verifySecretConstantTime('top-secret-ke', 'top-secret-key'), false);
+    assert.equal(verifySecretConstantTime('', 'top-secret-key'), false);
+  });
+
+  it('encrypts and decrypts with AES-256-GCM using unique IVs and detects tampering', () => {
+    const key = crypto.randomBytes(32);
+    const enc1 = encryptAesGcm('NRC:234561/10/1', key);
+    const enc2 = encryptAesGcm('NRC:234561/10/1', key);
+    assert.notEqual(enc1, enc2, 'IV must be unique per encryption');
+    assert.equal(decryptAesGcm(enc1, key), 'NRC:234561/10/1');
+
+    const parts = enc1.split(':');
+    const tamperedCipher = parts[3].slice(0, -2) + (parts[3].endsWith('00') ? 'ff' : '00');
+    assert.throws(() => decryptAesGcm(`${parts[0]}:${parts[1]}:${parts[2]}:${tamperedCipher}`, key));
+    assert.throws(() => decryptAesGcm(enc1, crypto.randomBytes(32)));
+  });
+
+  it('issues, verifies, rejects tampered, and revokes HMAC-SHA256 session tokens', () => {
+    const mgr = new SessionTokenManager('test-session-secret-key-at-least-32-chars');
+    const { token, payload } = mgr.issue({
+      sub: 'officer_zm',
+      role: 'Admin',
+      name: 'System Admin',
+    }, 60);
+
+    const verified = mgr.verify(token);
+    assert.ok(verified);
+    assert.equal(verified?.sub, payload.sub);
+    assert.equal(verified?.role, 'Admin');
+
+    const [h, p, s] = token.split('.');
+    const forgedPayload = Buffer.from(JSON.stringify({ ...payload, role: 'Admin', sub: 'hacker' })).toString('base64url');
+    assert.equal(mgr.verify(`${h}.${forgedPayload}.${s}`), null);
+
+    assert.equal(mgr.revoke(token), true);
+    assert.equal(mgr.verify(token), null);
+  });
+
+  it('generates CSPRNG OTPs, enforces single-use, and locks out after 5 wrong tries', () => {
+    const otpMgr = new OtpChallengeManager();
+    const issued = otpMgr.issue('user@example.zm', 'login', { cooldownMs: 0 });
+    assert.equal(issued.ok, true);
+    if (!issued.ok) return;
+    assert.match(issued.code, /^\d{6}$/);
+
+    const wrong = issued.code === '000000' ? '111111' : '000000';
+    for (let i = 0; i < 5; i++) {
+      const res = otpMgr.verify('user@example.zm', 'login', wrong);
+      assert.equal(res.ok, false);
+      if (i === 4) {
+        assert.equal(res.locked, true);
+      }
+    }
+    assert.equal(otpMgr.verify('user@example.zm', 'login', issued.code).ok, false);
+
+    const fresh = otpMgr.issue('second@example.zm', 'login', { cooldownMs: 0 });
+    assert.equal(fresh.ok, true);
+    if (!fresh.ok) return;
+    assert.equal(otpMgr.verify('second@example.zm', 'login', fresh.code).ok, true);
+    assert.equal(otpMgr.verify('second@example.zm', 'login', fresh.code).ok, false);
+  });
+
+  it('locks accounts after repeated failed login attempts and clears on reset', () => {
+    const tracker = new LoginLockoutTracker(3, 60_000, 60_000);
+    assert.equal(tracker.checkLocked('officer').locked, false);
+    assert.equal(tracker.recordFailure('officer').locked, false);
+    assert.equal(tracker.recordFailure('officer').locked, false);
+    assert.equal(tracker.recordFailure('officer').locked, true);
+    assert.equal(tracker.checkLocked('officer').locked, true);
+    tracker.reset('officer');
+    assert.equal(tracker.checkLocked('officer').locked, false);
+  });
+
+  it('persists auth vault encrypted at rest so plaintext credentials never hit disk', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cdf-vault-test-'));
+    try {
+      const key = crypto.randomBytes(32);
+      const vault = new EncryptedAuthVault({ vaultDir: tmpDir, encryptionKey: key });
+      const data = vault.read();
+      data.citizenAccounts['mary@example.zm'] = {
+        email: 'mary@example.zm',
+        name: 'Mary Phiri',
+        username: 'mary',
+        passwordHash: await hashPasswordScrypt('MySecret!99'),
+        walletEnc: vault.encryptSensitiveField('0977123456'),
+        plan: 'monthly',
+        amount: 50,
+        verified: true,
+        premium: false,
+        createdAt: new Date().toISOString(),
+        watchlistConstituencies: ['Kabwata'],
+        watchlistProjectIds: ['P001'],
+      };
+      vault.write(data);
+
+      const rawOnDisk = fs.readFileSync(vault.getVaultFilePath(), 'utf8');
+      assert.equal(rawOnDisk.includes('0977123456'), false, 'wallet must be encrypted on disk');
+      assert.equal(rawOnDisk.includes('mary@example.zm'), false, 'vault JSON must be encrypted at rest');
+      assert.equal(rawOnDisk.includes('MySecret!99'), false, 'plaintext password must never be stored');
+
+      const reloaded = vault.read();
+      const pub = vault.toPublicCitizen(reloaded.citizenAccounts['mary@example.zm']);
+      assert.equal(pub.email, 'mary@example.zm');
+      assert.equal(pub.walletMasked, '******3456');
+      assert.equal((pub as any).passwordHash, undefined);
+      assert.equal(maskEmail('kabandal386@gmail.com'), 'ka***@gmail.com');
+      assert.equal(maskWalletOrPhone('0977123456'), '******3456');
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+});

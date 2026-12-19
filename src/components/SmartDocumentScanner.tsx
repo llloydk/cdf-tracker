@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import {
   AlertTriangle,
   Camera,
@@ -165,6 +166,23 @@ export const SmartDocumentScanner: React.FC<SmartDocumentScannerProps> = ({
     }
     return () => stopCamera();
   }, [open, mode, stopCamera]);
+
+  useEffect(() => {
+    if (!open) return;
+    const prevOverflow = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        stopCamera();
+        setOpen(false);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.body.style.overflow = prevOverflow;
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [open, stopCamera]);
 
   const finalizeScan = (res: SmartScanResult, autoCloseOnDirectMatch = false) => {
     setScanResult(res);
@@ -428,13 +446,14 @@ export const SmartDocumentScanner: React.FC<SmartDocumentScannerProps> = ({
         <span>{buttonLabel}</span>
       </button>
 
-      {open && (
+      {open && typeof document !== 'undefined' && createPortal(
         <div
-          className="fixed inset-0 z-[75] bg-slate-950/70 backdrop-blur-[2px] flex items-center justify-center p-4 animate-modal-backdrop"
+          className="fixed inset-0 z-[110] bg-slate-950/70 backdrop-blur-[2px] flex items-center justify-center p-4 animate-modal-backdrop"
           role="dialog"
           aria-modal="true"
           aria-label={resolvedTitle}
-          onClick={() => {
+          onClick={(e) => {
+            e.stopPropagation();
             stopCamera();
             setOpen(false);
           }}
@@ -745,7 +764,8 @@ export const SmartDocumentScanner: React.FC<SmartDocumentScannerProps> = ({
               )}
             </div>
           </div>
-        </div>
+        </div>,
+        document.body
       )}
     </>
   );

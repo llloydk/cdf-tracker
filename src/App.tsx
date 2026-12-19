@@ -69,8 +69,8 @@ import { db, handleFirestoreError, OperationType } from './lib/firebase';
 import { seedDatabase, DEF_PROJECTS, enrichSeededProjectsWithContractors } from './lib/dbSeeder';
 import { ALL_CONSTITUENCIES, ALL_CONSTITUENCIES_ENRICHED, ConstituencyInfo } from './constituencies';
 import { Project, ProjectPipelineStage, Report, ProjectRequest, DeletedProjectRequest, PaymentMethod, CitizenAccount, SystemUser, Application, LiveUpdate, Announcement, AnnouncementAttachment, RequestComment, ExpenditureAttachment, WdcCommittee, AppraisalRecord, IcdfmisAppraisalStage, ContractIpcRecord, CashbookVoucherRecord, SupportFundTrackerRecord, SupportPipelineStage, LoanRepaymentInstallment, IcdfmisSupplierAccount, IcdfmisRequisitionRecord, IcdfmisBursaryScheduleRecord, IcdfmisProcessWorkflowRecord, ContractorTenderApplication, TenderPipelineStage, DepartmentalReviewEntry, WardMeeting } from './types';
-import { zmw, sClass, sLabel, hashPassword, expCSV } from './utils';
-import { sendOtpEmailDetailed, sendDecisionEmailDetailed, sendReportNotificationDetailed } from './lib/emailService';
+import { zmw, sClass, sLabel, expCSV } from './utils';
+import { sendDecisionEmailDetailed, sendReportNotificationDetailed } from './lib/emailService';
 import { sendDecisionSms } from './lib/smsService';
 import { API_BASE_URL, checkGeminiConfigured } from './lib/apiBase';
 import {
@@ -132,6 +132,9 @@ import { QrTrackingModalTrigger } from './components/QrTrackingModalTrigger';
 import { SmartDocumentScanner, SmartScanResult } from './components/SmartDocumentScanner';
 import { ConstituencyReportCardModal } from './components/ConstituencyReportCardModal';
 import { WatchlistModal } from './components/WatchlistModal';
+import { LegalInfoModal, LegalModalSection } from './components/LegalInfoModal';
+import { CookieConsentBanner } from './components/CookieConsentBanner';
+import { loadCookieConsent } from './lib/cookieConsent';
 import {
   IcdfmisCashbookVouchersPanel,
   IcdfmisContractsIpcPanel,
@@ -360,9 +363,8 @@ export default function App() {
         saved &&
         ['projects', 'constituencies', 'ward_meetings', 'contractors', 'analytics', 'report', 'requests', 'announcements', 'support', 'dashboard', 'pricing', 'admin'].includes(saved)
       ) {
-        if (saved === 'dashboard') {
-          const hasSession = Boolean(localStorage.getItem('citizen_account') || localStorage.getItem('system_user'));
-          if (!hasSession) return 'projects';
+        if (saved === 'dashboard' || saved === 'admin') {
+          return 'projects';
         }
         return saved as any;
       }
@@ -584,9 +586,11 @@ export default function App() {
   const [constSortOrder, setConstSortOrder] = useState<'score' | 'name' | 'spent'>('score');
   const [selectedConstName, setSelectedConstName] = useState<string | null>(null);
 
-  // Authentication State
+  // Authentication State (held strictly in JS memory — never written to localStorage)
   const [currentUser, setCurrentUser] = useState<SystemUser | null>(null);
   const [citizenAccount, setCitizenAccount] = useState<CitizenAccount | null>(null);
+  const [adminAuthToken, setAdminAuthToken] = useState<string | null>(null);
+  const [citizenAuthToken, setCitizenAuthToken] = useState<string | null>(null);
   const [jwtToken, setJwtToken] = useState<string | null>(null);
 
   // Entry types that are admin-only by default (identities, security, personal data).
@@ -943,7 +947,6 @@ export default function App() {
   const [signupWallet, setSignupWallet] = useState('');
   const [signupOtpInput, setSignupOtpInput] = useState('');
   const [signupOtpSent, setSignupOtpSent] = useState(false);
-  const [signupGeneratedOtp, setSignupGeneratedOtp] = useState('');
   const [signupError, setSignupError] = useState('');
   const [signupOtpNotice, setSignupOtpNotice] = useState('');
   const [accessCodeInput, setAccessCodeInput] = useState('');
@@ -1075,6 +1078,13 @@ export default function App() {
   const [dbIcdfmisWorkflows, setDbIcdfmisWorkflows] = useState<IcdfmisProcessWorkflowRecord[]>([]);
   const [adminProjSearch, setAdminProjSearch] = useState('');
   const [adminAppSearch, setAdminAppSearch] = useState('');
+  const [legalModalSection, setLegalModalSection] = useState<LegalModalSection | null>(() => {
+    if (typeof window === 'undefined') return null;
+    const p = new URLSearchParams(window.location.search).get('page')?.toLowerCase();
+    if (p === 'about' || p === 'developer' || p === 'terms' || p === 'cookies') return p;
+    return null;
+  });
+  const [showCookieBanner, setShowCookieBanner] = useState<boolean>(() => !loadCookieConsent());
   const [adminReqSearch, setAdminReqSearch] = useState('');
   const [adminReqFolder, setAdminReqFolder] = useState<'active' | 'approved' | 'deleted'>('active');
   const [adminReqStatusFilter, setAdminReqStatusFilter] = useState<'ALL' | 'Pending' | 'Under Review' | 'Approved' | 'Rejected'>('ALL');
@@ -1357,24 +1367,11 @@ export default function App() {
       if (!isNetworkOfflineError(error)) handleFirestoreError(error, OperationType.GET, 'ward_meetings');
     });
 
-    // Check localStorage for logged-in sessions
-    const storedCitizen = localStorage.getItem('citizen_account');
-    if (storedCitizen) {
-      try {
-        setCitizenAccount(JSON.parse(storedCitizen));
-      } catch (e) {
-        console.error(e);
-      }
-    }
-
-    const storedUser = localStorage.getItem('system_user');
-    if (storedUser) {
-      try {
-        setCurrentUser(JSON.parse(storedUser));
-      } catch (e) {
-        console.error(e);
-      }
-    }
+    // Purge any legacy client-stored session objects so credentials/roles cannot be spoofed in localStorage
+    try {
+      localStorage.removeItem('citizen_account');
+      localStorage.removeItem('system_user');
+    } catch {}
 
     return () => {
       unsubscribeProjects();
@@ -1400,23 +1397,21 @@ export default function App() {
     };
   }, []);
 
-  // Real-time Firestore listener for the logged-in Citizen account + synced Watchlist
+  // Load authenticated citizen profile & synced watchlist from encrypted server vault
   useEffect(() => {
-    const emailKey = citizenAccount?.email?.trim().toLowerCase();
-    if (!emailKey) return;
-    const unsubscribeCitizen = onSnapshot(
-      doc(db, 'citizens', emailKey),
-      (snap) => {
-        if (!snap.exists()) return;
-        const remote = snap.data() as CitizenAccount;
-        setCitizenAccount((prev) => {
-          if (!prev) return remote;
-          if (JSON.stringify(prev) === JSON.stringify(remote)) return prev;
-          try {
-            localStorage.setItem('citizen_account', JSON.stringify(remote));
-          } catch {}
-          return remote;
+    if (!citizenAuthToken) return;
+    let cancelled = false;
+    (async () => {
+      try {
+        const res = await fetch(`${API_BASE_URL}/api/auth/citizen/profile`, {
+          headers: { Authorization: `Bearer ${citizenAuthToken}` },
+          cache: 'no-store',
         });
+        if (!res.ok) return;
+        const data = await res.json();
+        const remote = data?.account as CitizenAccount | undefined;
+        if (cancelled || !remote) return;
+        setCitizenAccount(remote);
         if (
           Array.isArray(remote.watchlistConstituencies) ||
           Array.isArray(remote.watchlistProjectIds)
@@ -1428,29 +1423,23 @@ export default function App() {
             const nextProjs = Array.isArray(remote.watchlistProjectIds)
               ? remote.watchlistProjectIds
               : prev.projectIds;
-            if (
-              JSON.stringify(prev.constituencies) === JSON.stringify(nextConst) &&
-              JSON.stringify(prev.projectIds) === JSON.stringify(nextProjs)
-            ) {
-              return prev;
-            }
             const next = { constituencies: nextConst, projectIds: nextProjs };
             saveWatchlist(next);
             return next;
           });
         }
-      },
-      (err) => {
-        console.warn('Citizen realtime sync listener:', err);
+      } catch (err) {
+        console.warn('Citizen profile sync notice:', err);
       }
-    );
-    return () => unsubscribeCitizen();
-  }, [citizenAccount?.email]);
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [citizenAuthToken]);
 
   const syncWatchlistToCitizenAccount = useCallback(
     async (next: CommunityWatchlist) => {
-      const emailKey = citizenAccount?.email?.trim().toLowerCase();
-      if (!emailKey || !citizenAccount) return;
+      if (!citizenAccount || !citizenAuthToken) return;
       const updatedAccount: CitizenAccount = {
         ...citizenAccount,
         watchlistConstituencies: next.constituencies,
@@ -1458,18 +1447,22 @@ export default function App() {
       };
       setCitizenAccount(updatedAccount);
       try {
-        localStorage.setItem('citizen_account', JSON.stringify(updatedAccount));
-      } catch {}
-      try {
-        await updateDoc(doc(db, 'citizens', emailKey), {
-          watchlistConstituencies: next.constituencies,
-          watchlistProjectIds: next.projectIds,
+        await fetch(`${API_BASE_URL}/api/auth/citizen/watchlist`, {
+          method: 'PUT',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${citizenAuthToken}`,
+          },
+          body: JSON.stringify({
+            watchlistConstituencies: next.constituencies,
+            watchlistProjectIds: next.projectIds,
+          }),
         });
       } catch (err) {
-        console.warn('Failed to sync citizen watchlist to Firestore:', err);
+        console.warn('Failed to sync citizen watchlist securely:', err);
       }
     },
-    [citizenAccount]
+    [citizenAccount, citizenAuthToken]
   );
 
   const handleToggleWatchProject = useCallback(
@@ -1670,213 +1663,178 @@ export default function App() {
   // every 45s was removed. Fund totals and ratios now change ONLY when an
   // admin edits a project's disbursed amount.
 
-  // Decodes/generates custom visual secure JWT tokens for session displaying
+  // Keep jwtToken synced to the real server-signed HMAC-SHA256 Bearer token held strictly in memory
   useEffect(() => {
-    if (currentUser || citizenAccount) {
-      const payload = {
-        iss: 'zambia-cdf-auth-server',
-        sub: currentUser ? currentUser.username : citizenAccount?.email,
-        name: currentUser ? currentUser.name : citizenAccount?.name,
-        role: currentUser ? currentUser.role : 'Premium Citizen',
-        premium: citizenAccount ? citizenAccount.premium : true,
-        exp: Math.floor(Date.now() / 1000) + 3600,
-      };
-      // base64 mock jwt token header & signature representation
-      const header = btoa(JSON.stringify({ alg: 'HS256', typ: 'JWT' }));
-      const body = btoa(JSON.stringify(payload));
-      const signature = 'secure_hmac_sha256_signature_token';
-      setJwtToken(`${header}.${body}.${signature}`);
-    } else {
-      setJwtToken(null);
-    }
-  }, [currentUser, citizenAccount]);
+    setJwtToken(adminAuthToken || citizenAuthToken || null);
+  }, [adminAuthToken, citizenAuthToken]);
 
-  // Citizen Premium flow
+  // Citizen Premium / Account registration flow (strictly server-verified OTP + scrypt hashing)
   const handleSendSignupOtp = async () => {
     setSignupError('');
     setSignupOtpNotice('');
-    const cleanEmail = signupEmail.trim();
+    const cleanEmail = signupEmail.trim().toLowerCase();
     const cleanName = signupName.trim();
     if (!cleanName || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail) || signupPassword.length < 8) {
       setSignupError('All fields required (valid email and password of at least 8 chars).');
       return;
     }
-    // Guard against silently overwriting an existing citizen's record — point them to login instead.
     try {
-      const existing = await getDoc(doc(db, 'citizens', signupEmail.trim().toLowerCase()));
-      if (existing.exists()) {
-        setSignupError('An account with this email already exists. Please use "Already registered? Log in" instead.');
+      const res = await fetch(`${API_BASE_URL}/api/auth/citizen/register/request-otp`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          email: cleanEmail,
+          name: cleanName,
+          password: signupPassword,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok || !data?.ok) {
+        setSignupError(data?.error || 'Could not send verification code right now.');
         return;
       }
-    } catch (err) {
-      console.warn('Could not check for an existing citizen account (continuing anyway):', err);
+      setSignupOtpSent(true);
+      setSignupOtpNotice(data.message || 'A registration verification code was sent to your email inbox.');
+      setPricingStep(4);
+    } catch {
+      setSignupError('Could not reach the authentication server. Please try again.');
     }
-    const otp = Math.floor(100000 + Math.random() * 900000).toString();
-    setSignupGeneratedOtp(otp);
-    setSignupOtpSent(true);
-
-    const emailRes = await sendOtpEmailDetailed({
-      toEmail: signupEmail,
-      toName: signupName,
-      otp,
-      purpose: 'Citizen Registration',
-    });
-
-    if (emailRes.ok) {
-      setSignupOtpNotice(`📧 A registration verification code was sent to ${signupEmail} (${emailRes.provider}). Please check your inbox.`);
-    } else {
-      setSignupOtpNotice(
-        `🔑 Simulation OTP code for ${signupEmail}: ${otp} (${emailRes.error || 'configure SMTP or Resend secrets for direct inbox delivery'})`
-      );
-    }
-    setPricingStep(4);
   };
 
   const handleVerifySignupOtp = async () => {
     setSignupError('');
-    if (signupOtpInput.trim() === signupGeneratedOtp) {
-      const cleanEmail = signupEmail.trim().toLowerCase();
-      const finalUsername = (signupUsername || cleanEmail.split('@')[0]).trim().toLowerCase();
-      const passwordHash = await hashPassword(signupPassword);
-
-      let gatewayPremiumGranted = false;
-      if (verifiedPaymentReceipt) {
-        try {
-          const checkRes = await fetch('/api/payments/verify-receipt', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ receipt: verifiedPaymentReceipt }),
-          });
-          const checkData = await checkRes.json();
-          gatewayPremiumGranted = Boolean(checkData?.ok && checkData?.valid);
-        } catch {
-          gatewayPremiumGranted = false;
-        }
+    const cleanEmail = signupEmail.trim().toLowerCase();
+    const finalUsername = (signupUsername || cleanEmail.split('@')[0]).trim().toLowerCase();
+    const cleanCode = signupOtpInput.replace(/\D/g, '').trim();
+    if (cleanCode.length !== 6) {
+      setSignupError('Enter the 6-digit verification code from your email.');
+      return;
+    }
+    try {
+      const res = await fetch(`${API_BASE_URL}/api/auth/citizen/register/verify`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          email: cleanEmail,
+          name: signupName.trim(),
+          username: finalUsername,
+          password: signupPassword,
+          code: cleanCode,
+          wallet: verifiedPaymentReceipt?.walletOrPhone || signupWallet,
+          plan: selectedPlan,
+          receipt: verifiedPaymentReceipt || undefined,
+          watchlistConstituencies: watchlist.constituencies,
+          watchlistProjectIds: watchlist.projectIds,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok || !data?.ok || !data?.token || !data?.account) {
+        setSignupError(data?.error || 'Incorrect or expired verification code.');
+        return;
       }
-
-      const newAccount: CitizenAccount = {
-        email: cleanEmail,
-        name: signupName.trim(),
-        username: finalUsername,
-        passwordHash,
-        wallet: verifiedPaymentReceipt?.walletOrPhone || signupWallet,
-        plan: selectedPlan,
-        amount: selectedPlan === 'monthly' ? 50 : 500,
-        verified: true,
-        premium: gatewayPremiumGranted,
-        createdAt: new Date().toISOString(),
-        watchlistConstituencies: watchlist.constituencies,
-        watchlistProjectIds: watchlist.projectIds,
-        ...(verifiedPaymentReceipt
-          ? {
-              paymentProvider: verifiedPaymentReceipt.provider,
-              paymentReference: verifiedPaymentReceipt.reference,
-              paymentChannel: verifiedPaymentReceipt.channel,
-              paymentMode: verifiedPaymentReceipt.mode,
-              paymentVerifiedAt: verifiedPaymentReceipt.verifiedAt,
-              paymentSignature: verifiedPaymentReceipt.receiptSignature,
-            }
-          : {}),
-      };
+      const newAccount = data.account as CitizenAccount;
+      const gatewayPremiumGranted = Boolean(data.premiumGranted);
+      setCitizenAuthToken(String(data.token));
       setCitizenAccount(newAccount);
-      localStorage.setItem('citizen_account', JSON.stringify(newAccount));
-      try {
-        await setDoc(doc(db, 'citizens', newAccount.email), sanitizeForFirestore(newAccount));
-      } catch (err) {
-        console.error(err);
-      }
       logAdminAction(
         'create_citizen',
         newAccount.email,
         newAccount.name,
         gatewayPremiumGranted
-          ? `Created & auto-activated Premium citizen account via ${verifiedPaymentReceipt?.providerLabel || 'Payment Gateway'} (${verifiedPaymentReceipt?.reference || 'verified'})`
-          : `Created a new citizen account (${newAccount.email})`,
+          ? `Created & auto-activated Premium citizen account via ${verifiedPaymentReceipt?.providerLabel || 'Payment Gateway'}`
+          : `Created a new citizen account`,
         `${newAccount.name} (Citizen)`,
         { constituency: '' }
       );
       if (gatewayPremiumGranted) {
         showToast('💎 Payment verified via gateway & Premium activated automatically!', 'success');
       }
+      setSignupPassword('');
       setSignupOtpNotice('');
       setPricingStep(5);
-    } else {
-      setSignupError('Incorrect verification code.');
+    } catch {
+      setSignupError('Could not complete registration. Please check your connection.');
     }
   };
 
   const handleGatewayUpgradeExistingCitizen = async (receipt: VerifiedGatewayReceipt) => {
     setVerifiedPaymentReceipt(receipt);
-    if (!citizenAccount) return;
-    let verifiedOnServer = false;
+    if (!citizenAccount || !citizenAuthToken) return;
     try {
-      const checkRes = await fetch('/api/payments/verify-receipt', {
+      const res = await fetch(`${API_BASE_URL}/api/auth/citizen/upgrade-premium`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${citizenAuthToken}`,
+        },
         body: JSON.stringify({ receipt }),
       });
-      const checkData = await checkRes.json();
-      verifiedOnServer = Boolean(checkData?.ok && checkData?.valid);
+      const data = await res.json();
+      if (!res.ok || !data?.ok || !data?.account) {
+        setSignupError(data?.error || 'Could not verify cryptographic payment receipt on server.');
+        return;
+      }
+      if (data.token) setCitizenAuthToken(String(data.token));
+      setCitizenAccount(data.account as CitizenAccount);
+      logAdminAction(
+        'update_citizen',
+        citizenAccount.email,
+        citizenAccount.name,
+        `Upgraded citizen to Premium via ${receipt.providerLabel} (${receipt.reference})`,
+        `${citizenAccount.name} (Citizen)`,
+        { constituency: '' }
+      );
+      showToast('💎 Gateway payment confirmed! Premium access activated immediately.', 'success');
     } catch {
-      verifiedOnServer = false;
+      setSignupError('Could not reach server to verify payment receipt.');
     }
-    if (!verifiedOnServer) {
-      setSignupError('Could not verify cryptographic payment receipt on server.');
-      return;
-    }
-    const updated: CitizenAccount = {
-      ...citizenAccount,
-      premium: true,
-      wallet: receipt.walletOrPhone || citizenAccount.wallet,
-      paymentProvider: receipt.provider,
-      paymentReference: receipt.reference,
-      paymentChannel: receipt.channel,
-      paymentMode: receipt.mode,
-      paymentVerifiedAt: receipt.verifiedAt,
-      paymentSignature: receipt.receiptSignature,
-    };
-    setCitizenAccount(updated);
-    localStorage.setItem('citizen_account', JSON.stringify(updated));
-    try {
-      await setDoc(doc(db, 'citizens', citizenAccount.email), sanitizeForFirestore(updated));
-    } catch (err) {
-      console.error(err);
-    }
-    logAdminAction(
-      'update_citizen',
-      citizenAccount.email,
-      citizenAccount.name,
-      `Upgraded citizen to Premium via ${receipt.providerLabel} (${receipt.reference})`,
-      `${citizenAccount.name} (Citizen)`,
-      { constituency: '' }
-    );
-    showToast('💎 Gateway payment confirmed! Premium access activated immediately.', 'success');
   };
 
   const handleActivatePremium = async () => {
     setSignupError('');
-    if (accessCodeInput === 'CDF-PREMIUM-2026' || accessCodeInput === 'CDF-VIP') {
-      if (citizenAccount) {
-        const updated = { ...citizenAccount, premium: true };
-        setCitizenAccount(updated);
-        localStorage.setItem('citizen_account', JSON.stringify(updated));
-        try {
-          await setDoc(doc(db, 'citizens', citizenAccount.email), sanitizeForFirestore(updated));
-        } catch (err) {
-          console.error(err);
-        }
-        logAdminAction('update_citizen', citizenAccount.email, citizenAccount.name, `Activated premium on citizen account`, `${citizenAccount.name} (Citizen)`, { constituency: '' });
-        showToast('💎 Premium activated successfully! Accessing full analytics & reports.', 'success');
+    if (!citizenAccount || !citizenAuthToken) {
+      setSignupError('Please sign in first to activate an access code.');
+      return;
+    }
+    const cleanCode = accessCodeInput.trim();
+    if (!cleanCode) {
+      setSignupError('Please enter your issued access code.');
+      return;
+    }
+    try {
+      const res = await fetch(`${API_BASE_URL}/api/auth/citizen/upgrade-premium`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${citizenAuthToken}`,
+        },
+        body: JSON.stringify({ accessCode: cleanCode }),
+      });
+      const data = await res.json();
+      if (!res.ok || !data?.ok || !data?.account) {
+        setSignupError(data?.error || 'Invalid access code.');
+        return;
       }
-    } else {
-      setSignupError('Invalid access code.');
+      if (data.token) setCitizenAuthToken(String(data.token));
+      setCitizenAccount(data.account as CitizenAccount);
+      setAccessCodeInput('');
+      logAdminAction('update_citizen', citizenAccount.email, citizenAccount.name, `Activated premium on citizen account`, `${citizenAccount.name} (Citizen)`, { constituency: '' });
+      showToast('💎 Premium activated successfully! Accessing full analytics & reports.', 'success');
+    } catch {
+      setSignupError('Could not verify access code right now.');
     }
   };
 
   const handleCitizenLogout = () => {
+    if (citizenAuthToken) {
+      void fetch(`${API_BASE_URL}/api/auth/logout`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${citizenAuthToken}` },
+      }).catch(() => {});
+    }
     if (citizenAccount) logAdminAction('logout', citizenAccount.email, citizenAccount.name, `Citizen signed out`, `${citizenAccount.name} (Citizen)`, { constituency: '' });
+    setCitizenAuthToken(null);
     setCitizenAccount(null);
-    localStorage.removeItem('citizen_account');
     setPricingStep(1);
     setSignupName('');
     setSignupEmail('');
@@ -1888,9 +1846,15 @@ export default function App() {
   };
 
   const handleSystemLogout = () => {
+    if (adminAuthToken) {
+      void fetch(`${API_BASE_URL}/api/auth/logout`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${adminAuthToken}` },
+      }).catch(() => {});
+    }
     if (currentUser) logAdminAction('logout', currentUser.username, currentUser.name, `Signed out of the admin portal`, undefined, { constituency: currentUser.constituency || '' });
+    setAdminAuthToken(null);
     setCurrentUser(null);
-    localStorage.removeItem('system_user');
     setActiveTab((prev) => (prev === 'admin' || (prev === 'dashboard' && !citizenAccount) ? 'projects' : prev));
   };
 
@@ -9617,7 +9581,7 @@ export default function App() {
                       <h4 className="text-xs font-semibold text-amber-900 flex items-center gap-1.5">
                         <Key className="w-3.5 h-3.5" /> Or Enter Activated Access Code
                       </h4>
-                      <p className="text-[10px] text-mu leading-relaxed">Admin will verify your matching wallet transfer and dispatch your token key. For tests, enter: <strong className="font-mono">CDF-PREMIUM-2026</strong></p>
+                      <p className="text-[10px] text-mu leading-relaxed">After verifying your mobile money or bank transfer, an administrator will dispatch your one-time activation code securely.</p>
                       <div className="flex gap-2">
                         <input
                           type="text"
@@ -13770,35 +13734,126 @@ export default function App() {
       </main>
 
       {/* FOOTER */}
-      <footer className="bg-slate-900 text-slate-400 text-xs py-8 px-6 border-t border-slate-800">
-        <div className="max-w-6xl mx-auto flex flex-col md:flex-row justify-between items-center gap-4">
-          <div className="space-y-1 text-center md:text-left">
-            <h4 className="font-serif font-bold text-sm text-white">Zambia CDF Tracker</h4>
-            <p className="text-xs text-slate-400">Community Development Fund Transparency, Analytics &amp; Whistleblowing Portal · © 2026</p>
-            <p className="text-xs text-emerald-400 font-medium">Designed and developed by Lloyd Kabanda</p>
+      <footer className="bg-slate-900 text-slate-400 text-xs pt-10 pb-8 px-6 border-t border-slate-800">
+        <div className="max-w-6xl mx-auto space-y-8">
+          <div className="grid grid-cols-1 md:grid-cols-12 gap-8">
+            <div className="md:col-span-5 space-y-2">
+              <h4 className="font-serif font-bold text-base text-white">Zambia CDF Tracker</h4>
+              <p className="text-xs text-slate-400 leading-relaxed max-w-sm">
+                Community Development Fund transparency, public intake, and accountability portal aligned with the CDF
+                Act No. 11 of 2018 and Constitution (Amendment) Act No. 13 of 2025.
+              </p>
+              <p className="text-xs text-emerald-400 font-medium pt-1">
+                Designed and developed by Lloyd Kabanda · © 2026
+              </p>
+            </div>
+
+            <div className="md:col-span-3 space-y-2.5">
+              <h5 className="text-xs font-semibold text-white">Portal Directory</h5>
+              <ul className="space-y-2">
+                <li>
+                  <button
+                    type="button"
+                    onClick={() => { setActiveTab('projects'); window.scrollTo({ top: 0, behavior: 'smooth' }); }}
+                    className="hover:text-white transition-colors cursor-pointer"
+                  >
+                    Projects Registry
+                  </button>
+                </li>
+                <li>
+                  <button
+                    type="button"
+                    onClick={() => { setActiveTab('constituencies'); window.scrollTo({ top: 0, behavior: 'smooth' }); }}
+                    className="hover:text-white transition-colors cursor-pointer"
+                  >
+                    Constituency Index
+                  </button>
+                </li>
+                <li>
+                  <button
+                    type="button"
+                    onClick={() => { setActiveTab('ward_meetings'); window.scrollTo({ top: 0, behavior: 'smooth' }); }}
+                    className="hover:text-white transition-colors cursor-pointer"
+                  >
+                    Ward Meetings
+                  </button>
+                </li>
+                <li>
+                  <button
+                    type="button"
+                    onClick={() => { setActiveTab('report'); window.scrollTo({ top: 0, behavior: 'smooth' }); }}
+                    className="hover:text-white transition-colors cursor-pointer"
+                  >
+                    ACC Whistleblowing Protocol
+                  </button>
+                </li>
+              </ul>
+            </div>
+
+            <div className="md:col-span-4 space-y-2.5">
+              <h5 className="text-xs font-semibold text-white">Governance &amp; Policies</h5>
+              <ul className="space-y-2">
+                <li>
+                  <button
+                    type="button"
+                    data-testid="footer-developer-about-link"
+                    onClick={() => setLegalModalSection('developer')}
+                    className="hover:text-white transition-colors cursor-pointer"
+                  >
+                    About
+                  </button>
+                </li>
+                <li>
+                  <button
+                    type="button"
+                    data-testid="footer-about-link"
+                    onClick={() => setLegalModalSection('about')}
+                    className="hover:text-white transition-colors cursor-pointer"
+                  >
+                    Ministry Mandate
+                  </button>
+                </li>
+                <li>
+                  <button
+                    type="button"
+                    data-testid="footer-terms-link"
+                    onClick={() => setLegalModalSection('terms')}
+                    className="hover:text-white transition-colors cursor-pointer"
+                  >
+                    Terms &amp; Conditions
+                  </button>
+                </li>
+                <li>
+                  <button
+                    type="button"
+                    data-testid="footer-cookies-link"
+                    onClick={() => setLegalModalSection('cookies')}
+                    className="hover:text-white transition-colors cursor-pointer"
+                  >
+                    Cookie &amp; Storage Policy
+                  </button>
+                </li>
+                <li>
+                  <button
+                    type="button"
+                    data-testid="footer-cookie-prefs-link"
+                    onClick={() => setLegalModalSection('cookies')}
+                    className="hover:text-white transition-colors cursor-pointer"
+                  >
+                    Manage Cookie Preferences
+                  </button>
+                </li>
+              </ul>
+            </div>
           </div>
-          <div className="flex flex-wrap items-center justify-center gap-5">
-            <button
-              type="button"
-              onClick={() => { setActiveTab('constituencies'); window.scrollTo({ top: 0, behavior: 'smooth' }); }}
-              className="hover:text-white transition-colors cursor-pointer whitespace-nowrap"
-            >
-              Constituency Index
-            </button>
-            <button
-              type="button"
-              onClick={() => { setActiveTab('report'); window.scrollTo({ top: 0, behavior: 'smooth' }); }}
-              className="hover:text-white transition-colors cursor-pointer whitespace-nowrap"
-            >
-              ACC Whistleblowing Protocol
-            </button>
-            <button
-              type="button"
-              onClick={() => { setActiveTab('projects'); window.scrollTo({ top: 0, behavior: 'smooth' }); }}
-              className="hover:text-white transition-colors cursor-pointer whitespace-nowrap"
-            >
-              Projects Registry
-            </button>
+
+          <div className="border-t border-slate-800 pt-5 flex flex-col sm:flex-row justify-between items-start sm:items-center gap-2 text-[11px] text-slate-400">
+            <span>
+              Aligned with Ministry of Local Government &amp; Rural Development (MLGRD) · Data Protection Act No. 3 of 2021
+            </span>
+            <span className="font-mono text-slate-300">
+              ACC Toll-Free: 0800 302 302 · SMS 4747
+            </span>
           </div>
         </div>
       </footer>
@@ -13808,9 +13863,9 @@ export default function App() {
         <AdminLoginModal
           constituencies={activeConstituencies}
           onClose={() => setShowLoginModal(false)}
-          onLoginSuccess={(systemUser, auditDescription, actorOverride, targetConst) => {
+          onLoginSuccess={(systemUser, token, auditDescription, actorOverride, targetConst) => {
+            setAdminAuthToken(token);
             setCurrentUser(systemUser);
-            localStorage.setItem('system_user', JSON.stringify(systemUser));
             logAdminAction('login', systemUser.username, systemUser.name, auditDescription, actorOverride, { constituency: targetConst });
             setShowLoginModal(false);
           }}
@@ -14071,10 +14126,10 @@ export default function App() {
       {showCitizenLoginModal && (
         <CitizenLoginModal
           onClose={() => setShowCitizenLoginModal(false)}
-          onLoginSuccess={(account, methodDescription) => {
+          onLoginSuccess={(account, token, methodDescription) => {
             logAdminAction('login', account.email, account.name, methodDescription, `${account.name} (Citizen)`, { constituency: '' });
+            setCitizenAuthToken(token);
             setCitizenAccount(account);
-            localStorage.setItem('citizen_account', JSON.stringify(account));
             if (
               Array.isArray(account.watchlistConstituencies) ||
               Array.isArray(account.watchlistProjectIds)
@@ -14464,6 +14519,26 @@ export default function App() {
               whatIsNext: 'Complete next verification or Treasury Cashbook step in this department.',
             });
           }}
+        />
+      )}
+
+      {legalModalSection && (
+        <LegalInfoModal
+          section={legalModalSection}
+          onChangeSection={setLegalModalSection}
+          onClose={() => setLegalModalSection(null)}
+          onConsentSaved={() => setShowCookieBanner(false)}
+          onOpenReportTab={() => {
+            setActiveTab('report');
+            window.scrollTo({ top: 0, behavior: 'smooth' });
+          }}
+        />
+      )}
+
+      {showCookieBanner && !legalModalSection && (
+        <CookieConsentBanner
+          onResolved={() => setShowCookieBanner(false)}
+          onOpenPolicy={() => setLegalModalSection('cookies')}
         />
       )}
     </div>

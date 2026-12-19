@@ -1,4 +1,5 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
+import { createPortal } from 'react-dom';
 import {
   AlertTriangle,
   Bell,
@@ -95,14 +96,31 @@ export const ProjectLedgerModal: React.FC<ProjectLedgerModalProps> = ({
     });
   };
 
-  return (
+  useEffect(() => {
+    const prevOverflow = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.body.style.overflow = prevOverflow;
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [onClose]);
+
+  const modalContent = (
     <div
       className="fixed inset-0 bg-slate-950/70 z-50 flex items-center justify-center p-4 backdrop-blur-[2px] animate-modal-backdrop"
       role="dialog"
       aria-modal="true"
       aria-label={`Project ledger for ${project.name}`}
+      onClick={onClose}
     >
-      <div className="bg-white border border-bo w-full max-w-2xl rounded-xl overflow-hidden shadow-xl relative flex flex-col max-h-[90vh] animate-modal-panel">
+      <div
+        className="bg-white border border-bo w-full max-w-2xl rounded-xl overflow-hidden shadow-xl relative flex flex-col max-h-[90vh] animate-modal-panel"
+        onClick={(e) => e.stopPropagation()}
+      >
         {/* Header */}
         <div className="px-6 py-4 bg-slate-900 text-white flex justify-between items-start gap-4 shrink-0 border-b border-slate-800">
           <div className="min-w-0">
@@ -651,4 +669,6 @@ export const ProjectLedgerModal: React.FC<ProjectLedgerModalProps> = ({
       </div>
     </div>
   );
+
+  return typeof document !== 'undefined' ? createPortal(modalContent, document.body) : modalContent;
 };

@@ -23,6 +23,10 @@ service cloud.firestore {
       return !(field in data) || data[field] == null || ((data[field] is int || data[field] is float) && data[field] >= 0);
     }
 
+    function hasNoSecretFields(data) {
+      return !data.keys().hasAny(['password', 'passwordHash', 'otp', 'otpCode', 'secret', 'apiKey', 'privateKey']);
+    }
+
     // ── Projects Registry ───────────────────────────────────────────────────────────
     function isValidProjectPayload(data) {
       return data is map
@@ -46,6 +50,7 @@ service cloud.firestore {
     match /projects/{projectId} {
       allow read: if true;
       allow create, update: if isValidId(projectId)
+        && hasNoSecretFields(request.resource.data)
         && (isValidProjectPayload(request.resource.data) || (resource != null && request.resource.data.keys().hasAll(['id', 'name', 'status'])))
         && request.resource.data.id == projectId;
       allow delete: if isValidId(projectId);
@@ -83,6 +88,7 @@ service cloud.firestore {
     match /reports/{reportId} {
       allow read: if true;
       allow create, update: if isValidId(reportId)
+        && hasNoSecretFields(request.resource.data)
         && isValidReportPayload(request.resource.data)
         && request.resource.data.id == reportId;
       allow delete: if isValidId(reportId);
@@ -110,6 +116,7 @@ service cloud.firestore {
     match /requests/{requestId} {
       allow read: if true;
       allow create, update: if isValidId(requestId)
+        && hasNoSecretFields(request.resource.data)
         && isValidRequestPayload(request.resource.data)
         && request.resource.data.id == requestId;
       allow delete: if isValidId(requestId);
@@ -185,6 +192,7 @@ service cloud.firestore {
     match /applications/{applicationId} {
       allow read: if true;
       allow create, update: if isValidId(applicationId)
+        && hasNoSecretFields(request.resource.data)
         && isValidApplicationPayload(request.resource.data)
         && request.resource.data.id == applicationId;
       allow delete: if isValidId(applicationId);
@@ -218,19 +226,9 @@ service cloud.firestore {
       allow delete: if isValidId(announcementId);
     }
 
-    // ── Citizen Accounts ────────────────────────────────────────────────────────────
+    // ── Citizen Accounts (locked — handled strictly via encrypted server vault) ─────
     match /citizens/{citizenId} {
-      allow read: if true;
-      allow create, update: if isValidId(citizenId)
-        && request.resource.data is map
-        && request.resource.data.keys().hasAll(['email', 'name', 'username', 'passwordHash', 'verified', 'premium'])
-        && isShortStr(request.resource.data.email, 200)
-        && isShortStr(request.resource.data.name, 160)
-        && request.resource.data.verified is bool
-        && request.resource.data.premium is bool
-        && (!('watchlistConstituencies' in request.resource.data) || (request.resource.data.watchlistConstituencies is list && request.resource.data.watchlistConstituencies.size() <= 200))
-        && (!('watchlistProjectIds' in request.resource.data) || (request.resource.data.watchlistProjectIds is list && request.resource.data.watchlistProjectIds.size() <= 500));
-      allow delete: if isValidId(citizenId);
+      allow read, write: if false;
     }
 
     // ── Public Ward Meeting Calendar & Citizen Resolution Log ───────────────────────

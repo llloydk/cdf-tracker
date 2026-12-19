@@ -14,6 +14,22 @@ import {
   resolveServerPlanAmountZmw,
   validatePaymentInitiationInput,
 } from "./src/lib/paymentGateway";
+import {
+  EncryptedAuthVault,
+  LoginLockoutTracker,
+  OtpChallengeManager,
+  SessionPayload,
+  SessionTokenManager,
+  createRateLimiter,
+  createRequireAuthMiddleware,
+  createRestrictiveCorsMiddleware,
+  extractBearerToken,
+  hashPasswordScrypt,
+  maskEmail,
+  securityHeadersMiddleware,
+  verifyPasswordScrypt,
+  verifySecretConstantTime,
+} from "./src/server/security";
 
 dotenv.config();
 
@@ -176,7 +192,55 @@ Citizens can escalate corruption evidence via this portal or to the Anti-Corrupt
 async function startServer() {
   const app = express();
   const PORT = 3000;
+  app.disable("x-powered-by");
+  app.set("trust proxy", 1);
+  app.use(securityHeadersMiddleware());
+  app.use(createRestrictiveCorsMiddleware(PORT));
   app.use(express.json({ limit: "15mb" }));
+
+  // Initialize server-side cryptographic auth services (never exposed to browser)
+  const authVault = new EncryptedAuthVault();
+  const tokenManager = new SessionTokenManager();
+  const otpManager = new OtpChallengeManager();
+  const loginLockout = new LoginLockoutTracker(5, 15 * 60_000, 15 * 60_000);
+  const requireAnyAuth = createRequireAuthMiddleware(tokenManager);
+  const requireAdminOnly = createRequireAuthMiddleware(tokenManager, ["Admin"]);
+
+  const authRateLimit = createRateLimiter({
+    windowMs: 15 * 60_000,
+    max: 30,
+    message: "Too many authentication attempts. Please wait 15 minutes and try again.",
+  });
+  const otpRequestRateLimit = createRateLimiter({
+    windowMs: 15 * 60_000,
+    max: 10,
+    message: "Too many verification code requests. Please wait before requesting another code.",
+  });
+  const emailRateLimit = createRateLimiter({
+    windowMs: 15 * 60_000,
+    max: 25,
+    message: "Email relay limit reached temporarily. Please try again later.",
+  });
+  const uploadRateLimit = createRateLimiter({
+    windowMs: 10 * 60_000,
+    max: 40,
+    message: "Upload rate limit reached. Please wait a moment before uploading again.",
+  });
+  const aiRateLimit = createRateLimiter({
+    windowMs: 5 * 60_000,
+    max: 45,
+    message: "AI request limit reached temporarily. Please try again shortly.",
+  });
+  const smsRateLimit = createRateLimiter({
+    windowMs: 15 * 60_000,
+    max: 20,
+    message: "SMS notification limit reached temporarily.",
+  });
+  const paymentRateLimit = createRateLimiter({
+    windowMs: 15 * 60_000,
+    max: 20,
+    message: "Too many payment attempts. Please wait before retrying.",
+  });
 
   // Ensure uploads directory exists for announcement & document attachments
   const uploadsDir = path.join(process.cwd(), "uploads");
@@ -207,6 +271,177 @@ async function startServer() {
         /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(email)
     );
 
+  const sendServerEmailRelay = async (params: {
+    toEmail: string;
+    toName?: string;
+    subject: string;
+    message: string;
+    purpose?: string;
+    otp?: string;
+  }): Promise<{ ok: boolean; provider: string; status: number; message?: string; error?: string }> => {
+    const rawToEmail = String(params.toEmail ?? "").trim();
+    if (/[\r\n\0]/.test(rawToEmail) || !isValidRelayEmail(rawToEmail)) {
+      return {
+        ok: false,
+        provider: "none",
+        status: 400,
+        error: "A valid recipient email address is required.",
+      };
+    }
+
+    const toName = sanitizeEmailHeaderValue(params.toName || "Recipient", 120) || "Recipient";
+    const subject = sanitizeEmailHeaderValue(params.subject, 200);
+    const message = String(params.message ?? "").replace(/\0/g, "").trim().slice(0, 12_000);
+    const purpose = sanitizeEmailHeaderValue(params.purpose || subject, 200) || subject;
+    const otpField = String(params.otp ?? message).replace(/\0/g, "").trim().slice(0, 12_000);
+
+    if (!subject || !message) {
+      return {
+        ok: false,
+        provider: "none",
+        status: 400,
+        error: "Email subject and message body are required.",
+      };
+    }
+
+    const errors: string[] = [];
+
+    // 1. Custom SMTP via Nodemailer when configured in environment secrets
+    const smtpHost = process.env.SMTP_HOST?.trim();
+    const smtpUser = process.env.SMTP_USER?.trim();
+    const smtpPass = process.env.SMTP_PASS?.trim();
+    if (smtpHost && smtpUser && smtpPass) {
+      try {
+        const port = Number(process.env.SMTP_PORT || 587);
+        const secure =
+          String(process.env.SMTP_SECURE || "").trim().toLowerCase() === "true" ||
+          port === 465;
+        const transporter = nodemailer.createTransport({
+          host: smtpHost,
+          port: Number.isFinite(port) && port > 0 ? port : 587,
+          secure,
+          auth: { user: smtpUser, pass: smtpPass },
+          connectionTimeout: 10_000,
+          socketTimeout: 12_000,
+        });
+        const fromAddr = sanitizeEmailHeaderValue(
+          process.env.SMTP_FROM || smtpUser,
+          254
+        );
+        await transporter.sendMail({
+          from: fromAddr,
+          to: rawToEmail,
+          subject,
+          text: message,
+        });
+        return {
+          ok: true,
+          provider: "smtp",
+          status: 200,
+          message: `Email delivered via SMTP to ${maskEmail(rawToEmail)}.`,
+        };
+      } catch (smtpErr: any) {
+        errors.push(`SMTP: ${smtpErr?.message || "delivery failed"}`);
+      }
+    }
+
+    // 2. Resend REST API when RESEND_API_KEY is configured
+    const resendKey = process.env.RESEND_API_KEY?.trim();
+    if (resendKey) {
+      try {
+        const resendFrom = sanitizeEmailHeaderValue(
+          process.env.RESEND_FROM ||
+            process.env.SMTP_FROM ||
+            "Zambia CDF Tracker <onboarding@resend.dev>",
+          254
+        );
+        const resendResp = await fetch("https://api.resend.com/emails", {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${resendKey}`,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({
+            from: resendFrom,
+            to: [rawToEmail],
+            subject,
+            text: message,
+          }),
+          signal: AbortSignal.timeout(12_000),
+        });
+        if (resendResp.ok) {
+          return {
+            ok: true,
+            provider: "resend",
+            status: resendResp.status,
+            message: `Email delivered via Resend to ${maskEmail(rawToEmail)}.`,
+          };
+        }
+        const errText = await resendResp.text().catch(() => "");
+        errors.push(`Resend HTTP ${resendResp.status}${errText ? `: ${errText.slice(0, 140)}` : ""}`);
+      } catch (resendErr: any) {
+        errors.push(`Resend: ${resendErr?.message || "network error"}`);
+      }
+    }
+
+    // 3. Server-side EmailJS REST relay (works even when client-side iframe/adblockers block EmailJS)
+    const ejsServiceId = process.env.EMAILJS_SERVICE_ID?.trim() || "service_oes5mtu";
+    const ejsTemplateId = process.env.EMAILJS_TEMPLATE_ID?.trim() || "template_o5plcyg";
+    const ejsPublicKey = process.env.EMAILJS_PUBLIC_KEY?.trim() || "adyboht6l9p8svkgW";
+    const relayOrigin = `http://localhost:${PORT}`;
+
+    try {
+      const ejsResp = await fetch("https://api.emailjs.com/api/v1.0/email/send", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Origin: relayOrigin,
+        },
+        body: JSON.stringify({
+          service_id: ejsServiceId,
+          template_id: ejsTemplateId,
+          user_id: ejsPublicKey,
+          template_params: {
+            to_email: rawToEmail,
+            email: rawToEmail,
+            user_email: rawToEmail,
+            to_name: toName,
+            user_name: toName,
+            otp: otpField,
+            code: otpField,
+            otp_code: otpField,
+            verification_code: otpField,
+            subject,
+            purpose,
+            message,
+            body: message,
+            from_name: "CDF Fund Tracker",
+          },
+        }),
+        signal: AbortSignal.timeout(12_000),
+      });
+      const ejsText = await ejsResp.text().catch(() => "");
+      if (ejsResp.ok) {
+        return {
+          ok: true,
+          provider: "emailjs-server",
+          status: ejsResp.status,
+          message: `Email queued via relay to ${maskEmail(rawToEmail)}.`,
+        };
+      }
+      errors.push(`EmailJS HTTP ${ejsResp.status}${ejsText ? `: ${ejsText.slice(0, 140)}` : ""}`);
+    } catch (ejsErr: any) {
+      errors.push(`EmailJS relay: ${ejsErr?.message || "network error"}`);
+    }
+
+    return {
+      ok: false,
+      provider: "none",
+      status: 502,
+      error: errors.join(" | ") || "Email delivery failed. Configure SMTP or Resend secrets in Settings > Secrets.",
+    };
+  };
+
   app.get("/api/email/status", (_req, res) => {
     const smtpConfigured = Boolean(
       process.env.SMTP_HOST?.trim() &&
@@ -225,188 +460,738 @@ async function startServer() {
       resendConfigured,
       emailjsFallbackAvailable: true,
       activeProvider,
-      adminEmail: sanitizeEmailHeaderValue(
-        process.env.EMAIL_ADMIN_TO || "kabandak3@gmail.com",
-        254
-      ),
     });
   });
 
-  app.post("/api/email/send", async (req, res) => {
+  app.post("/api/email/send", emailRateLimit, async (req, res) => {
     try {
       const body = req.body && typeof req.body === "object" ? req.body : {};
-      const rawToEmail = String(body.toEmail ?? "").trim();
-      if (/[\r\n\0]/.test(rawToEmail) || !isValidRelayEmail(rawToEmail)) {
-        return res.status(400).json({
-          ok: false,
-          provider: "none",
-          error: "A valid recipient email address is required.",
-        });
-      }
-
-      const toName = sanitizeEmailHeaderValue(body.toName || "Recipient", 120) || "Recipient";
-      const subject = sanitizeEmailHeaderValue(body.subject, 200);
-      const message = String(body.message ?? "").replace(/\0/g, "").trim().slice(0, 12_000);
-      const purpose = sanitizeEmailHeaderValue(body.purpose || subject, 200) || subject;
-      const otpField = String(body.otp ?? message).replace(/\0/g, "").trim().slice(0, 12_000);
-
-      if (!subject || !message) {
-        return res.status(400).json({
-          ok: false,
-          provider: "none",
-          error: "Email subject and message body are required.",
-        });
-      }
-
-      const errors: string[] = [];
-
-      // 1. Custom SMTP via Nodemailer when configured in environment secrets
-      const smtpHost = process.env.SMTP_HOST?.trim();
-      const smtpUser = process.env.SMTP_USER?.trim();
-      const smtpPass = process.env.SMTP_PASS?.trim();
-      if (smtpHost && smtpUser && smtpPass) {
-        try {
-          const port = Number(process.env.SMTP_PORT || 587);
-          const secure =
-            String(process.env.SMTP_SECURE || "").trim().toLowerCase() === "true" ||
-            port === 465;
-          const transporter = nodemailer.createTransport({
-            host: smtpHost,
-            port: Number.isFinite(port) && port > 0 ? port : 587,
-            secure,
-            auth: { user: smtpUser, pass: smtpPass },
-            connectionTimeout: 10_000,
-            socketTimeout: 12_000,
-          });
-          const fromAddr = sanitizeEmailHeaderValue(
-            process.env.SMTP_FROM || smtpUser,
-            254
-          );
-          await transporter.sendMail({
-            from: fromAddr,
-            to: rawToEmail,
-            subject,
-            text: message,
-          });
-          return res.json({
-            ok: true,
-            provider: "smtp",
-            status: 200,
-            message: `Email delivered via SMTP to ${rawToEmail}.`,
-          });
-        } catch (smtpErr: any) {
-          errors.push(`SMTP: ${smtpErr?.message || "delivery failed"}`);
-        }
-      }
-
-      // 2. Resend REST API when RESEND_API_KEY is configured
-      const resendKey = process.env.RESEND_API_KEY?.trim();
-      if (resendKey) {
-        try {
-          const resendFrom = sanitizeEmailHeaderValue(
-            process.env.RESEND_FROM ||
-              process.env.SMTP_FROM ||
-              "Zambia CDF Tracker <onboarding@resend.dev>",
-            254
-          );
-          const resendResp = await fetch("https://api.resend.com/emails", {
-            method: "POST",
-            headers: {
-              Authorization: `Bearer ${resendKey}`,
-              "Content-Type": "application/json",
-            },
-            body: JSON.stringify({
-              from: resendFrom,
-              to: [rawToEmail],
-              subject,
-              text: message,
-            }),
-            signal: AbortSignal.timeout(12_000),
-          });
-          if (resendResp.ok) {
-            return res.json({
-              ok: true,
-              provider: "resend",
-              status: resendResp.status,
-              message: `Email delivered via Resend to ${rawToEmail}.`,
-            });
-          }
-          const errText = await resendResp.text().catch(() => "");
-          errors.push(`Resend HTTP ${resendResp.status}${errText ? `: ${errText.slice(0, 140)}` : ""}`);
-        } catch (resendErr: any) {
-          errors.push(`Resend: ${resendErr?.message || "network error"}`);
-        }
-      }
-
-      // 3. Server-side EmailJS REST relay (works even when client-side iframe/adblockers block EmailJS)
-      const ejsServiceId = process.env.EMAILJS_SERVICE_ID?.trim() || "service_oes5mtu";
-      const ejsTemplateId = process.env.EMAILJS_TEMPLATE_ID?.trim() || "template_o5plcyg";
-      const ejsPublicKey = process.env.EMAILJS_PUBLIC_KEY?.trim() || "adyboht6l9p8svkgW";
-      const relayOrigin = `http://localhost:${PORT}`;
-
-      try {
-        const ejsResp = await fetch("https://api.emailjs.com/api/v1.0/email/send", {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            Origin: relayOrigin,
-          },
-          body: JSON.stringify({
-            service_id: ejsServiceId,
-            template_id: ejsTemplateId,
-            user_id: ejsPublicKey,
-            template_params: {
-              to_email: rawToEmail,
-              email: rawToEmail,
-              user_email: rawToEmail,
-              to_name: toName,
-              user_name: toName,
-              otp: otpField,
-              code: otpField,
-              otp_code: otpField,
-              verification_code: otpField,
-              subject,
-              purpose,
-              message,
-              body: message,
-              from_name: "CDF Fund Tracker",
-            },
-          }),
-          signal: AbortSignal.timeout(12_000),
-        });
-        const ejsText = await ejsResp.text().catch(() => "");
-        if (ejsResp.ok) {
-          return res.json({
-            ok: true,
-            provider: "emailjs-server",
-            status: ejsResp.status,
-            message: `Email queued via EmailJS relay to ${rawToEmail}.`,
-          });
-        }
-        errors.push(`EmailJS HTTP ${ejsResp.status}${ejsText ? `: ${ejsText.slice(0, 140)}` : ""}`);
-      } catch (ejsErr: any) {
-        errors.push(`EmailJS relay: ${ejsErr?.message || "network error"}`);
-      }
-
-      return res.status(502).json({
-        ok: false,
-        provider: "emailjs-server",
-        status: 502,
-        error: errors.join(" | ") || "All configured email providers failed to deliver.",
+      const result = await sendServerEmailRelay({
+        toEmail: body.toEmail,
+        toName: body.toName,
+        subject: body.subject,
+        message: body.message,
+        purpose: body.purpose,
+        otp: body.otp,
       });
+      return res.status(result.ok ? 200 : result.status || 502).json(result);
     } catch (err: any) {
       console.error("Email relay error:", err);
       return res.status(500).json({
         ok: false,
         provider: "none",
-        error: err?.message || "Unexpected email relay error.",
+        error: "Unexpected email relay error.",
       });
     }
   });
 
+  // ── ZERO-TRUST SERVER-SIDE AUTHENTICATION & ENCRYPTED CREDENTIAL VAULT ─────
+  // Zero usernames, password hashes, or OTP codes are ever shipped to the client.
+  const isStrongPassword = (pw: string): { ok: boolean; error?: string } => {
+    if (typeof pw !== "string" || pw.length < 10) {
+      return { ok: false, error: "Password must be at least 10 characters long." };
+    }
+    if (!/[A-Za-z]/.test(pw) || !/\d/.test(pw)) {
+      return { ok: false, error: "Password must include both letters and numbers." };
+    }
+    return { ok: true };
+  };
+
+  app.get("/api/auth/status", (_req, res) => {
+    const envPasscode = (process.env.ADMIN_PASSCODE || "").trim();
+    const vault = authVault.read();
+    const envAdminActive = envPasscode.length > 0;
+    const vaultAdminCount = vault.adminAccounts.length;
+    return res.json({
+      ok: true,
+      adminConfigured: envAdminActive || vaultAdminCount > 0,
+      bootstrapAllowed: !envAdminActive && vaultAdminCount === 0,
+    });
+  });
+
+  app.post("/api/auth/admin/setup", authRateLimit, async (req, res) => {
+    try {
+      const envPasscode = (process.env.ADMIN_PASSCODE || "").trim();
+      const vault = authVault.read();
+      if (envPasscode.length > 0 || vault.adminAccounts.length > 0) {
+        return res.status(409).json({
+          ok: false,
+          error: "Administrator access has already been configured. Please sign in.",
+        });
+      }
+
+      const rawUsername = String(req.body?.username || "").trim();
+      const username = rawUsername.toLowerCase();
+      const name = String(req.body?.name || "System Administrator").trim().slice(0, 80);
+      const password = String(req.body?.password || "");
+
+      if (!/^[a-z0-9._-]{3,40}$/i.test(rawUsername)) {
+        return res.status(400).json({
+          ok: false,
+          error: "Choose a username between 3 and 40 characters (letters, numbers, dot, dash, underscore).",
+        });
+      }
+      const pwCheck = isStrongPassword(password);
+      if (!pwCheck.ok) {
+        return res.status(400).json({ ok: false, error: pwCheck.error });
+      }
+
+      const passwordHash = await hashPasswordScrypt(password);
+      vault.adminAccounts.push({
+        username,
+        displayUsername: rawUsername,
+        name: name || "System Administrator",
+        role: "Admin",
+        passwordHash,
+        createdAt: new Date().toISOString(),
+      });
+      authVault.write(vault);
+
+      const { token, payload } = tokenManager.issue({
+        sub: rawUsername,
+        role: "Admin",
+        name: name || "System Administrator",
+      });
+
+      return res.status(201).json({
+        ok: true,
+        token,
+        expiresAt: payload.exp * 1000,
+        user: {
+          username: rawUsername,
+          role: "Admin",
+          name: name || "System Administrator",
+        },
+      });
+    } catch (err) {
+      console.error("[Auth] Admin setup error:", err instanceof Error ? err.message : err);
+      return res.status(500).json({ ok: false, error: "Could not complete administrator setup." });
+    }
+  });
+
+  app.post("/api/auth/admin/login", authRateLimit, async (req, res) => {
+    try {
+      const rawUsername = String(req.body?.username || "").trim();
+      const username = rawUsername.toLowerCase();
+      const password = String(req.body?.password || "");
+      if (!username || !password) {
+        return res.status(400).json({ ok: false, error: "Username and password are required." });
+      }
+
+      const lockoutKey = `admin:${username}`;
+      const lockState = loginLockout.checkLocked(lockoutKey);
+      if (lockState.locked) {
+        res.setHeader("Retry-After", String(lockState.retryAfterSeconds));
+        return res.status(429).json({
+          ok: false,
+          code: "ACCOUNT_LOCKED",
+          error: `Too many failed attempts. Account temporarily locked for ${Math.ceil(lockState.retryAfterSeconds / 60)} minute(s).`,
+        });
+      }
+
+      const envPasscode = (process.env.ADMIN_PASSCODE || "").trim();
+      const envUsername = (process.env.ADMIN_USERNAME || "admin").trim().toLowerCase();
+
+      if (envPasscode && username === envUsername && verifySecretConstantTime(password, envPasscode)) {
+        loginLockout.reset(lockoutKey);
+        const user = {
+          username: rawUsername,
+          role: "Admin" as const,
+          name: "System Administrator",
+        };
+        const { token, payload } = tokenManager.issue({
+          sub: user.username,
+          role: user.role,
+          name: user.name,
+        });
+        return res.json({ ok: true, token, expiresAt: payload.exp * 1000, user });
+      }
+
+      const vault = authVault.read();
+      const record = vault.adminAccounts.find((a) => a.username === username);
+      if (record && (await verifyPasswordScrypt(password, record.passwordHash))) {
+        loginLockout.reset(lockoutKey);
+        const user = {
+          username: record.displayUsername,
+          role: record.role,
+          name: record.name,
+        };
+        const { token, payload } = tokenManager.issue({
+          sub: user.username,
+          role: user.role,
+          name: user.name,
+        });
+        return res.json({ ok: true, token, expiresAt: payload.exp * 1000, user });
+      }
+
+      const fail = loginLockout.recordFailure(lockoutKey);
+      return res.status(401).json({
+        ok: false,
+        error: fail.locked
+          ? "Account temporarily locked for 15 minutes after repeated failed attempts."
+          : `Incorrect credentials. Access restricted (${fail.remainingAttempts} attempt(s) before lockout).`,
+      });
+    } catch (err) {
+      console.error("[Auth] Admin login error:", err instanceof Error ? err.message : err);
+      return res.status(500).json({ ok: false, error: "Authentication service error." });
+    }
+  });
+
+  app.get("/api/auth/admin/officers", requireAdminOnly, (_req, res) => {
+    const vault = authVault.read();
+    return res.json({
+      ok: true,
+      officers: vault.adminAccounts.map((a) => ({
+        username: a.displayUsername,
+        name: a.name,
+        role: a.role,
+        createdAt: a.createdAt,
+      })),
+    });
+  });
+
+  app.post("/api/auth/admin/officers", requireAdminOnly, async (req, res) => {
+    try {
+      const rawUsername = String(req.body?.username || "").trim();
+      const username = rawUsername.toLowerCase();
+      const name = String(req.body?.name || "").trim().slice(0, 80);
+      const role = req.body?.role === "ACC" ? "ACC" : req.body?.role === "Admin" ? "Admin" : "Officer";
+      const password = String(req.body?.password || "");
+
+      if (!/^[a-z0-9._-]{3,40}$/i.test(rawUsername) || !name) {
+        return res.status(400).json({ ok: false, error: "Valid username and display name are required." });
+      }
+      const pwCheck = isStrongPassword(password);
+      if (!pwCheck.ok) {
+        return res.status(400).json({ ok: false, error: pwCheck.error });
+      }
+
+      const vault = authVault.read();
+      if (vault.adminAccounts.some((a) => a.username === username)) {
+        return res.status(409).json({ ok: false, error: "An officer account with that username already exists." });
+      }
+
+      vault.adminAccounts.push({
+        username,
+        displayUsername: rawUsername,
+        name,
+        role,
+        passwordHash: await hashPasswordScrypt(password),
+        createdAt: new Date().toISOString(),
+      });
+      authVault.write(vault);
+
+      return res.status(201).json({
+        ok: true,
+        officer: { username: rawUsername, name, role },
+      });
+    } catch {
+      return res.status(500).json({ ok: false, error: "Could not create officer account." });
+    }
+  });
+
+  app.post("/api/auth/admin/otp/request", otpRequestRateLimit, async (req, res) => {
+    const email = String(req.body?.email || "").trim().toLowerCase();
+    const constituency = String(req.body?.constituency || "").trim().slice(0, 120);
+    if (!isValidRelayEmail(email) || !constituency) {
+      return res.status(400).json({
+        ok: false,
+        error: "Valid email address and constituency are required.",
+      });
+    }
+
+    const challenge = otpManager.issue(email, "constituency-admin-login", {
+      cooldownMs: 30_000,
+      ttlMs: 10 * 60_000,
+      metadata: { email, constituency },
+    });
+    if (challenge.ok === false) {
+      res.setHeader("Retry-After", String(challenge.retryAfterSeconds));
+      return res.status(429).json({ ok: false, error: challenge.error });
+    }
+
+    const emailRes = await sendServerEmailRelay({
+      toEmail: email,
+      toName: `${constituency} Admin`,
+      subject: "Zambia CDF Tracker — Constituency Admin Login Code",
+      purpose: "Constituency Admin Login",
+      otp: challenge.code,
+      message: `Your one-time login verification code for ${constituency} CDF Tracker is: ${challenge.code}\n\nThis code expires in 10 minutes. Never share this code with anyone.`,
+    });
+
+    if (!emailRes.ok) {
+      return res.status(503).json({
+        ok: false,
+        error:
+          "Email delivery is currently unavailable. Configure SMTP or Resend secrets in Settings > Secrets to receive one-time login codes securely.",
+      });
+    }
+
+    return res.json({
+      ok: true,
+      provider: emailRes.provider,
+      expiresInSeconds: challenge.expiresInSeconds,
+      message: `Verification code sent to ${maskEmail(email)}. Check your inbox or spam folder.`,
+    });
+  });
+
+  app.post("/api/auth/admin/otp/verify", authRateLimit, (req, res) => {
+    const email = String(req.body?.email || "").trim().toLowerCase();
+    const constituency = String(req.body?.constituency || "").trim().slice(0, 120);
+    const code = String(req.body?.code || "").trim();
+    if (!email || !constituency || !code) {
+      return res.status(400).json({ ok: false, error: "Email, constituency, and 6-digit code are required." });
+    }
+
+    const verified = otpManager.verify(email, "constituency-admin-login", code);
+    if (verified.ok === false) {
+      return res.status(401).json({ ok: false, error: verified.error, locked: verified.locked });
+    }
+
+    const resolvedConst = String(verified.metadata?.constituency || constituency);
+    const user = {
+      username: email,
+      email,
+      role: "Constituency Admin" as const,
+      name: `${resolvedConst} Local Admin`,
+      constituency: resolvedConst,
+    };
+    const { token, payload } = tokenManager.issue({
+      sub: user.username,
+      email: user.email,
+      role: user.role,
+      name: user.name,
+      constituency: user.constituency,
+    });
+    return res.json({ ok: true, token, expiresAt: payload.exp * 1000, user });
+  });
+
+  app.post("/api/auth/citizen/lookup", authRateLimit, (req, res) => {
+    const email = String(req.body?.email || "").trim().toLowerCase();
+    if (!isValidRelayEmail(email)) {
+      return res.status(400).json({ ok: false, error: "Please enter a valid email address." });
+    }
+    const vault = authVault.read();
+    const citizen = vault.citizenAccounts[email];
+    if (!citizen) {
+      return res.json({ ok: true, exists: false });
+    }
+    return res.json({
+      ok: true,
+      exists: true,
+      name: citizen.name,
+      loginMethod: citizen.premium ? "password" : "otp",
+    });
+  });
+
+  app.post("/api/auth/citizen/register/request-otp", otpRequestRateLimit, async (req, res) => {
+    const email = String(req.body?.email || "").trim().toLowerCase();
+    const name = String(req.body?.name || "").trim().slice(0, 80);
+    const password = String(req.body?.password || "");
+    if (!name || !isValidRelayEmail(email) || password.length < 8) {
+      return res.status(400).json({
+        ok: false,
+        error: "Name, valid email, and a password of at least 8 characters are required.",
+      });
+    }
+
+    const vault = authVault.read();
+    if (vault.citizenAccounts[email]) {
+      return res.status(409).json({
+        ok: false,
+        error: 'An account with this email already exists. Use "Already registered? Log in" instead.',
+      });
+    }
+
+    const challenge = otpManager.issue(email, "citizen-register", {
+      cooldownMs: 30_000,
+      ttlMs: 10 * 60_000,
+    });
+    if (challenge.ok === false) {
+      res.setHeader("Retry-After", String(challenge.retryAfterSeconds));
+      return res.status(429).json({ ok: false, error: challenge.error });
+    }
+
+    const emailRes = await sendServerEmailRelay({
+      toEmail: email,
+      toName: name,
+      subject: "Zambia CDF Tracker — Registration Verification Code",
+      purpose: "Citizen Registration",
+      otp: challenge.code,
+      message: `Hello ${name},\n\nYour verification code to complete registration on the Zambia CDF Tracker is: ${challenge.code}\n\nThis code expires in 10 minutes.`,
+    });
+
+    if (!emailRes.ok) {
+      return res.status(503).json({
+        ok: false,
+        error:
+          "Email delivery is currently unavailable. Configure SMTP or Resend secrets in Settings > Secrets so verification codes can be delivered securely.",
+      });
+    }
+
+    return res.json({
+      ok: true,
+      provider: emailRes.provider,
+      expiresInSeconds: challenge.expiresInSeconds,
+      message: `Verification code sent to ${maskEmail(email)}. Check your inbox or spam folder.`,
+    });
+  });
+
+  app.post("/api/auth/citizen/register/verify", authRateLimit, async (req, res) => {
+    try {
+      const email = String(req.body?.email || "").trim().toLowerCase();
+      const name = String(req.body?.name || "").trim().slice(0, 80);
+      const rawUsername = String(req.body?.username || email.split("@")[0] || "").trim().toLowerCase();
+      const password = String(req.body?.password || "");
+      const code = String(req.body?.code || "").trim();
+      const wallet = String(req.body?.wallet || "").trim().slice(0, 64);
+      const plan: "monthly" | "yearly" = req.body?.plan === "yearly" ? "yearly" : "monthly";
+      const receipt = req.body?.receipt;
+      const watchlistConstituencies = Array.isArray(req.body?.watchlistConstituencies)
+        ? req.body.watchlistConstituencies.slice(0, 200).map((x: any) => String(x).slice(0, 120))
+        : [];
+      const watchlistProjectIds = Array.isArray(req.body?.watchlistProjectIds)
+        ? req.body.watchlistProjectIds.slice(0, 500).map((x: any) => String(x).slice(0, 80))
+        : [];
+
+      if (!name || !isValidRelayEmail(email) || password.length < 8 || !code) {
+        return res.status(400).json({ ok: false, error: "All required registration fields must be provided." });
+      }
+
+      const verified = otpManager.verify(email, "citizen-register", code);
+      if (verified.ok === false) {
+        return res.status(401).json({ ok: false, error: verified.error, locked: verified.locked });
+      }
+
+      const vault = authVault.read();
+      if (vault.citizenAccounts[email]) {
+        return res.status(409).json({ ok: false, error: "An account with this email already exists." });
+      }
+
+      let premiumGranted = false;
+      let paymentMeta: Record<string, any> = {};
+      if (receipt && typeof receipt === "object") {
+        const validPlanAmount =
+          Number(receipt.amount) === resolveServerPlanAmountZmw("monthly") ||
+          Number(receipt.amount) === resolveServerPlanAmountZmw("yearly");
+        const isHmacValid =
+          validPlanAmount &&
+          verifyReceiptHmac(
+            {
+              reference: String(receipt.reference || ""),
+              provider: String(receipt.provider || ""),
+              amount: Number(receipt.amount || 0),
+              currency: String(receipt.currency || "ZMW"),
+              verifiedAt: String(receipt.verifiedAt || ""),
+            },
+            String(receipt.receiptSignature || "")
+          );
+        if (isHmacValid) {
+          premiumGranted = true;
+          paymentMeta = {
+            paymentProvider: String(receipt.provider || ""),
+            paymentReferenceEnc: authVault.encryptSensitiveField(String(receipt.reference || "")),
+            paymentChannel: String(receipt.channel || ""),
+            paymentMode: receipt.mode === "live" ? "live" : "sandbox",
+            paymentVerifiedAt: String(receipt.verifiedAt || ""),
+            paymentSignatureEnc: authVault.encryptSensitiveField(String(receipt.receiptSignature || "")),
+          };
+        }
+      }
+
+      const passwordHash = await hashPasswordScrypt(password);
+      const record = {
+        email,
+        name,
+        username: rawUsername || email.split("@")[0],
+        passwordHash,
+        walletEnc: authVault.encryptSensitiveField(wallet || String(receipt?.walletOrPhone || "")),
+        plan,
+        amount: plan === "monthly" ? 50 : 500,
+        verified: true,
+        premium: premiumGranted,
+        createdAt: new Date().toISOString(),
+        watchlistConstituencies,
+        watchlistProjectIds,
+        ...paymentMeta,
+      };
+      vault.citizenAccounts[email] = record;
+      authVault.write(vault);
+
+      const { token, payload } = tokenManager.issue({
+        sub: record.email,
+        email: record.email,
+        role: "Citizen",
+        name: record.name,
+        premium: record.premium,
+      });
+
+      return res.status(201).json({
+        ok: true,
+        token,
+        expiresAt: payload.exp * 1000,
+        premiumGranted,
+        account: authVault.toPublicCitizen(record),
+      });
+    } catch (err) {
+      console.error("[Auth] Citizen registration error:", err instanceof Error ? err.message : err);
+      return res.status(500).json({ ok: false, error: "Could not complete registration." });
+    }
+  });
+
+  app.post("/api/auth/citizen/login", authRateLimit, async (req, res) => {
+    try {
+      const email = String(req.body?.email || "").trim().toLowerCase();
+      const username = String(req.body?.username || "").trim().toLowerCase();
+      const password = String(req.body?.password || "");
+      if (!email || !password) {
+        return res.status(400).json({ ok: false, error: "Email and password are required." });
+      }
+
+      const lockoutKey = `citizen:${email}`;
+      const lockState = loginLockout.checkLocked(lockoutKey);
+      if (lockState.locked) {
+        res.setHeader("Retry-After", String(lockState.retryAfterSeconds));
+        return res.status(429).json({
+          ok: false,
+          error: `Account temporarily locked for ${Math.ceil(lockState.retryAfterSeconds / 60)} minute(s).`,
+        });
+      }
+
+      const vault = authVault.read();
+      const record = vault.citizenAccounts[email];
+      const usernameOk = !username || record?.username.toLowerCase() === username;
+      const passwordOk = record ? await verifyPasswordScrypt(password, record.passwordHash) : false;
+
+      if (!record || !usernameOk || !passwordOk) {
+        const fail = loginLockout.recordFailure(lockoutKey);
+        return res.status(401).json({
+          ok: false,
+          error: fail.locked
+            ? "Account temporarily locked for 15 minutes after repeated failed attempts."
+            : "Incorrect username or password.",
+        });
+      }
+
+      loginLockout.reset(lockoutKey);
+      const { token, payload } = tokenManager.issue({
+        sub: record.email,
+        email: record.email,
+        role: "Citizen",
+        name: record.name,
+        premium: record.premium,
+      });
+
+      return res.json({
+        ok: true,
+        token,
+        expiresAt: payload.exp * 1000,
+        account: authVault.toPublicCitizen(record),
+      });
+    } catch {
+      return res.status(500).json({ ok: false, error: "Authentication service error." });
+    }
+  });
+
+  app.post("/api/auth/citizen/otp/request", otpRequestRateLimit, async (req, res) => {
+    const email = String(req.body?.email || "").trim().toLowerCase();
+    if (!isValidRelayEmail(email)) {
+      return res.status(400).json({ ok: false, error: "Please enter a valid email address." });
+    }
+    const vault = authVault.read();
+    const record = vault.citizenAccounts[email];
+    if (!record) {
+      return res.status(404).json({ ok: false, error: "No registered account found for that email." });
+    }
+
+    const challenge = otpManager.issue(email, "citizen-login", {
+      cooldownMs: 30_000,
+      ttlMs: 10 * 60_000,
+    });
+    if (challenge.ok === false) {
+      res.setHeader("Retry-After", String(challenge.retryAfterSeconds));
+      return res.status(429).json({ ok: false, error: challenge.error });
+    }
+
+    const emailRes = await sendServerEmailRelay({
+      toEmail: record.email,
+      toName: record.name,
+      subject: "Zambia CDF Tracker — Citizen Login Code",
+      purpose: "Citizen Login",
+      otp: challenge.code,
+      message: `Hello ${record.name},\n\nYour one-time login code is: ${challenge.code}\n\nThis code expires in 10 minutes. Do not share it.`,
+    });
+
+    if (!emailRes.ok) {
+      return res.status(503).json({
+        ok: false,
+        error: "Email delivery is unavailable right now. Please try again later or ask the administrator to configure SMTP/Resend secrets.",
+      });
+    }
+
+    return res.json({
+      ok: true,
+      provider: emailRes.provider,
+      expiresInSeconds: challenge.expiresInSeconds,
+      message: `A login verification code was sent to ${maskEmail(record.email)}.`,
+    });
+  });
+
+  app.post("/api/auth/citizen/otp/verify", authRateLimit, (req, res) => {
+    const email = String(req.body?.email || "").trim().toLowerCase();
+    const code = String(req.body?.code || "").trim();
+    const verified = otpManager.verify(email, "citizen-login", code);
+    if (verified.ok === false) {
+      return res.status(401).json({ ok: false, error: verified.error, locked: verified.locked });
+    }
+    const vault = authVault.read();
+    const record = vault.citizenAccounts[email];
+    if (!record) {
+      return res.status(404).json({ ok: false, error: "Citizen account not found." });
+    }
+    const { token, payload } = tokenManager.issue({
+      sub: record.email,
+      email: record.email,
+      role: "Citizen",
+      name: record.name,
+      premium: record.premium,
+    });
+    return res.json({
+      ok: true,
+      token,
+      expiresAt: payload.exp * 1000,
+      account: authVault.toPublicCitizen(record),
+    });
+  });
+
+  app.get("/api/auth/citizen/profile", requireAnyAuth, (req, res) => {
+    const session = (req as any).authSession as SessionPayload;
+    if (session.role !== "Citizen") {
+      return res.status(403).json({ ok: false, error: "Citizen session required." });
+    }
+    const vault = authVault.read();
+    const record = vault.citizenAccounts[session.sub.toLowerCase()];
+    if (!record) {
+      return res.status(404).json({ ok: false, error: "Citizen account not found." });
+    }
+    return res.json({ ok: true, account: authVault.toPublicCitizen(record) });
+  });
+
+  app.put("/api/auth/citizen/watchlist", requireAnyAuth, (req, res) => {
+    const session = (req as any).authSession as SessionPayload;
+    if (session.role !== "Citizen") {
+      return res.status(403).json({ ok: false, error: "Citizen session required." });
+    }
+    const vault = authVault.read();
+    const record = vault.citizenAccounts[session.sub.toLowerCase()];
+    if (!record) {
+      return res.status(404).json({ ok: false, error: "Citizen account not found." });
+    }
+    const constituencies = Array.isArray(req.body?.watchlistConstituencies)
+      ? req.body.watchlistConstituencies.slice(0, 200).map((x: any) => String(x).slice(0, 120))
+      : record.watchlistConstituencies;
+    const projectIds = Array.isArray(req.body?.watchlistProjectIds)
+      ? req.body.watchlistProjectIds.slice(0, 500).map((x: any) => String(x).slice(0, 80))
+      : record.watchlistProjectIds;
+    record.watchlistConstituencies = Array.from(new Set(constituencies));
+    record.watchlistProjectIds = Array.from(new Set(projectIds));
+    authVault.write(vault);
+    return res.json({ ok: true, account: authVault.toPublicCitizen(record) });
+  });
+
+  app.post("/api/auth/citizen/upgrade-premium", requireAnyAuth, (req, res) => {
+    const session = (req as any).authSession as SessionPayload;
+    if (session.role !== "Citizen") {
+      return res.status(403).json({ ok: false, error: "Citizen session required." });
+    }
+    const vault = authVault.read();
+    const record = vault.citizenAccounts[session.sub.toLowerCase()];
+    if (!record) {
+      return res.status(404).json({ ok: false, error: "Citizen account not found." });
+    }
+
+    const accessCode = String(req.body?.accessCode || "").trim();
+    const receipt = req.body?.receipt;
+    const configuredAccessCode = (process.env.PREMIUM_ACCESS_CODE || "").trim();
+
+    let authorized = false;
+    if (configuredAccessCode && accessCode && verifySecretConstantTime(accessCode, configuredAccessCode)) {
+      authorized = true;
+    } else if (receipt && typeof receipt === "object") {
+      const validPlanAmount =
+        Number(receipt.amount) === resolveServerPlanAmountZmw("monthly") ||
+        Number(receipt.amount) === resolveServerPlanAmountZmw("yearly");
+      authorized =
+        validPlanAmount &&
+        verifyReceiptHmac(
+          {
+            reference: String(receipt.reference || ""),
+            provider: String(receipt.provider || ""),
+            amount: Number(receipt.amount || 0),
+            currency: String(receipt.currency || "ZMW"),
+            verifiedAt: String(receipt.verifiedAt || ""),
+          },
+          String(receipt.receiptSignature || "")
+        );
+      if (authorized) {
+        record.paymentProvider = String(receipt.provider || "");
+        record.paymentReferenceEnc = authVault.encryptSensitiveField(String(receipt.reference || ""));
+        record.paymentChannel = String(receipt.channel || "");
+        record.paymentMode = receipt.mode === "live" ? "live" : "sandbox";
+        record.paymentVerifiedAt = String(receipt.verifiedAt || "");
+        record.paymentSignatureEnc = authVault.encryptSensitiveField(String(receipt.receiptSignature || ""));
+        if (receipt.walletOrPhone) {
+          record.walletEnc = authVault.encryptSensitiveField(String(receipt.walletOrPhone));
+        }
+      }
+    }
+
+    if (!authorized) {
+      return res.status(403).json({
+        ok: false,
+        error: "Invalid access code or unverifiable payment receipt.",
+      });
+    }
+
+    record.premium = true;
+    authVault.write(vault);
+    const { token, payload } = tokenManager.issue({
+      sub: record.email,
+      email: record.email,
+      role: "Citizen",
+      name: record.name,
+      premium: true,
+    });
+    return res.json({
+      ok: true,
+      token,
+      expiresAt: payload.exp * 1000,
+      account: authVault.toPublicCitizen(record),
+    });
+  });
+
+  app.get("/api/auth/me", (req, res) => {
+    const token = extractBearerToken(req);
+    const session = tokenManager.verify(token);
+    if (!session) {
+      return res.status(401).json({ ok: false, error: "Not authenticated." });
+    }
+    return res.json({ ok: true, session });
+  });
+
+  app.post("/api/auth/logout", (req, res) => {
+    const token = extractBearerToken(req);
+    if (token) tokenManager.revoke(token);
+    return res.json({ ok: true });
+  });
+
   // ── UPLOAD ANY FILE (VIDEO, PDF, EXCEL, IMAGE, DOCS — UP TO 50MB) ──────────
+  const BLOCKED_UPLOAD_EXTENSIONS = new Set([
+    ".exe", ".sh", ".bash", ".bat", ".cmd", ".ps1", ".php", ".phtml", ".msi", ".dll", ".com", ".scr",
+  ]);
   app.post(
     "/api/uploads",
+    uploadRateLimit,
     express.raw({ limit: "50mb", type: "*/*" }),
     async (req, res) => {
       try {
@@ -431,6 +1216,12 @@ async function startServer() {
 
         const extMatch = /\.([a-zA-Z0-9]{1,12})$/.exec(originalName);
         const safeExt = extMatch ? `.${extMatch[1].toLowerCase()}` : "";
+        if (BLOCKED_UPLOAD_EXTENSIONS.has(safeExt)) {
+          return res.status(400).json({
+            ok: false,
+            error: "Executable file types are blocked for portal security.",
+          });
+        }
         const storedName = `att-${Date.now().toString(36)}-${crypto.randomBytes(5).toString("hex")}${safeExt}`;
         const destPath = path.join(uploadsDir, storedName);
 
@@ -475,7 +1266,7 @@ async function startServer() {
   });
 
   // ── 1. MULTI-TURN AI CHAT ENDPOINT ─────────────────────────────────────────
-  app.post("/api/gemini/chat", async (req, res) => {
+  app.post("/api/gemini/chat", aiRateLimit, async (req, res) => {
     const ai = createAiClient();
     if (!ai) {
       return res.status(503).json({
@@ -560,7 +1351,7 @@ ${verifiedSnapshot}`;
   });
 
   // ── 2. STRUCTURED AI ANALYTICS & CUSTOM REPRESENTATION ENDPOINT ────────────
-  app.post("/api/gemini/analytics-query", async (req, res) => {
+  app.post("/api/gemini/analytics-query", aiRateLimit, async (req, res) => {
     const ai = createAiClient();
     if (!ai) {
       return res.status(503).json({
@@ -650,7 +1441,7 @@ Every single ZMW amount, percentage, count, province, sector, constituency, or p
   });
 
   // ── 3. AI STRATEGIC INSIGHTS BRIEFING ENDPOINT ────────────────────────────
-  app.post("/api/gemini/insights", async (req, res) => {
+  app.post("/api/gemini/insights", aiRateLimit, async (req, res) => {
     const ai = createAiClient();
     if (!ai) {
       return res.status(503).json({
@@ -698,7 +1489,7 @@ Use exact ZMW ("K...") numbers and percentages from the verified breakdown above
   });
 
   // ── 4. REQUEST VIABILITY ANALYSIS ENDPOINT ────────────────────────────────
-  app.post("/api/gemini/request-analysis", async (req, res) => {
+  app.post("/api/gemini/request-analysis", aiRateLimit, async (req, res) => {
     const ai = createAiClient();
     if (!ai) {
       return res.status(503).json({
@@ -755,7 +1546,7 @@ Provide a structured 5-part evaluation (no # markdown headers):
   });
 
   // ── 5. FORENSIC ANOMALY & ANTI-FRAUD DETECTION ENDPOINT ───────────────────
-  app.post("/api/gemini/anomaly-detection", async (req, res) => {
+  app.post("/api/gemini/anomaly-detection", aiRateLimit, async (req, res) => {
     const ai = createAiClient();
     if (!ai) {
       return res.status(503).json({
@@ -831,7 +1622,7 @@ Produce a prioritized forensic audit briefing (JSON) citing ONLY real IDs, NRCs,
   });
 
   // ── 6. SUPPORT APPLICATION EVALUATION ENDPOINT ────────────────────────────
-  app.post("/api/gemini/app-analysis", async (req, res) => {
+  app.post("/api/gemini/app-analysis", aiRateLimit, async (req, res) => {
     const ai = createAiClient();
     if (!ai) {
       return res.status(503).json({
@@ -900,7 +1691,7 @@ Provide a clear 4-point plain-English evaluation (no # headers, no ** markers):
   });
 
   // ── 7. ZAMBIAN LOCAL LANGUAGE TRANSLATION ENDPOINT ────────────────────────
-  app.post("/api/gemini/translate", async (req, res) => {
+  app.post("/api/gemini/translate", aiRateLimit, async (req, res) => {
     const { targetLanguage = "en", languageName = "English", items = [] } = req.body || {};
     const safeItems: Array<{ id: string; text: string }> = (Array.isArray(items) ? items : [])
       .filter((item: any) => item && typeof item.id === "string" && typeof item.text === "string" && item.text.trim().length > 0)
@@ -981,7 +1772,7 @@ ${JSON.stringify(safeItems)}`;
   });
 
   // ── 7B. SMART DOCUMENT, NRC, RECEIPT & QR SCANNER (Gemini 4 Interactions API) ──
-  app.post("/api/gemini/smart-scan", async (req, res) => {
+  app.post("/api/gemini/smart-scan", aiRateLimit, async (req, res) => {
     const { imageDataUrl, mimeType, fileName, rawText, scanContext } = req.body || {};
     const cleanText = typeof rawText === "string" ? rawText.trim() : "";
     const cleanDataUrl = typeof imageDataUrl === "string" ? imageDataUrl.trim() : "";
@@ -1141,19 +1932,22 @@ Rules:
   // status changes). Uses Africa's Talking if AT_USERNAME + AT_API_KEY are set
   // (see .env.example). Without those configured, it logs the message and
   // returns a simulated success so the feature is fully demoable offline.
-  app.post("/api/sms/send", async (req, res) => {
+  app.post("/api/sms/send", smsRateLimit, async (req, res) => {
     const { toPhone, message } = req.body || {};
     if (!toPhone || !message) {
       return res.status(400).json({ ok: false, error: "toPhone and message are required" });
     }
+    const cleanPhone = String(toPhone).trim().slice(0, 24);
+    const cleanMessage = String(message).replace(/\0/g, "").trim().slice(0, 480);
 
     const AT_USERNAME = process.env.AT_USERNAME;
     const AT_API_KEY = process.env.AT_API_KEY;
     const AT_SENDER_ID = process.env.AT_SENDER_ID || "";
 
     if (!AT_USERNAME || !AT_API_KEY) {
-      console.log(`[SMS SIMULATED — configure AT_USERNAME/AT_API_KEY to send for real] To: ${toPhone} | ${message}`);
-      return res.json({ ok: true, simulated: true, to: toPhone });
+      const maskedPhone = cleanPhone.length > 4 ? `***${cleanPhone.slice(-4)}` : "***";
+      console.log(`[SMS SIMULATED] To: ${maskedPhone}`);
+      return res.json({ ok: true, simulated: true, to: maskedPhone });
     }
 
     try {
@@ -1319,7 +2113,7 @@ Rules:
     });
   });
 
-  app.post("/api/payments/initiate", async (req, res) => {
+  app.post("/api/payments/initiate", paymentRateLimit, async (req, res) => {
     const {
       provider = "auto",
       channel = "MTN",
