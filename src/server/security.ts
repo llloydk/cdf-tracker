@@ -69,6 +69,126 @@ export function parseEnvConstituencyAllowlist(raw = process.env.CONSTITUENCY_ADM
   return entries;
 }
 
+export interface EnvAllowlistOverride {
+  constituency: string;
+  email?: string;
+  otpEnabled: boolean;
+  disabled: boolean;
+  removed?: boolean;
+  tokenVersion: number;
+  updatedAt: string;
+}
+
+export interface EffectiveAllowlistRecord {
+  constituencyKey: string;
+  constituency: string;
+  email: string;
+  otpEnabled: boolean;
+  disabled: boolean;
+  tokenVersion: number;
+  source: "render";
+  updatedAt?: string;
+}
+
+export function sanitizeAllowlistToken(raw: string): string {
+  return String(raw || "")
+    .replace(/[,;:\r\n]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+/**
+ * Merges base CONSTITUENCY_ADMIN_ALLOWLIST env entries with encrypted vault overrides.
+ * Vault overrides take immediate precedence so edits, disables, and removals apply instantly
+ * without waiting for a Render redeploy.
+ */
+export function getEffectiveEnvAllowlist(
+  vault: AuthVaultData,
+  envAllowlistRaw?: string
+): EffectiveAllowlistRecord[] {
+  const byKey = new Map<string, EffectiveAllowlistRecord>();
+  for (const entry of parseEnvConstituencyAllowlist(envAllowlistRaw)) {
+    byKey.set(entry.constituencyKey, {
+      constituencyKey: entry.constituencyKey,
+      constituency: entry.constituency,
+      email: entry.email,
+      otpEnabled: true,
+      disabled: false,
+      tokenVersion: 1,
+      source: "render",
+    });
+  }
+
+  const overrides = vault.envAllowlistOverrides || {};
+  for (const [key, ov] of Object.entries(overrides)) {
+    if (!ov || typeof ov !== "object") continue;
+    if (ov.removed) {
+      byKey.delete(key);
+      continue;
+    }
+    const cleanConst = sanitizeAllowlistToken(ov.constituency);
+    const cleanEmail = sanitizeAllowlistToken(ov.email || "").toLowerCase();
+    if (!cleanConst || !cleanEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+      byKey.delete(key);
+      continue;
+    }
+    byKey.set(key, {
+      constituencyKey: key,
+      constituency: cleanConst,
+      email: cleanEmail,
+      otpEnabled: ov.otpEnabled !== false,
+      disabled: Boolean(ov.disabled),
+      tokenVersion: Number(ov.tokenVersion) || 1,
+      source: "render",
+      updatedAt: ov.updatedAt,
+    });
+  }
+
+  return Array.from(byKey.values()).sort((a, b) => a.constituency.localeCompare(b.constituency));
+}
+
+/**
+ * Builds the exact comma-separated CONSTITUENCY_ADMIN_ALLOWLIST string for Render
+ * from all active, enabled, OTP-allowed constituency entries (server allowlist + panel accounts).
+ */
+export function serializeAllowlistForRender(
+  vault: AuthVaultData,
+  envAllowlistRaw?: string
+): string {
+  const seenPairs = new Set<string>();
+  const parts: string[] = [];
+  const pushPair = (rawConst: string, rawEmail: string) => {
+    const cleanConst = sanitizeAllowlistToken(rawConst);
+    const cleanEmail = sanitizeAllowlistToken(rawEmail).toLowerCase();
+    const key = normalizeConstituencyKeyServer(cleanConst);
+    if (!cleanConst || !key || !cleanEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+      return;
+    }
+    const dedupe = `${key}::${cleanEmail}`;
+    if (seenPairs.has(dedupe)) return;
+    seenPairs.add(dedupe);
+    parts.push(`${cleanConst}:${cleanEmail}`);
+  };
+
+  for (const entry of getEffectiveEnvAllowlist(vault, envAllowlistRaw)) {
+    if (!entry.disabled && entry.otpEnabled) {
+      pushPair(entry.constituency, entry.email);
+    }
+  }
+  for (const acct of vault.adminAccounts) {
+    if (
+      acct.role === "Constituency Admin" &&
+      !acct.disabled &&
+      acct.otpEnabled !== false &&
+      acct.constituency &&
+      acct.email
+    ) {
+      pushPair(acct.constituency, acct.email);
+    }
+  }
+  return parts.join(",");
+}
+
 export interface AuthorizedConstituencyOtpMatch {
   source: "vault" | "env";
   username: string;
@@ -112,9 +232,13 @@ export function findAuthorizedConstituencyOtpAccount(
     };
   }
 
-  const envMatches = parseEnvConstituencyAllowlist(envAllowlistRaw);
-  const envMatch = envMatches.find(
-    (entry) => entry.email === cleanEmail && entry.constituencyKey === targetKey
+  const effectiveEnv = getEffectiveEnvAllowlist(vault, envAllowlistRaw);
+  const envMatch = effectiveEnv.find(
+    (entry) =>
+      !entry.disabled &&
+      entry.otpEnabled &&
+      entry.email === cleanEmail &&
+      entry.constituencyKey === targetKey
   );
   if (envMatch) {
     return {
@@ -123,7 +247,7 @@ export function findAuthorizedConstituencyOtpAccount(
       name: `${envMatch.constituency} Local Admin`,
       constituency: envMatch.constituency,
       email: envMatch.email,
-      tokenVersion: 1,
+      tokenVersion: envMatch.tokenVersion,
     };
   }
 
@@ -175,6 +299,7 @@ export interface AuthVaultData {
   version: number;
   adminAccounts: StoredAdminAccount[];
   citizenAccounts: Record<string, StoredCitizenAccount>;
+  envAllowlistOverrides?: Record<string, EnvAllowlistOverride>;
   updatedAt: string;
 }
 
@@ -387,6 +512,10 @@ export class EncryptedAuthVault {
         citizenAccounts:
           parsed.citizenAccounts && typeof parsed.citizenAccounts === "object"
             ? parsed.citizenAccounts
+            : {},
+        envAllowlistOverrides:
+          parsed.envAllowlistOverrides && typeof parsed.envAllowlistOverrides === "object"
+            ? parsed.envAllowlistOverrides
             : {},
         updatedAt: typeof parsed.updatedAt === "string" ? parsed.updatedAt : new Date().toISOString(),
       };

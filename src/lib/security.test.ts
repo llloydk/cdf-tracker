@@ -9,6 +9,7 @@ import {
   encryptAesGcm,
   EncryptedAuthVault,
   findAuthorizedConstituencyOtpAccount,
+  getEffectiveEnvAllowlist,
   hashPasswordScrypt,
   LoginLockoutTracker,
   maskEmail,
@@ -16,6 +17,8 @@ import {
   normalizeConstituencyKeyServer,
   OtpChallengeManager,
   parseEnvConstituencyAllowlist,
+  sanitizeAllowlistToken,
+  serializeAllowlistForRender,
   SessionTokenManager,
   verifyPasswordScrypt,
   verifySecretConstantTime,
@@ -232,5 +235,64 @@ describe('server security cryptography & vault', () => {
     if (!pending.ok) return;
     otpMgr.invalidate('officer@kabwata.gov.zm', 'constituency-admin-login');
     assert.equal(otpMgr.verify('officer@kabwata.gov.zm', 'constituency-admin-login', pending.code).ok, false);
+  });
+
+  it('applies allowlist overrides immediately and serializes clean Render values', () => {
+    const baseEnv = 'Kabwata:old@example.com,Munali:munali@example.com,Chawama:chawama@example.com';
+    const vaultData = {
+      version: 1,
+      updatedAt: new Date().toISOString(),
+      citizenAccounts: {},
+      adminAccounts: [
+        {
+          username: 'matero.admin',
+          displayUsername: 'matero.admin',
+          name: 'Matero Officer',
+          role: 'Constituency Admin' as const,
+          constituency: 'Matero',
+          email: 'lead@matero.gov.zm',
+          otpEnabled: true,
+          disabled: false,
+          tokenVersion: 1,
+          passwordHash: 'scrypt$16384$8$1$00$00',
+          createdAt: new Date().toISOString(),
+        },
+      ],
+      envAllowlistOverrides: {
+        kabwata: {
+          constituency: 'Kabwata',
+          email: 'new@kabwata.gov.zm',
+          otpEnabled: true,
+          disabled: false,
+          tokenVersion: 2,
+          updatedAt: new Date().toISOString(),
+        },
+        munali: {
+          constituency: 'Munali',
+          email: 'munali@example.com',
+          otpEnabled: false,
+          disabled: true,
+          removed: true,
+          tokenVersion: 3,
+          updatedAt: new Date().toISOString(),
+        },
+      },
+    };
+
+    const effective = getEffectiveEnvAllowlist(vaultData, baseEnv);
+    assert.equal(effective.length, 2);
+    assert.equal(findAuthorizedConstituencyOtpAccount(vaultData, 'old@example.com', 'Kabwata', baseEnv), null);
+    const updatedMatch = findAuthorizedConstituencyOtpAccount(vaultData, 'new@kabwata.gov.zm', 'Kabwata', baseEnv);
+    assert.ok(updatedMatch);
+    assert.equal(updatedMatch?.tokenVersion, 2);
+    assert.equal(findAuthorizedConstituencyOtpAccount(vaultData, 'munali@example.com', 'Munali', baseEnv), null);
+
+    assert.equal(sanitizeAllowlistToken('Bad,Name:Inject\nLine'), 'Bad Name Inject Line');
+    const serialized = serializeAllowlistForRender(vaultData, baseEnv);
+    assert.ok(serialized.includes('Kabwata:new@kabwata.gov.zm'));
+    assert.ok(serialized.includes('Chawama:chawama@example.com'));
+    assert.ok(serialized.includes('Matero:lead@matero.gov.zm'));
+    assert.equal(serialized.includes('old@example.com'), false);
+    assert.equal(serialized.includes('munali@example.com'), false);
   });
 });

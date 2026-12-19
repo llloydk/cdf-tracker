@@ -33,6 +33,23 @@ export interface ManagedOfficerRecord {
   updatedAt: string;
 }
 
+export interface ServerAllowlistEntry {
+  constituencyKey: string;
+  constituency: string;
+  email: string;
+  otpEnabled: boolean;
+  disabled: boolean;
+  source: 'render';
+  updatedAt?: string;
+}
+
+interface RenderSyncResult {
+  configured: boolean;
+  synced: boolean;
+  status: 'synced' | 'not_configured' | 'failed';
+  message: string;
+}
+
 interface AdminAccessControlPanelProps {
   adminToken: string | null;
   currentUsername: string;
@@ -110,6 +127,23 @@ export const AdminAccessControlPanel: React.FC<AdminAccessControlPanelProps> = (
   const [confirmDeleteUser, setConfirmDeleteUser] = useState<string | null>(null);
   const [busyUser, setBusyUser] = useState<string | null>(null);
 
+  // Inner tab & server-configured constituency email allowlist state
+  const [innerTab, setInnerTab] = useState<'accounts' | 'emails'>('accounts');
+  const [serverAllowlist, setServerAllowlist] = useState<ServerAllowlistEntry[]>([]);
+  const [renderSyncConfigured, setRenderSyncConfigured] = useState(false);
+  const [renderExportValue, setRenderExportValue] = useState('');
+  const [allowSearch, setAllowSearch] = useState('');
+  const [allowConst, setAllowConst] = useState(() => constituencies[0]?.name || '');
+  const [allowEmail, setAllowEmail] = useState('');
+  const [allowOtpEnabled, setAllowOtpEnabled] = useState(true);
+  const [savingAllow, setSavingAllow] = useState(false);
+  const [editingAllow, setEditingAllow] = useState<ServerAllowlistEntry | null>(null);
+  const [editAllowEmail, setEditAllowEmail] = useState('');
+  const [editAllowOtp, setEditAllowOtp] = useState(true);
+  const [editAllowDisabled, setEditAllowDisabled] = useState(false);
+  const [confirmDeleteAllowKey, setConfirmDeleteAllowKey] = useState<string | null>(null);
+  const [busyAllowKey, setBusyAllowKey] = useState<string | null>(null);
+
   useEffect(() => {
     if (!constituency && constituencies.length > 0) {
       setConstituency(constituencies[0].name);
@@ -132,15 +166,22 @@ export const AdminAccessControlPanel: React.FC<AdminAccessControlPanelProps> = (
     }
     setLoading(true);
     setLoadError('');
-    const result = await fetchApiJson<{ ok?: boolean; officers?: ManagedOfficerRecord[]; error?: string }>(
-      '/api/auth/admin/officers',
-      {
-        method: 'GET',
-        headers: { Authorization: `Bearer ${adminToken}` },
-      }
-    );
+    const result = await fetchApiJson<{
+      ok?: boolean;
+      officers?: ManagedOfficerRecord[];
+      serverAllowlist?: ServerAllowlistEntry[];
+      renderSyncConfigured?: boolean;
+      renderExportValue?: string;
+      error?: string;
+    }>('/api/auth/admin/officers', {
+      method: 'GET',
+      headers: { Authorization: `Bearer ${adminToken}` },
+    });
     if (result.ok && result.data?.ok && Array.isArray(result.data.officers)) {
       setOfficers(result.data.officers);
+      setServerAllowlist(Array.isArray(result.data.serverAllowlist) ? result.data.serverAllowlist : []);
+      setRenderSyncConfigured(Boolean(result.data.renderSyncConfigured));
+      setRenderExportValue(typeof result.data.renderExportValue === 'string' ? result.data.renderExportValue : '');
     } else {
       setLoadError(result.error || result.data?.error || 'Could not load accounts.');
     }
@@ -214,9 +255,17 @@ export const AdminAccessControlPanel: React.FC<AdminAccessControlPanelProps> = (
         setActionError(result.error || result.data?.error || 'Could not create account.');
         return;
       }
-      setOfficers((prev) => [result.data!.officer!, ...prev]);
+      const officerRes = result.data as {
+        officer: ManagedOfficerRecord;
+        serverAllowlist?: ServerAllowlistEntry[];
+        renderExportValue?: string;
+        renderSync?: RenderSyncResult;
+      };
+      setOfficers((prev) => [officerRes.officer, ...prev]);
+      if (Array.isArray(officerRes.serverAllowlist)) setServerAllowlist(officerRes.serverAllowlist);
+      if (typeof officerRes.renderExportValue === 'string') setRenderExportValue(officerRes.renderExportValue);
       setStatusMessage(
-        `Account "${result.data.officer.username}" created${result.data.officer.constituency ? ` for ${result.data.officer.constituency}` : ''}. Share the credentials privately before closing this tab.`
+        `Account "${officerRes.officer.username}" created${officerRes.officer.constituency ? ` for ${officerRes.officer.constituency}` : ''}.${officerRes.renderSync?.message ? ` ${officerRes.renderSync.message}` : ' Share the credentials privately before closing this tab.'}`
       );
       setName('');
       setUsername('');
@@ -365,13 +414,145 @@ export const AdminAccessControlPanel: React.FC<AdminAccessControlPanelProps> = (
         setActionError(result.error || result.data?.error || 'Could not delete account.');
         return;
       }
+      const delData = result.data as {
+        serverAllowlist?: ServerAllowlistEntry[];
+        renderExportValue?: string;
+        renderSync?: RenderSyncResult;
+      };
       setOfficers((prev) => prev.filter((row) => row.username.toLowerCase() !== acct.username.toLowerCase()));
+      if (Array.isArray(delData.serverAllowlist)) setServerAllowlist(delData.serverAllowlist);
+      if (typeof delData.renderExportValue === 'string') setRenderExportValue(delData.renderExportValue);
       setConfirmDeleteUser(null);
-      setStatusMessage(`Account "${acct.username}" removed.`);
+      setStatusMessage(
+        `Account "${acct.username}" removed.${delData.renderSync?.message ? ` ${delData.renderSync.message}` : ''}`
+      );
     } finally {
       setBusyUser(null);
     }
   };
+
+  const applyAllowlistPayload = (data: {
+    serverAllowlist?: ServerAllowlistEntry[];
+    renderExportValue?: string;
+    renderSync?: RenderSyncResult;
+  }, prefix: string) => {
+    if (Array.isArray(data.serverAllowlist)) setServerAllowlist(data.serverAllowlist);
+    if (typeof data.renderExportValue === 'string') setRenderExportValue(data.renderExportValue);
+    setStatusMessage(data.renderSync?.message ? `${prefix} ${data.renderSync.message}` : prefix);
+  };
+
+  const handleUpsertAllowlist = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setActionError('');
+    setStatusMessage('');
+    const cleanConst = allowConst.trim();
+    const cleanEmail = allowEmail.trim().toLowerCase();
+    if (!cleanConst || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+      setActionError('Select a constituency and enter a valid approved email address.');
+      return;
+    }
+    setSavingAllow(true);
+    try {
+      const result = await fetchApiJson<{
+        ok?: boolean;
+        serverAllowlist?: ServerAllowlistEntry[];
+        renderExportValue?: string;
+        renderSync?: RenderSyncResult;
+        error?: string;
+      }>('/api/auth/admin/allowlist', {
+        method: 'PUT',
+        headers: authHeaders,
+        body: JSON.stringify({
+          constituency: cleanConst,
+          email: cleanEmail,
+          otpEnabled: allowOtpEnabled,
+          disabled: false,
+        }),
+      });
+      if (!result.ok || !result.data?.ok) {
+        setActionError(result.error || result.data?.error || 'Could not save approved email.');
+        return;
+      }
+      applyAllowlistPayload(result.data, `Updated approved email for ${cleanConst}.`);
+      setAllowEmail('');
+    } finally {
+      setSavingAllow(false);
+    }
+  };
+
+  const handleSaveEditAllowlist = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editingAllow) return;
+    setActionError('');
+    setStatusMessage('');
+    const cleanEmail = editAllowEmail.trim().toLowerCase();
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+      setActionError('Enter a valid approved email address.');
+      return;
+    }
+    setSavingAllow(true);
+    try {
+      const result = await fetchApiJson<{
+        ok?: boolean;
+        serverAllowlist?: ServerAllowlistEntry[];
+        renderExportValue?: string;
+        renderSync?: RenderSyncResult;
+        error?: string;
+      }>('/api/auth/admin/allowlist', {
+        method: 'PUT',
+        headers: authHeaders,
+        body: JSON.stringify({
+          constituency: editingAllow.constituency,
+          email: cleanEmail,
+          otpEnabled: editAllowOtp,
+          disabled: editAllowDisabled,
+        }),
+      });
+      if (!result.ok || !result.data?.ok) {
+        setActionError(result.error || result.data?.error || 'Could not save changes.');
+        return;
+      }
+      applyAllowlistPayload(result.data, `Updated ${editingAllow.constituency}.`);
+      setEditingAllow(null);
+    } finally {
+      setSavingAllow(false);
+    }
+  };
+
+  const handleRemoveAllowlist = async (entry: ServerAllowlistEntry) => {
+    setActionError('');
+    setStatusMessage('');
+    setBusyAllowKey(entry.constituencyKey);
+    try {
+      const result = await fetchApiJson<{
+        ok?: boolean;
+        serverAllowlist?: ServerAllowlistEntry[];
+        renderExportValue?: string;
+        renderSync?: RenderSyncResult;
+        error?: string;
+      }>(`/api/auth/admin/allowlist/${encodeURIComponent(entry.constituencyKey)}`, {
+        method: 'DELETE',
+        headers: authHeaders,
+      });
+      if (!result.ok || !result.data?.ok) {
+        setActionError(result.error || result.data?.error || 'Could not remove entry.');
+        return;
+      }
+      setConfirmDeleteAllowKey(null);
+      applyAllowlistPayload(result.data, `Removed approved email for ${entry.constituency}.`);
+    } finally {
+      setBusyAllowKey(null);
+    }
+  };
+
+  const filteredAllowlist = useMemo(() => {
+    const q = allowSearch.trim().toLowerCase();
+    if (!q) return serverAllowlist;
+    return serverAllowlist.filter(
+      (entry) =>
+        entry.constituency.toLowerCase().includes(q) || entry.email.toLowerCase().includes(q)
+    );
+  }, [serverAllowlist, allowSearch]);
 
   const filteredOfficers = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -423,6 +604,216 @@ export const AdminAccessControlPanel: React.FC<AdminAccessControlPanelProps> = (
         </div>
       )}
 
+      {/* Inner Switcher: Password Accounts vs Approved Constituency Emails */}
+      <div className="flex flex-wrap gap-2 border-b border-bo pb-3">
+        <button
+          type="button"
+          onClick={() => setInnerTab('accounts')}
+          className={`px-3.5 py-2 rounded-lg text-xs font-semibold cursor-pointer transition-colors ${
+            innerTab === 'accounts'
+              ? 'bg-forest text-white'
+              : 'bg-white border border-bo text-mu hover:text-ink hover:bg-slate-50'
+          }`}
+        >
+          Staff &amp; Password Accounts ({officers.length})
+        </button>
+        <button
+          type="button"
+          onClick={() => setInnerTab('emails')}
+          className={`px-3.5 py-2 rounded-lg text-xs font-semibold cursor-pointer transition-colors ${
+            innerTab === 'emails'
+              ? 'bg-forest text-white'
+              : 'bg-white border border-bo text-mu hover:text-ink hover:bg-slate-50'
+          }`}
+        >
+          Approved Constituency Emails ({serverAllowlist.length})
+        </button>
+      </div>
+
+      {innerTab === 'emails' && (
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+          <form
+            onSubmit={handleUpsertAllowlist}
+            className="lg:col-span-4 bg-white border border-bo rounded-2xl p-5 shadow-sm space-y-3.5"
+          >
+            <div className="border-b border-bo pb-2.5 flex items-center gap-2">
+              <Mail className="w-4 h-4 text-forest" />
+              <h4 className="font-serif font-bold text-sm text-ink">Add or Update Approved Email</h4>
+            </div>
+            <div className="space-y-1">
+              <label className="text-xs font-semibold text-mu block">Constituency</label>
+              <select
+                value={allowConst}
+                onChange={(e) => setAllowConst(e.target.value)}
+                className="w-full px-3 py-2 border border-bo rounded-xl text-sm bg-white focus:outline-none focus:border-forest"
+              >
+                {constituencies.map((c) => (
+                  <option key={c.name} value={c.name}>
+                    {c.name}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div className="space-y-1">
+              <label className="text-xs font-semibold text-mu block">Approved Email</label>
+              <input
+                type="email"
+                autoCapitalize="none"
+                autoCorrect="off"
+                spellCheck={false}
+                value={allowEmail}
+                onChange={(e) => setAllowEmail(e.target.value)}
+                placeholder="officer@council.gov.zm"
+                className="w-full px-3 py-2 border border-bo rounded-xl text-sm focus:outline-none focus:border-forest"
+              />
+            </div>
+            <label className="flex items-start gap-2 text-xs text-mu cursor-pointer select-none">
+              <input
+                type="checkbox"
+                checked={allowOtpEnabled}
+                onChange={(e) => setAllowOtpEnabled(e.target.checked)}
+                className="mt-0.5 accent-forest"
+              />
+              <span>Allow one-time email code sign-in for this constituency.</span>
+            </label>
+            <button
+              type="submit"
+              disabled={savingAllow}
+              className="w-full bg-forest hover:bg-leaf disabled:opacity-60 text-white font-semibold py-2.5 rounded-xl text-xs shadow cursor-pointer"
+            >
+              {savingAllow ? 'Saving…' : 'Save Approved Email'}
+            </button>
+            <div className="pt-2 border-t border-bo space-y-2">
+              <p className="text-[11px] text-mu leading-relaxed">
+                {renderSyncConfigured
+                  ? 'Automatic host sync is active. Edits apply immediately on this site and update your host environment.'
+                  : 'Edits apply immediately on this site. To keep them updated in your host environment settings as well, click Copy Host Value below or connect automatic sync on the server.'}
+              </p>
+              <button
+                type="button"
+                disabled={!renderExportValue}
+                onClick={() => void copyText('render-export', renderExportValue)}
+                className="w-full px-3 py-2 rounded-xl border border-bo bg-slate-50 hover:bg-slate-100 text-xs font-semibold text-ink inline-flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50"
+              >
+                {copiedKey === 'render-export' ? (
+                  <>
+                    <Check className="w-3.5 h-3.5 text-emerald-700" />
+                    Copied Updated Host Value
+                  </>
+                ) : (
+                  <>
+                    <Copy className="w-3.5 h-3.5" />
+                    Copy Host Value
+                  </>
+                )}
+              </button>
+            </div>
+          </form>
+
+          <div className="lg:col-span-8 bg-white border border-bo rounded-2xl p-5 shadow-sm space-y-4">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-bo pb-3">
+              <div>
+                <h4 className="font-serif font-bold text-sm text-ink">Active Constituency Email List</h4>
+                <p className="text-[11px] text-mu">
+                  Showing {filteredAllowlist.length} of {serverAllowlist.length} constituencies
+                </p>
+              </div>
+              <div className="relative">
+                <Search className="w-3.5 h-3.5 text-mu absolute left-2.5 top-1/2 -translate-y-1/2" />
+                <input
+                  type="text"
+                  value={allowSearch}
+                  onChange={(e) => setAllowSearch(e.target.value)}
+                  placeholder="Search constituency or email"
+                  className="pl-8 pr-3 py-1.5 border border-bo rounded-lg text-xs focus:outline-none focus:border-forest w-56"
+                />
+              </div>
+            </div>
+
+            {loading ? (
+              <div className="text-xs text-mu py-8 text-center">Loading approved emails…</div>
+            ) : filteredAllowlist.length === 0 ? (
+              <div className="text-xs text-mu py-8 text-center">
+                No matching constituency emails found. Add one using the form or in your server settings.
+              </div>
+            ) : (
+              <div className="space-y-2 max-h-[540px] overflow-y-auto pr-1">
+                {filteredAllowlist.map((entry) => {
+                  const isBusy = busyAllowKey === entry.constituencyKey;
+                  return (
+                    <div
+                      key={entry.constituencyKey}
+                      className={`border rounded-xl p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2 ${
+                        entry.disabled ? 'border-red-200 bg-red-50/40' : 'border-bo bg-slate-50/40'
+                      }`}
+                    >
+                      <div className="min-w-0">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="text-sm font-bold text-ink">{entry.constituency}</span>
+                          {entry.disabled ? (
+                            <span className="text-[11px] font-bold text-red-700">Disabled</span>
+                          ) : !entry.otpEnabled ? (
+                            <span className="text-[11px] font-semibold text-mu">Email Code Off</span>
+                          ) : null}
+                        </div>
+                        <div className="text-xs text-mu truncate font-mono">{entry.email}</div>
+                      </div>
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        <button
+                          type="button"
+                          disabled={isBusy}
+                          onClick={() => {
+                            setActionError('');
+                            setEditingAllow(entry);
+                            setEditAllowEmail(entry.email);
+                            setEditAllowOtp(entry.otpEnabled);
+                            setEditAllowDisabled(entry.disabled);
+                          }}
+                          className="px-2.5 py-1.5 rounded-lg border border-bo bg-white hover:bg-slate-50 text-[11px] font-semibold text-ink inline-flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                        >
+                          <Pencil className="w-3 h-3" />
+                          Edit
+                        </button>
+                        {confirmDeleteAllowKey === entry.constituencyKey ? (
+                          <div className="inline-flex items-center gap-1">
+                            <button
+                              type="button"
+                              disabled={isBusy}
+                              onClick={() => void handleRemoveAllowlist(entry)}
+                              className="px-2.5 py-1.5 rounded-lg bg-red-600 hover:bg-red-700 text-white text-[11px] font-semibold cursor-pointer disabled:opacity-50"
+                            >
+                              Confirm
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setConfirmDeleteAllowKey(null)}
+                              className="px-2 py-1.5 rounded-lg border border-bo bg-white text-[11px] font-semibold text-mu cursor-pointer"
+                            >
+                              Cancel
+                            </button>
+                          </div>
+                        ) : (
+                          <button
+                            type="button"
+                            disabled={isBusy}
+                            onClick={() => setConfirmDeleteAllowKey(entry.constituencyKey)}
+                            aria-label={`Remove ${entry.constituency}`}
+                            className="p-1.5 rounded-lg border border-bo bg-white hover:bg-red-50 hover:border-red-200 text-mu hover:text-red-700 cursor-pointer disabled:opacity-50"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {innerTab === 'accounts' && (
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
         {/* Create Account Form */}
         <form
@@ -761,6 +1152,85 @@ export const AdminAccessControlPanel: React.FC<AdminAccessControlPanelProps> = (
           </p>
         </div>
       </div>
+      )}
+
+      {/* Edit Approved Constituency Email Modal */}
+      {editingAllow && (
+        <div
+          className="fixed inset-0 bg-black/75 z-50 flex items-center justify-center p-4 backdrop-blur-sm"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Edit Approved Constituency Email"
+        >
+          <form
+            onSubmit={handleSaveEditAllowlist}
+            className="bg-white w-full max-w-md rounded-2xl p-6 shadow-2xl space-y-3.5 relative"
+          >
+            <button
+              type="button"
+              onClick={() => setEditingAllow(null)}
+              aria-label="Close dialog"
+              className="absolute top-4 right-4 text-mu hover:text-ink font-bold cursor-pointer"
+            >
+              ✕
+            </button>
+            <div className="space-y-0.5">
+              <h4 className="font-serif font-bold text-base text-forest">
+                Edit Approved Email — {editingAllow.constituency}
+              </h4>
+              <p className="text-[11px] text-mu">
+                Saving updates access immediately, signs out any older session for this constituency, and syncs to your host when connected.
+              </p>
+            </div>
+            <div className="space-y-1">
+              <label className="text-xs font-semibold text-mu block">Approved Email</label>
+              <input
+                type="email"
+                autoCapitalize="none"
+                autoCorrect="off"
+                spellCheck={false}
+                value={editAllowEmail}
+                onChange={(e) => setEditAllowEmail(e.target.value)}
+                className="w-full px-3 py-2 border border-bo rounded-xl text-sm focus:outline-none focus:border-forest"
+              />
+            </div>
+            <label className="flex items-start gap-2 text-xs text-mu cursor-pointer select-none">
+              <input
+                type="checkbox"
+                checked={editAllowOtp}
+                onChange={(e) => setEditAllowOtp(e.target.checked)}
+                className="mt-0.5 accent-forest"
+              />
+              <span>Allow one-time email code sign-in for this constituency.</span>
+            </label>
+            <label className="flex items-start gap-2 text-xs text-mu cursor-pointer select-none">
+              <input
+                type="checkbox"
+                checked={editAllowDisabled}
+                onChange={(e) => setEditAllowDisabled(e.target.checked)}
+                className="mt-0.5 accent-forest"
+              />
+              <span>Temporarily disable email login for this constituency.</span>
+            </label>
+            <div className="flex gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => setEditingAllow(null)}
+                className="flex-1 bg-white border border-bo text-ink py-2 rounded-xl text-xs font-semibold cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={savingAllow}
+                className="flex-1 bg-forest hover:bg-leaf disabled:opacity-60 text-white py-2 rounded-xl text-xs font-semibold cursor-pointer"
+              >
+                {savingAllow ? 'Saving…' : 'Save Changes'}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
 
       {/* Edit / Reset Password Modal */}
       {editing && (

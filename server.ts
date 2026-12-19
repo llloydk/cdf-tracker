@@ -25,10 +25,13 @@ import {
   createRestrictiveCorsMiddleware,
   extractBearerToken,
   findAuthorizedConstituencyOtpAccount,
+  getEffectiveEnvAllowlist,
   hashPasswordScrypt,
   maskEmail,
   normalizeConstituencyKeyServer,
+  sanitizeAllowlistToken,
   securityHeadersMiddleware,
+  serializeAllowlistForRender,
   verifyPasswordScrypt,
   verifySecretConstantTime,
 } from "./src/server/security";
@@ -236,14 +239,16 @@ async function startServer() {
         }
         return true;
       }
-      // Support env-only CONSTITUENCY_ADMIN_ALLOWLIST OTP sessions
+      // Support env-only CONSTITUENCY_ADMIN_ALLOWLIST OTP sessions (with override tokenVersion checks)
       if (session.role === "Constituency Admin" && session.email && session.constituency) {
         const envMatch = findAuthorizedConstituencyOtpAccount(
           vault,
           session.email,
           session.constituency
         );
-        return Boolean(envMatch && envMatch.source === "env");
+        if (!envMatch || envMatch.source !== "env") return false;
+        const sessionVer = Number(session.tokenVersion) || 1;
+        return envMatch.tokenVersion === sessionVer;
       }
       return false;
     } catch {
@@ -725,11 +730,82 @@ async function startServer() {
     updatedAt: a.updatedAt || a.createdAt,
   });
 
+  const isRenderSyncConfigured = (): boolean => {
+    const apiKey = (process.env.RENDER_API_KEY || "").trim();
+    const serviceId = (process.env.RENDER_SERVICE_ID || "").trim();
+    return apiKey.length >= 10 && /^[a-z0-9_-]{4,80}$/i.test(serviceId);
+  };
+
+  const syncAllowlistToRender = async (
+    serializedValue: string
+  ): Promise<{
+    configured: boolean;
+    synced: boolean;
+    status: "synced" | "not_configured" | "failed";
+    message: string;
+  }> => {
+    const apiKey = (process.env.RENDER_API_KEY || "").trim();
+    const serviceId = (process.env.RENDER_SERVICE_ID || "").trim();
+    if (!apiKey || !/^[a-z0-9_-]{4,80}$/i.test(serviceId)) {
+      return {
+        configured: false,
+        synced: false,
+        status: "not_configured",
+        message: "Saved on the site immediately. Automatic Render sync is not connected yet—use Copy Render Value to update Render manually.",
+      };
+    }
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 10_000);
+    try {
+      const resp = await fetch(
+        `https://api.render.com/v1/services/${encodeURIComponent(serviceId)}/env-vars/CONSTITUENCY_ADMIN_ALLOWLIST`,
+        {
+          method: "PUT",
+          headers: {
+            Accept: "application/json",
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${apiKey}`,
+          },
+          body: JSON.stringify({ value: serializedValue }),
+          signal: controller.signal,
+        }
+      );
+      clearTimeout(timer);
+      if (!resp.ok) {
+        console.warn("[RenderSync] Env update failed with status", resp.status);
+        return {
+          configured: true,
+          synced: false,
+          status: "failed",
+          message: `Saved on the site immediately, but Render sync returned HTTP ${resp.status}. Use Copy Render Value if needed.`,
+        };
+      }
+      return {
+        configured: true,
+        synced: true,
+        status: "synced",
+        message: "Saved on the site and synced to Render environment settings.",
+      };
+    } catch {
+      clearTimeout(timer);
+      return {
+        configured: true,
+        synced: false,
+        status: "failed",
+        message: "Saved on the site immediately, but could not reach Render to sync. Use Copy Render Value if needed.",
+      };
+    }
+  };
+
   app.get("/api/auth/admin/officers", requireNationalAdminOnly, (_req, res) => {
     const vault = authVault.read();
     return res.json({
       ok: true,
       officers: vault.adminAccounts.map(toPublicOfficerRecord),
+      serverAllowlist: getEffectiveEnvAllowlist(vault),
+      renderSyncConfigured: isRenderSyncConfigured(),
+      renderExportValue: serializeAllowlistForRender(vault),
     });
   });
 
@@ -796,9 +872,18 @@ async function startServer() {
       vault.adminAccounts.push(record);
       authVault.write(vault);
 
+      const renderExportValue = serializeAllowlistForRender(vault);
+      const renderSync =
+        role === "Constituency Admin" && rawEmail && otpEnabled
+          ? await syncAllowlistToRender(renderExportValue)
+          : undefined;
+
       return res.status(201).json({
         ok: true,
         officer: toPublicOfficerRecord(record),
+        serverAllowlist: getEffectiveEnvAllowlist(vault),
+        renderExportValue,
+        ...(renderSync ? { renderSync } : {}),
       });
     } catch {
       return res.status(500).json({ ok: false, error: "Could not create account." });
@@ -910,16 +995,25 @@ async function startServer() {
       if (nextEmail) otpManager.invalidate(nextEmail, "constituency-admin-login");
       loginLockout.reset(`admin:${existing.username}`);
 
+      const renderExportValue = serializeAllowlistForRender(vault);
+      const renderSync =
+        existing.role === "Constituency Admin" || nextRole === "Constituency Admin"
+          ? await syncAllowlistToRender(renderExportValue)
+          : undefined;
+
       return res.json({
         ok: true,
         officer: toPublicOfficerRecord(updated),
+        serverAllowlist: getEffectiveEnvAllowlist(vault),
+        renderExportValue,
+        ...(renderSync ? { renderSync } : {}),
       });
     } catch {
       return res.status(500).json({ ok: false, error: "Could not update account." });
     }
   });
 
-  app.delete("/api/auth/admin/officers/:username", requireNationalAdminOnly, (req, res) => {
+  app.delete("/api/auth/admin/officers/:username", requireNationalAdminOnly, async (req, res) => {
     try {
       const targetUsername = String(req.params.username || "").trim().toLowerCase();
       const actor = (req as any).authSession as SessionPayload;
@@ -938,9 +1032,116 @@ async function startServer() {
       authVault.write(vault);
       if (target.email) otpManager.invalidate(target.email, "constituency-admin-login");
       loginLockout.reset(`admin:${target.username}`);
-      return res.json({ ok: true });
+
+      const renderExportValue = serializeAllowlistForRender(vault);
+      const renderSync =
+        target.role === "Constituency Admin" && target.email
+          ? await syncAllowlistToRender(renderExportValue)
+          : undefined;
+
+      return res.json({
+        ok: true,
+        serverAllowlist: getEffectiveEnvAllowlist(vault),
+        renderExportValue,
+        ...(renderSync ? { renderSync } : {}),
+      });
     } catch {
       return res.status(500).json({ ok: false, error: "Could not delete account." });
+    }
+  });
+
+  app.put("/api/auth/admin/allowlist", requireNationalAdminOnly, async (req, res) => {
+    try {
+      const constituency = sanitizeAllowlistToken(String(req.body?.constituency || "")).slice(0, 120);
+      const constituencyKey = normalizeConstituencyKeyServer(constituency);
+      const email = sanitizeAllowlistToken(String(req.body?.email || "")).toLowerCase();
+      const otpEnabled = req.body?.otpEnabled !== false;
+      const disabled = Boolean(req.body?.disabled);
+
+      if (!constituency || !constituencyKey) {
+        return res.status(400).json({ ok: false, error: "Valid constituency name is required." });
+      }
+      if (!email || !isValidRelayEmail(email)) {
+        return res.status(400).json({ ok: false, error: "Valid approved email address is required." });
+      }
+
+      const vault = authVault.read();
+      const currentList = getEffectiveEnvAllowlist(vault);
+      const previous = currentList.find((e) => e.constituencyKey === constituencyKey);
+      const prevOverride = vault.envAllowlistOverrides?.[constituencyKey];
+      const nextVersion = Math.max(Number(previous?.tokenVersion) || 1, Number(prevOverride?.tokenVersion) || 1) + 1;
+
+      vault.envAllowlistOverrides = vault.envAllowlistOverrides || {};
+      vault.envAllowlistOverrides[constituencyKey] = {
+        constituency,
+        email,
+        otpEnabled,
+        disabled,
+        removed: false,
+        tokenVersion: nextVersion,
+        updatedAt: new Date().toISOString(),
+      };
+      authVault.write(vault);
+
+      if (previous?.email) otpManager.invalidate(previous.email, "constituency-admin-login");
+      otpManager.invalidate(email, "constituency-admin-login");
+
+      const serverAllowlist = getEffectiveEnvAllowlist(vault);
+      const renderExportValue = serializeAllowlistForRender(vault);
+      const renderSync = await syncAllowlistToRender(renderExportValue);
+
+      return res.json({
+        ok: true,
+        entry: serverAllowlist.find((e) => e.constituencyKey === constituencyKey) || null,
+        serverAllowlist,
+        renderExportValue,
+        renderSync,
+      });
+    } catch {
+      return res.status(500).json({ ok: false, error: "Could not save approved email." });
+    }
+  });
+
+  app.delete("/api/auth/admin/allowlist/:constituencyKey", requireNationalAdminOnly, async (req, res) => {
+    try {
+      const targetKey = normalizeConstituencyKeyServer(String(req.params.constituencyKey || ""));
+      if (!targetKey) {
+        return res.status(400).json({ ok: false, error: "Constituency key is required." });
+      }
+
+      const vault = authVault.read();
+      const currentList = getEffectiveEnvAllowlist(vault);
+      const existing = currentList.find((e) => e.constituencyKey === targetKey);
+      if (!existing) {
+        return res.status(404).json({ ok: false, error: "Entry not found." });
+      }
+
+      vault.envAllowlistOverrides = vault.envAllowlistOverrides || {};
+      vault.envAllowlistOverrides[targetKey] = {
+        constituency: existing.constituency,
+        email: existing.email,
+        otpEnabled: false,
+        disabled: true,
+        removed: true,
+        tokenVersion: (Number(existing.tokenVersion) || 1) + 1,
+        updatedAt: new Date().toISOString(),
+      };
+      authVault.write(vault);
+
+      otpManager.invalidate(existing.email, "constituency-admin-login");
+
+      const serverAllowlist = getEffectiveEnvAllowlist(vault);
+      const renderExportValue = serializeAllowlistForRender(vault);
+      const renderSync = await syncAllowlistToRender(renderExportValue);
+
+      return res.json({
+        ok: true,
+        serverAllowlist,
+        renderExportValue,
+        renderSync,
+      });
+    } catch {
+      return res.status(500).json({ ok: false, error: "Could not remove approved email." });
     }
   });
 
