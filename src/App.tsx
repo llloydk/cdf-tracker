@@ -202,6 +202,7 @@ import {
 } from './lib/mlgrdWorkflowRules';
 import { FreePaymentCheckoutCard } from './components/FreePaymentCheckoutCard';
 import { AdminPaymentGatewaysPanel } from './components/AdminPaymentGatewaysPanel';
+import { AdminAccessControlPanel } from './components/AdminAccessControlPanel';
 import { VerifiedGatewayReceipt } from './lib/paymentGateway';
 import {
   appendDepartmentalReview,
@@ -1054,7 +1055,7 @@ export default function App() {
   const [newProjStatus, setNewProjStatus] = useState<'planned' | 'ongoing' | 'stalled' | 'complete'>('planned');
 
   // Admin Sub-Tab (defaults to Unified Action Inbox)
-  const [adminSubTab, setAdminSubTab] = useState<'inbox' | 'projects' | 'requests' | 'reports' | 'flagged' | 'constituencies' | 'payments' | 'support' | 'logs' | 'announcements' | 'tender_bids' | 'wdc_appraisals' | 'contracts_ipc' | 'cashbook_vouchers' | 'sep_queries' | 'fund_loan_tracker' | 'requisitions_suppliers' | 'bursary_schedules'>(() => {
+  const [adminSubTab, setAdminSubTab] = useState<'inbox' | 'projects' | 'requests' | 'reports' | 'flagged' | 'constituencies' | 'payments' | 'support' | 'logs' | 'access' | 'announcements' | 'tender_bids' | 'wdc_appraisals' | 'contracts_ipc' | 'cashbook_vouchers' | 'sep_queries' | 'fund_loan_tracker' | 'requisitions_suppliers' | 'bursary_schedules'>(() => {
     try {
       const saved = sessionStorage.getItem('cdf_admin_subtab');
       if (saved === 'process_workflow') return 'requests';
@@ -1855,6 +1856,7 @@ export default function App() {
     if (currentUser) logAdminAction('logout', currentUser.username, currentUser.name, `Signed out of the admin portal`, undefined, { constituency: currentUser.constituency || '' });
     setAdminAuthToken(null);
     setCurrentUser(null);
+    setAdminSubTab((prev) => (prev === 'access' ? 'inbox' : prev));
     setActiveTab((prev) => (prev === 'admin' || (prev === 'dashboard' && !citizenAccount) ? 'projects' : prev));
   };
 
@@ -10338,11 +10340,14 @@ export default function App() {
 
             {/* Grouped Admin Workspace Clusters (Unified Inbox + 4 Focused Clusters) */}
             {(() => {
+              const isNationalAdmin = currentUser.role === 'Admin' && !currentUser.constituency;
               const WORKSPACE_CLUSTERS = [
                 {
                   id: 'oversight' as const,
                   label: 'Oversight & Audit',
-                  tabs: ['flagged', 'reports', 'logs'] as const,
+                  tabs: isNationalAdmin
+                    ? (['flagged', 'reports', 'logs', 'access'] as const)
+                    : (['flagged', 'reports', 'logs'] as const),
                   badge: flaggedAuditRows.length + reports.filter((r) => r.status !== 'Closed').length,
                 },
                 {
@@ -10403,6 +10408,7 @@ export default function App() {
                   constituencies: 'Constituencies',
                   payments: 'Payment Gateways',
                   logs: 'Live Feed',
+                  access: 'Access Control',
                 };
                 const count = badgeMap[tabId];
                 return (
@@ -12536,6 +12542,15 @@ export default function App() {
               </div>
             )}
 
+            {/* TAB CONTENT: ACCESS CONTROL (NATIONAL ADMIN ONLY) */}
+            {adminSubTab === 'access' && currentUser.role === 'Admin' && !currentUser.constituency && (
+              <AdminAccessControlPanel
+                adminToken={adminAuthToken}
+                currentUsername={currentUser.username}
+                constituencies={activeConstituencies}
+              />
+            )}
+
             {/* TAB CONTENT: PAYMENTS */}
             {adminSubTab === 'payments' && (
               <div className="space-y-6">
@@ -13866,6 +13881,9 @@ export default function App() {
           onLoginSuccess={(systemUser, token, auditDescription, actorOverride, targetConst) => {
             setAdminAuthToken(token);
             setCurrentUser(systemUser);
+            if (systemUser.role !== 'Admin' || systemUser.constituency) {
+              setAdminSubTab((prev) => (prev === 'access' ? 'inbox' : prev));
+            }
             logAdminAction('login', systemUser.username, systemUser.name, auditDescription, actorOverride, { constituency: targetConst });
             setShowLoginModal(false);
           }}

@@ -13,6 +13,7 @@ export interface SessionPayload {
   email?: string;
   constituency?: string;
   premium?: boolean;
+  tokenVersion?: number;
   jti: string;
   iat: number;
   exp: number;
@@ -22,9 +23,111 @@ export interface StoredAdminAccount {
   username: string; // lowercase normalized
   displayUsername: string;
   name: string;
-  role: "Admin" | "Officer" | "ACC";
+  role: "Admin" | "Officer" | "ACC" | "Constituency Admin";
+  constituency?: string; // assigned constituency (required for Constituency Admin)
+  email?: string; // lowercase normalized approved email for OTP login
+  otpEnabled?: boolean; // when true and email is set, allows email OTP login for assigned constituency
+  disabled?: boolean; // when true, blocks login/OTP and invalidates existing sessions
+  tokenVersion?: number; // incremented on password reset / role / scope / status change
   passwordHash: string; // scrypt$N$r$p$salt$hash
   createdAt: string;
+  updatedAt?: string;
+}
+
+export function normalizeConstituencyKeyServer(value: string): string {
+  return String(value || "")
+    .trim()
+    .toLowerCase()
+    .replace(/\bconstituency\b/g, "")
+    .replace(/[^a-z0-9]+/g, " ")
+    .trim();
+}
+
+export interface EnvAllowlistEntry {
+  constituency: string;
+  constituencyKey: string;
+  email: string;
+}
+
+/**
+ * Parses optional server-only CONSTITUENCY_ADMIN_ALLOWLIST env var.
+ * Format: "Kabwata:officer1@council.gov.zm,Munali:officer2@council.gov.zm"
+ */
+export function parseEnvConstituencyAllowlist(raw = process.env.CONSTITUENCY_ADMIN_ALLOWLIST || ""): EnvAllowlistEntry[] {
+  const entries: EnvAllowlistEntry[] = [];
+  for (const part of String(raw).split(/[,;\n]+/)) {
+    const trimmed = part.trim();
+    if (!trimmed) continue;
+    const colonIdx = trimmed.indexOf(":");
+    if (colonIdx <= 0) continue;
+    const constituency = trimmed.slice(0, colonIdx).trim();
+    const email = trimmed.slice(colonIdx + 1).trim().toLowerCase();
+    const constituencyKey = normalizeConstituencyKeyServer(constituency);
+    if (!constituencyKey || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) continue;
+    entries.push({ constituency, constituencyKey, email });
+  }
+  return entries;
+}
+
+export interface AuthorizedConstituencyOtpMatch {
+  source: "vault" | "env";
+  username: string;
+  name: string;
+  constituency: string;
+  email: string;
+  tokenVersion: number;
+}
+
+/**
+ * Strictly verifies whether an email is pre-authorized for Constituency Admin OTP login
+ * on the requested constituency. Unlisted, disabled, or mismatched entries return null.
+ */
+export function findAuthorizedConstituencyOtpAccount(
+  vault: AuthVaultData,
+  email: string,
+  constituency: string,
+  envAllowlistRaw?: string
+): AuthorizedConstituencyOtpMatch | null {
+  const cleanEmail = String(email || "").trim().toLowerCase();
+  const targetKey = normalizeConstituencyKeyServer(constituency);
+  if (!cleanEmail || !targetKey) return null;
+
+  const vaultMatch = vault.adminAccounts.find((acct) => {
+    if (acct.disabled) return false;
+    if (acct.role !== "Constituency Admin") return false;
+    if (acct.otpEnabled === false) return false;
+    if (!acct.email || acct.email.toLowerCase() !== cleanEmail) return false;
+    if (!acct.constituency) return false;
+    return normalizeConstituencyKeyServer(acct.constituency) === targetKey;
+  });
+
+  if (vaultMatch && vaultMatch.constituency && vaultMatch.email) {
+    return {
+      source: "vault",
+      username: vaultMatch.displayUsername,
+      name: vaultMatch.name,
+      constituency: vaultMatch.constituency,
+      email: vaultMatch.email.toLowerCase(),
+      tokenVersion: Number(vaultMatch.tokenVersion) || 1,
+    };
+  }
+
+  const envMatches = parseEnvConstituencyAllowlist(envAllowlistRaw);
+  const envMatch = envMatches.find(
+    (entry) => entry.email === cleanEmail && entry.constituencyKey === targetKey
+  );
+  if (envMatch) {
+    return {
+      source: "env",
+      username: envMatch.email,
+      name: `${envMatch.constituency} Local Admin`,
+      constituency: envMatch.constituency,
+      email: envMatch.email,
+      tokenVersion: 1,
+    };
+  }
+
+  return null;
 }
 
 export interface StoredCitizenAccount {
@@ -407,6 +510,7 @@ export class SessionTokenManager {
       email?: string;
       constituency?: string;
       premium?: boolean;
+      tokenVersion?: number;
     },
     ttlSeconds = 8 * 60 * 60
   ): { token: string; payload: SessionPayload } {
@@ -419,6 +523,7 @@ export class SessionTokenManager {
       ...(claims.email ? { email: claims.email } : {}),
       ...(claims.constituency ? { constituency: claims.constituency } : {}),
       ...(typeof claims.premium === "boolean" ? { premium: claims.premium } : {}),
+      ...(typeof claims.tokenVersion === "number" ? { tokenVersion: claims.tokenVersion } : {}),
       jti: crypto.randomBytes(16).toString("hex"),
       iat: nowSec,
       exp: nowSec + ttlSeconds,
@@ -490,6 +595,11 @@ export class OtpChallengeManager {
     for (const [k, v] of this.store.entries()) {
       if (v.expiresAt <= now) this.store.delete(k);
     }
+  }
+
+  public invalidate(identifier: string, purpose: string): void {
+    if (!identifier) return;
+    this.store.delete(this.makeKey(identifier, purpose));
   }
 
   public issue(
@@ -731,15 +841,42 @@ export function createRestrictiveCorsMiddleware(port: number): express.RequestHa
     ...(appUrl ? [appUrl] : []),
     `http://localhost:${port}`,
     `http://127.0.0.1:${port}`,
+    "http://localhost",
+    "https://localhost",
+    "capacitor://localhost",
+    "https://zambia-cdf-tracker-system.netlify.app",
+    "http://zambia-cdf-tracker-system.netlify.app",
+    "https://ais-pre-iw33kgityouqvxwqlr5nxc-212864734033.europe-west1.run.app",
+    "https://ais-dev-iw33kgityouqvxwqlr5nxc-212864734033.europe-west1.run.app",
   ]);
+
+  const isSameHostOrigin = (origin: string, req: express.Request): boolean => {
+    try {
+      const originHost = new URL(origin).host.toLowerCase();
+      const forwardedHost = String(req.headers["x-forwarded-host"] || "")
+        .split(",")[0]
+        .trim()
+        .toLowerCase();
+      const directHost = String(req.headers.host || "").trim().toLowerCase();
+      return Boolean(
+        originHost && ((forwardedHost && originHost === forwardedHost) || (directHost && originHost === directHost))
+      );
+    } catch {
+      return false;
+    }
+  };
 
   return (req, res, next) => {
     const origin = typeof req.headers.origin === "string" ? req.headers.origin.replace(/\/+$/, "") : "";
-    if (origin && allowedSet.has(origin)) {
+    if (origin && (allowedSet.has(origin) || isSameHostOrigin(origin, req))) {
       res.setHeader("Access-Control-Allow-Origin", origin);
       res.setHeader("Vary", "Origin");
+      res.setHeader("Access-Control-Allow-Credentials", "true");
       res.setHeader("Access-Control-Allow-Methods", "GET,POST,PUT,DELETE,OPTIONS");
-      res.setHeader("Access-Control-Allow-Headers", "Content-Type, Authorization, X-File-Name, X-File-Type");
+      res.setHeader(
+        "Access-Control-Allow-Headers",
+        "Content-Type, Authorization, Accept, Cache-Control, Pragma, X-File-Name, X-File-Type"
+      );
       res.setHeader("Access-Control-Max-Age", "600");
     }
     if (req.method === "OPTIONS") {
@@ -758,12 +895,13 @@ export function extractBearerToken(req: express.Request): string | null {
 
 export function createRequireAuthMiddleware(
   tokenManager: SessionTokenManager,
-  allowedRoles?: AuthRole[]
+  allowedRoles?: AuthRole[],
+  validateSession?: (session: SessionPayload) => boolean
 ): express.RequestHandler {
   return (req, res, next) => {
     const token = extractBearerToken(req);
     const session = tokenManager.verify(token);
-    if (!session) {
+    if (!session || (validateSession && !validateSession(session))) {
       return res.status(401).json({
         ok: false,
         code: "UNAUTHORIZED",

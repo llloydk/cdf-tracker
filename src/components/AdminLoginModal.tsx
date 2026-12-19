@@ -2,7 +2,7 @@ import React, { useState, useEffect } from 'react';
 import { Shield, Eye, EyeOff, Lock, KeyRound } from 'lucide-react';
 import { ConstituencyInfo } from '../constituencies';
 import { SystemUser } from '../types';
-import { API_BASE_URL } from '../lib/apiBase';
+import { fetchApiJson } from '../lib/apiBase';
 
 interface AdminLoginModalProps {
   constituencies: ConstituencyInfo[];
@@ -67,26 +67,24 @@ export const AdminLoginModal: React.FC<AdminLoginModalProps> = ({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [onClose]);
 
+  const checkAuthStatus = async () => {
+    setCheckingStatus(true);
+    setLoginError('');
+    const result = await fetchApiJson<{ ok?: boolean; bootstrapAllowed?: boolean }>(
+      '/api/auth/status',
+      { method: 'GET' },
+      { retries: 1, timeoutMs: 12_000 }
+    );
+    if (result.ok && result.data?.ok) {
+      setBootstrapAllowed(Boolean(result.data.bootstrapAllowed));
+    } else {
+      setLoginError(result.error || 'Unable to reach sign-in service. Please try again.');
+    }
+    setCheckingStatus(false);
+  };
+
   useEffect(() => {
-    let cancelled = false;
-    (async () => {
-      try {
-        const res = await fetch(`${API_BASE_URL}/api/auth/status`, { cache: 'no-store' });
-        const data = await res.json();
-        if (!cancelled && data?.ok) {
-          setBootstrapAllowed(Boolean(data.bootstrapAllowed));
-        }
-      } catch {
-        if (!cancelled) {
-          setLoginError('Unable to reach authentication server. Please try again.');
-        }
-      } finally {
-        if (!cancelled) setCheckingStatus(false);
-      }
-    })();
-    return () => {
-      cancelled = true;
-    };
+    void checkAuthStatus();
   }, []);
 
   const handleFirstRunSetup = async () => {
@@ -108,7 +106,7 @@ export const AdminLoginModal: React.FC<AdminLoginModalProps> = ({
 
     setSetupBusy(true);
     try {
-      const res = await fetch(`${API_BASE_URL}/api/auth/admin/setup`, {
+      const result = await fetchApiJson<any>('/api/auth/admin/setup', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -117,21 +115,19 @@ export const AdminLoginModal: React.FC<AdminLoginModalProps> = ({
           password: setupPassword,
         }),
       });
-      const data = await res.json();
-      if (!res.ok || !data?.ok || !data?.token || !data?.user) {
-        setLoginError(data?.error || 'Could not complete administrator setup.');
+      const data = result.data;
+      if (!result.ok || !data?.ok || !data?.token || !data?.user) {
+        setLoginError(result.error || data?.error || 'Could not complete administrator setup.');
         return;
       }
       setBootstrapAllowed(false);
       onLoginSuccess(
         data.user as SystemUser,
         String(data.token),
-        'Initialized encrypted administrator credentials and signed in',
+        'Initialized administrator credentials and signed in',
         `${data.user.name} (${data.user.role})`,
         ''
       );
-    } catch {
-      setLoginError('Could not connect to the secure authentication server.');
     } finally {
       setSetupBusy(false);
     }
@@ -147,7 +143,7 @@ export const AdminLoginModal: React.FC<AdminLoginModalProps> = ({
 
     setNationalBusy(true);
     try {
-      const res = await fetch(`${API_BASE_URL}/api/auth/admin/login`, {
+      const result = await fetchApiJson<any>('/api/auth/admin/login', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -155,27 +151,29 @@ export const AdminLoginModal: React.FC<AdminLoginModalProps> = ({
           password: passwordInput,
         }),
       });
-      const data = await res.json();
-      if (res.ok && data?.ok && data?.token && data?.user) {
+      const data = result.data;
+      if (result.ok && data?.ok && data?.token && data?.user) {
         const systemUser = data.user as SystemUser;
         onLoginSuccess(
           systemUser,
           String(data.token),
-          'Signed in to the admin portal',
+          systemUser.constituency
+            ? `Signed in as ${systemUser.constituency} constituency admin`
+            : 'Signed in to the admin portal',
           `${systemUser.name} (${systemUser.role})`,
-          ''
+          systemUser.constituency || ''
         );
       } else {
-        setLoginError(data?.error || 'Incorrect credentials. Access restricted.');
-        onLogFailedLogin(
-          cleanUsername.toLowerCase(),
-          cleanUsername,
-          `Failed admin sign-in attempt for username "${cleanUsername}"`,
-          ''
-        );
+        setLoginError(result.error || data?.error || 'Incorrect credentials. Access restricted.');
+        if (result.status === 401) {
+          onLogFailedLogin(
+            cleanUsername.toLowerCase(),
+            cleanUsername,
+            `Failed admin sign-in attempt for username "${cleanUsername}"`,
+            ''
+          );
+        }
       }
-    } catch {
-      setLoginError('Could not reach the authentication server. Please try again.');
     } finally {
       setNationalBusy(false);
     }
@@ -197,7 +195,7 @@ export const AdminLoginModal: React.FC<AdminLoginModalProps> = ({
 
     setConstSendingOtp(true);
     try {
-      const res = await fetch(`${API_BASE_URL}/api/auth/admin/otp/request`, {
+      const result = await fetchApiJson<any>('/api/auth/admin/otp/request', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -205,15 +203,13 @@ export const AdminLoginModal: React.FC<AdminLoginModalProps> = ({
           constituency: targetConst,
         }),
       });
-      const data = await res.json();
-      if (!res.ok || !data?.ok) {
-        setConstLoginError(data?.error || 'Could not dispatch verification code right now.');
+      const data = result.data;
+      if (!result.ok || !data?.ok) {
+        setConstLoginError(result.error || data?.error || 'Could not dispatch verification code right now.');
         return;
       }
       setConstOtpSent(true);
       setConstOtpNotice(data.message || 'Verification code sent to your registered email address.');
-    } catch {
-      setConstLoginError('Could not reach the authentication server.');
     } finally {
       setConstSendingOtp(false);
     }
@@ -231,7 +227,7 @@ export const AdminLoginModal: React.FC<AdminLoginModalProps> = ({
 
     setConstVerifyingOtp(true);
     try {
-      const res = await fetch(`${API_BASE_URL}/api/auth/admin/otp/verify`, {
+      const result = await fetchApiJson<any>('/api/auth/admin/otp/verify', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -240,8 +236,8 @@ export const AdminLoginModal: React.FC<AdminLoginModalProps> = ({
           code: cleanOtp,
         }),
       });
-      const data = await res.json();
-      if (res.ok && data?.ok && data?.token && data?.user) {
+      const data = result.data;
+      if (result.ok && data?.ok && data?.token && data?.user) {
         const systemUser = data.user as SystemUser;
         onLoginSuccess(
           systemUser,
@@ -251,16 +247,16 @@ export const AdminLoginModal: React.FC<AdminLoginModalProps> = ({
           targetConst
         );
       } else {
-        setConstLoginError(data?.error || 'Invalid or expired verification code.');
-        onLogFailedLogin(
-          cleanEmail,
-          `${targetConst} Local Admin`,
-          `Failed constituency admin sign-in (invalid verification code)`,
-          targetConst
-        );
+        setConstLoginError(result.error || data?.error || 'Invalid or expired verification code.');
+        if (result.status === 401) {
+          onLogFailedLogin(
+            cleanEmail,
+            `${targetConst} Local Admin`,
+            `Failed constituency admin sign-in (invalid verification code)`,
+            targetConst
+          );
+        }
       }
-    } catch {
-      setConstLoginError('Could not reach the authentication server.');
     } finally {
       setConstVerifyingOtp(false);
     }
@@ -296,14 +292,14 @@ export const AdminLoginModal: React.FC<AdminLoginModalProps> = ({
             onClick={() => { setLoginMode('national'); setLoginError(''); }}
             className={`flex-1 py-2 text-center transition-all cursor-pointer ${loginMode === 'national' ? 'bg-forest text-white' : 'bg-bg text-mu'}`}
           >
-            National Officer
+            Password Sign-In
           </button>
           <button
             type="button"
             onClick={() => { setLoginMode('constituency'); setConstLoginError(''); }}
             className={`flex-1 py-2 text-center transition-all cursor-pointer ${loginMode === 'constituency' ? 'bg-forest text-white' : 'bg-bg text-mu'}`}
           >
-            Constituency Admin
+            Email Code
           </button>
         </div>
 
@@ -438,7 +434,18 @@ export const AdminLoginModal: React.FC<AdminLoginModalProps> = ({
                 </div>
               </div>
 
-              {loginError && <div className="text-xs text-red-600 bg-red-50 p-2.5 rounded-lg font-medium">{loginError}</div>}
+              {loginError && (
+                <div className="text-xs text-red-600 bg-red-50 p-2.5 rounded-lg font-medium flex items-center justify-between gap-2">
+                  <span>{loginError}</span>
+                  <button
+                    type="button"
+                    onClick={() => void checkAuthStatus()}
+                    className="shrink-0 underline font-semibold text-red-700 hover:text-red-900 cursor-pointer"
+                  >
+                    Retry
+                  </button>
+                </div>
+              )}
 
               <button
                 type="submit"
@@ -473,7 +480,7 @@ export const AdminLoginModal: React.FC<AdminLoginModalProps> = ({
                   </select>
                 </div>
                 <div className="space-y-1">
-                  <label className="text-xs text-mu font-semibold block">Registered Admin Email</label>
+                  <label className="text-xs text-mu font-semibold block">Approved Admin Email</label>
                   <input
                     type="email"
                     inputMode="email"
@@ -481,7 +488,7 @@ export const AdminLoginModal: React.FC<AdminLoginModalProps> = ({
                     autoCapitalize="none"
                     autoCorrect="off"
                     spellCheck={false}
-                    placeholder="name@constituency.gov.zm"
+                    placeholder="Enter your approved email"
                     value={constEmailInput}
                     onChange={(e) => setConstEmailInput(e.target.value)}
                     className="w-full px-3 py-2 border border-bo rounded-xl text-sm focus:outline-none focus:border-forest"

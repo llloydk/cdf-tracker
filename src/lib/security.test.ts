@@ -8,11 +8,14 @@ import {
   decryptAesGcm,
   encryptAesGcm,
   EncryptedAuthVault,
+  findAuthorizedConstituencyOtpAccount,
   hashPasswordScrypt,
   LoginLockoutTracker,
   maskEmail,
   maskWalletOrPhone,
+  normalizeConstituencyKeyServer,
   OtpChallengeManager,
+  parseEnvConstituencyAllowlist,
   SessionTokenManager,
   verifyPasswordScrypt,
   verifySecretConstantTime,
@@ -141,5 +144,93 @@ describe('server security cryptography & vault', () => {
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
+  });
+
+  it('allows constituency OTP strictly for enabled, matching email and constituency pairs', async () => {
+    const pwHash = await hashPasswordScrypt('OfficerPass#2026');
+    const vaultData = {
+      version: 1,
+      updatedAt: new Date().toISOString(),
+      citizenAccounts: {},
+      adminAccounts: [
+        {
+          username: 'kabwata.admin',
+          displayUsername: 'kabwata.admin',
+          name: 'Kabwata Officer',
+          role: 'Constituency Admin' as const,
+          constituency: 'Kabwata',
+          email: 'officer@kabwata.gov.zm',
+          otpEnabled: true,
+          disabled: false,
+          tokenVersion: 3,
+          passwordHash: pwHash,
+          createdAt: new Date().toISOString(),
+        },
+        {
+          username: 'munali.admin',
+          displayUsername: 'munali.admin',
+          name: 'Munali Officer',
+          role: 'Constituency Admin' as const,
+          constituency: 'Munali',
+          email: 'officer@munali.gov.zm',
+          otpEnabled: false,
+          disabled: false,
+          tokenVersion: 1,
+          passwordHash: pwHash,
+          createdAt: new Date().toISOString(),
+        },
+        {
+          username: 'chawama.disabled',
+          displayUsername: 'chawama.disabled',
+          name: 'Chawama Officer',
+          role: 'Constituency Admin' as const,
+          constituency: 'Chawama',
+          email: 'old@chawama.gov.zm',
+          otpEnabled: true,
+          disabled: true,
+          tokenVersion: 2,
+          passwordHash: pwHash,
+          createdAt: new Date().toISOString(),
+        },
+      ],
+    };
+
+    assert.equal(normalizeConstituencyKeyServer('Kabwata Constituency'), 'kabwata');
+
+    const okMatch = findAuthorizedConstituencyOtpAccount(
+      vaultData,
+      'OFFICER@kabwata.gov.zm',
+      'Kabwata Constituency',
+      ''
+    );
+    assert.ok(okMatch);
+    assert.equal(okMatch?.source, 'vault');
+    assert.equal(okMatch?.constituency, 'Kabwata');
+    assert.equal(okMatch?.tokenVersion, 3);
+
+    // Random email blocked
+    assert.equal(findAuthorizedConstituencyOtpAccount(vaultData, 'stranger@gmail.com', 'Kabwata', ''), null);
+    // Right email, wrong constituency blocked
+    assert.equal(findAuthorizedConstituencyOtpAccount(vaultData, 'officer@kabwata.gov.zm', 'Munali', ''), null);
+    // otpEnabled: false blocked
+    assert.equal(findAuthorizedConstituencyOtpAccount(vaultData, 'officer@munali.gov.zm', 'Munali', ''), null);
+    // Disabled account blocked
+    assert.equal(findAuthorizedConstituencyOtpAccount(vaultData, 'old@chawama.gov.zm', 'Chawama', ''), null);
+
+    // Optional server env allowlist works cleanly for matching pair only
+    const envRaw = 'Matero:lead@matero.gov.zm, Lusaka Central : central@council.gov.zm';
+    assert.equal(parseEnvConstituencyAllowlist(envRaw).length, 2);
+    const envMatch = findAuthorizedConstituencyOtpAccount(vaultData, 'lead@matero.gov.zm', 'Matero', envRaw);
+    assert.ok(envMatch);
+    assert.equal(envMatch?.source, 'env');
+    assert.equal(findAuthorizedConstituencyOtpAccount(vaultData, 'lead@matero.gov.zm', 'Kabwata', envRaw), null);
+
+    // OTP invalidation cancels pending codes immediately
+    const otpMgr = new OtpChallengeManager();
+    const pending = otpMgr.issue('officer@kabwata.gov.zm', 'constituency-admin-login', { cooldownMs: 0 });
+    assert.equal(pending.ok, true);
+    if (!pending.ok) return;
+    otpMgr.invalidate('officer@kabwata.gov.zm', 'constituency-admin-login');
+    assert.equal(otpMgr.verify('officer@kabwata.gov.zm', 'constituency-admin-login', pending.code).ok, false);
   });
 });

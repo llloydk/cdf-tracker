@@ -24,8 +24,10 @@ import {
   createRequireAuthMiddleware,
   createRestrictiveCorsMiddleware,
   extractBearerToken,
+  findAuthorizedConstituencyOtpAccount,
   hashPasswordScrypt,
   maskEmail,
+  normalizeConstituencyKeyServer,
   securityHeadersMiddleware,
   verifyPasswordScrypt,
   verifySecretConstantTime,
@@ -203,8 +205,66 @@ async function startServer() {
   const tokenManager = new SessionTokenManager();
   const otpManager = new OtpChallengeManager();
   const loginLockout = new LoginLockoutTracker(5, 15 * 60_000, 15 * 60_000);
-  const requireAnyAuth = createRequireAuthMiddleware(tokenManager);
-  const requireAdminOnly = createRequireAuthMiddleware(tokenManager, ["Admin"]);
+  const isSessionStillActive = (session: SessionPayload): boolean => {
+    try {
+      if (session.role === "Citizen") return true;
+      const envPasscode = (process.env.ADMIN_PASSCODE || "").trim();
+      const envUsername = (process.env.ADMIN_USERNAME || "admin").trim().toLowerCase();
+      if (
+        envPasscode &&
+        session.role === "Admin" &&
+        !session.constituency &&
+        session.sub.trim().toLowerCase() === envUsername
+      ) {
+        return true;
+      }
+      const vault = authVault.read();
+      const record = vault.adminAccounts.find((a) => a.username === session.sub.trim().toLowerCase());
+      if (record) {
+        if (record.disabled) return false;
+        const storedVer = Number(record.tokenVersion) || 1;
+        const sessionVer = Number(session.tokenVersion) || 1;
+        if (storedVer !== sessionVer) return false;
+        if (record.role === "Constituency Admin") {
+          if (!record.constituency || !session.constituency) return false;
+          if (
+            normalizeConstituencyKeyServer(record.constituency) !==
+            normalizeConstituencyKeyServer(session.constituency)
+          ) {
+            return false;
+          }
+        }
+        return true;
+      }
+      // Support env-only CONSTITUENCY_ADMIN_ALLOWLIST OTP sessions
+      if (session.role === "Constituency Admin" && session.email && session.constituency) {
+        const envMatch = findAuthorizedConstituencyOtpAccount(
+          vault,
+          session.email,
+          session.constituency
+        );
+        return Boolean(envMatch && envMatch.source === "env");
+      }
+      return false;
+    } catch {
+      return false;
+    }
+  };
+  const requireAnyAuth = createRequireAuthMiddleware(tokenManager, undefined, isSessionStillActive);
+  const requireAdminOnly = createRequireAuthMiddleware(tokenManager, ["Admin"], isSessionStillActive);
+  const requireNationalAdminOnly: express.RequestHandler = (req, res, next) => {
+    requireAdminOnly(req, res, () => {
+      const session = (req as any).authSession as SessionPayload | undefined;
+      if (!session || session.role !== "Admin" || session.constituency) {
+        return res.status(403).json({
+          ok: false,
+          code: "FORBIDDEN",
+          error: "National Administrator access is required for this action.",
+        });
+      }
+      return next();
+    });
+  };
 
   const authRateLimit = createRateLimiter({
     windowMs: 15 * 60_000,
@@ -497,6 +557,14 @@ async function startServer() {
     return { ok: true };
   };
 
+  // Ensure auth responses are never cached by mobile browsers or proxies
+  app.use("/api/auth", (_req, res, next) => {
+    res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate, proxy-revalidate");
+    res.setHeader("Pragma", "no-cache");
+    res.setHeader("Expires", "0");
+    next();
+  });
+
   app.get("/api/auth/status", (_req, res) => {
     const envPasscode = (process.env.ADMIN_PASSCODE || "").trim();
     const vault = authVault.read();
@@ -609,17 +677,23 @@ async function startServer() {
 
       const vault = authVault.read();
       const record = vault.adminAccounts.find((a) => a.username === username);
-      if (record && (await verifyPasswordScrypt(password, record.passwordHash))) {
+      if (record && !record.disabled && (await verifyPasswordScrypt(password, record.passwordHash))) {
         loginLockout.reset(lockoutKey);
+        const tokenVersion = Number(record.tokenVersion) || 1;
         const user = {
           username: record.displayUsername,
           role: record.role,
           name: record.name,
+          ...(record.constituency ? { constituency: record.constituency } : {}),
+          ...(record.email ? { email: record.email } : {}),
         };
         const { token, payload } = tokenManager.issue({
           sub: user.username,
           role: user.role,
           name: user.name,
+          ...(user.constituency ? { constituency: user.constituency } : {}),
+          ...(user.email ? { email: user.email } : {}),
+          tokenVersion,
         });
         return res.json({ ok: true, token, expiresAt: payload.exp * 1000, user });
       }
@@ -637,29 +711,55 @@ async function startServer() {
     }
   });
 
-  app.get("/api/auth/admin/officers", requireAdminOnly, (_req, res) => {
+  const ALLOWED_OFFICER_ROLES = new Set(["Admin", "Officer", "ACC", "Constituency Admin"]);
+
+  const toPublicOfficerRecord = (a: (ReturnType<typeof authVault.read>["adminAccounts"])[number]) => ({
+    username: a.displayUsername,
+    name: a.name,
+    role: a.role,
+    constituency: a.constituency || "",
+    email: a.email || "",
+    otpEnabled: a.otpEnabled !== false && Boolean(a.email),
+    disabled: Boolean(a.disabled),
+    createdAt: a.createdAt,
+    updatedAt: a.updatedAt || a.createdAt,
+  });
+
+  app.get("/api/auth/admin/officers", requireNationalAdminOnly, (_req, res) => {
     const vault = authVault.read();
     return res.json({
       ok: true,
-      officers: vault.adminAccounts.map((a) => ({
-        username: a.displayUsername,
-        name: a.name,
-        role: a.role,
-        createdAt: a.createdAt,
-      })),
+      officers: vault.adminAccounts.map(toPublicOfficerRecord),
     });
   });
 
-  app.post("/api/auth/admin/officers", requireAdminOnly, async (req, res) => {
+  app.post("/api/auth/admin/officers", requireNationalAdminOnly, async (req, res) => {
     try {
       const rawUsername = String(req.body?.username || "").trim();
       const username = rawUsername.toLowerCase();
       const name = String(req.body?.name || "").trim().slice(0, 80);
-      const role = req.body?.role === "ACC" ? "ACC" : req.body?.role === "Admin" ? "Admin" : "Officer";
+      const requestedRole = String(req.body?.role || "Constituency Admin").trim();
+      const role = (ALLOWED_OFFICER_ROLES.has(requestedRole) ? requestedRole : "Constituency Admin") as
+        | "Admin"
+        | "Officer"
+        | "ACC"
+        | "Constituency Admin";
+      const constituency = String(req.body?.constituency || "").trim().slice(0, 120);
+      const rawEmail = String(req.body?.email || "").trim().toLowerCase();
+      const otpEnabled = Boolean(req.body?.otpEnabled ?? Boolean(rawEmail));
       const password = String(req.body?.password || "");
 
       if (!/^[a-z0-9._-]{3,40}$/i.test(rawUsername) || !name) {
-        return res.status(400).json({ ok: false, error: "Valid username and display name are required." });
+        return res.status(400).json({ ok: false, error: "Valid username (3-40 chars) and display name are required." });
+      }
+      if (role === "Constituency Admin" && !constituency) {
+        return res.status(400).json({ ok: false, error: "Please select an assigned constituency for this account." });
+      }
+      if (rawEmail && !isValidRelayEmail(rawEmail)) {
+        return res.status(400).json({ ok: false, error: "Please enter a valid approved email address." });
+      }
+      if (otpEnabled && !rawEmail) {
+        return res.status(400).json({ ok: false, error: "Provide an approved email address to enable email code sign-in." });
       }
       const pwCheck = isStrongPassword(password);
       if (!pwCheck.ok) {
@@ -668,29 +768,183 @@ async function startServer() {
 
       const vault = authVault.read();
       if (vault.adminAccounts.some((a) => a.username === username)) {
-        return res.status(409).json({ ok: false, error: "An officer account with that username already exists." });
+        return res.status(409).json({ ok: false, error: "An account with that username already exists." });
+      }
+      if (
+        role === "Constituency Admin" &&
+        rawEmail &&
+        vault.adminAccounts.some((a) => a.role === "Constituency Admin" && a.email && a.email.toLowerCase() === rawEmail)
+      ) {
+        return res.status(409).json({ ok: false, error: "That email address is already assigned to another constituency account." });
       }
 
-      vault.adminAccounts.push({
+      const nowIso = new Date().toISOString();
+      const record = {
         username,
         displayUsername: rawUsername,
         name,
         role,
+        ...(constituency && role !== "Admin" ? { constituency } : {}),
+        ...(rawEmail ? { email: rawEmail } : {}),
+        otpEnabled: role === "Constituency Admin" ? Boolean(rawEmail && otpEnabled) : false,
+        disabled: false,
+        tokenVersion: 1,
         passwordHash: await hashPasswordScrypt(password),
-        createdAt: new Date().toISOString(),
-      });
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      };
+      vault.adminAccounts.push(record);
       authVault.write(vault);
 
       return res.status(201).json({
         ok: true,
-        officer: { username: rawUsername, name, role },
+        officer: toPublicOfficerRecord(record),
       });
     } catch {
-      return res.status(500).json({ ok: false, error: "Could not create officer account." });
+      return res.status(500).json({ ok: false, error: "Could not create account." });
     }
   });
 
-  app.post("/api/auth/admin/otp/request", otpRequestRateLimit, async (req, res) => {
+  app.patch("/api/auth/admin/officers/:username", requireNationalAdminOnly, async (req, res) => {
+    try {
+      const targetUsername = String(req.params.username || "").trim().toLowerCase();
+      if (!targetUsername) {
+        return res.status(400).json({ ok: false, error: "Account username is required." });
+      }
+      const actor = (req as any).authSession as SessionPayload;
+      const vault = authVault.read();
+      const idx = vault.adminAccounts.findIndex((a) => a.username === targetUsername);
+      if (idx === -1) {
+        return res.status(404).json({ ok: false, error: "Account not found." });
+      }
+      const existing = vault.adminAccounts[idx];
+      const previousEmail = existing.email || "";
+
+      const nextName =
+        req.body?.name !== undefined ? String(req.body.name || "").trim().slice(0, 80) : existing.name;
+      if (!nextName) {
+        return res.status(400).json({ ok: false, error: "Display name cannot be empty." });
+      }
+
+      const requestedRole = req.body?.role !== undefined ? String(req.body.role || "").trim() : existing.role;
+      const nextRole = (ALLOWED_OFFICER_ROLES.has(requestedRole) ? requestedRole : existing.role) as
+        | "Admin"
+        | "Officer"
+        | "ACC"
+        | "Constituency Admin";
+
+      const nextConstituency =
+        req.body?.constituency !== undefined
+          ? String(req.body.constituency || "").trim().slice(0, 120)
+          : existing.constituency || "";
+
+      if (nextRole === "Constituency Admin" && !nextConstituency) {
+        return res.status(400).json({ ok: false, error: "Assigned constituency is required for Constituency Admin." });
+      }
+
+      const nextEmail =
+        req.body?.email !== undefined ? String(req.body.email || "").trim().toLowerCase() : existing.email || "";
+      if (nextEmail && !isValidRelayEmail(nextEmail)) {
+        return res.status(400).json({ ok: false, error: "Please enter a valid approved email address." });
+      }
+
+      if (
+        nextRole === "Constituency Admin" &&
+        nextEmail &&
+        vault.adminAccounts.some(
+          (a, i) => i !== idx && a.role === "Constituency Admin" && a.email && a.email.toLowerCase() === nextEmail
+        )
+      ) {
+        return res.status(409).json({ ok: false, error: "That email address is already assigned to another constituency account." });
+      }
+
+      const nextOtpEnabled =
+        nextRole === "Constituency Admin"
+          ? Boolean(nextEmail && (req.body?.otpEnabled !== undefined ? req.body.otpEnabled : existing.otpEnabled !== false))
+          : false;
+
+      const nextDisabled =
+        req.body?.disabled !== undefined ? Boolean(req.body.disabled) : Boolean(existing.disabled);
+
+      const isSelf = actor.sub.trim().toLowerCase() === existing.username;
+      if (isSelf && (nextDisabled || nextRole !== "Admin")) {
+        return res.status(400).json({
+          ok: false,
+          error: "You cannot disable or remove Admin access from your own currently signed-in account.",
+        });
+      }
+
+      let nextPasswordHash = existing.passwordHash;
+      let securityStateChanged =
+        nextRole !== existing.role ||
+        (nextRole !== "Admin" ? nextConstituency : "") !== (existing.constituency || "") ||
+        nextEmail !== previousEmail ||
+        nextOtpEnabled !== Boolean(existing.otpEnabled !== false && Boolean(previousEmail)) ||
+        nextDisabled !== Boolean(existing.disabled);
+
+      if (req.body?.password !== undefined && String(req.body.password).length > 0) {
+        const pwCheck = isStrongPassword(String(req.body.password));
+        if (!pwCheck.ok) {
+          return res.status(400).json({ ok: false, error: pwCheck.error });
+        }
+        nextPasswordHash = await hashPasswordScrypt(String(req.body.password));
+        securityStateChanged = true;
+      }
+
+      const updated = {
+        ...existing,
+        name: nextName,
+        role: nextRole,
+        constituency: nextRole !== "Admin" && nextConstituency ? nextConstituency : undefined,
+        email: nextEmail || undefined,
+        otpEnabled: nextOtpEnabled,
+        disabled: nextDisabled,
+        passwordHash: nextPasswordHash,
+        tokenVersion: securityStateChanged ? (Number(existing.tokenVersion) || 1) + 1 : Number(existing.tokenVersion) || 1,
+        updatedAt: new Date().toISOString(),
+      };
+      vault.adminAccounts[idx] = updated;
+      authVault.write(vault);
+
+      if (previousEmail) otpManager.invalidate(previousEmail, "constituency-admin-login");
+      if (nextEmail) otpManager.invalidate(nextEmail, "constituency-admin-login");
+      loginLockout.reset(`admin:${existing.username}`);
+
+      return res.json({
+        ok: true,
+        officer: toPublicOfficerRecord(updated),
+      });
+    } catch {
+      return res.status(500).json({ ok: false, error: "Could not update account." });
+    }
+  });
+
+  app.delete("/api/auth/admin/officers/:username", requireNationalAdminOnly, (req, res) => {
+    try {
+      const targetUsername = String(req.params.username || "").trim().toLowerCase();
+      const actor = (req as any).authSession as SessionPayload;
+      if (actor.sub.trim().toLowerCase() === targetUsername) {
+        return res.status(400).json({
+          ok: false,
+          error: "You cannot delete your own currently signed-in administrator account.",
+        });
+      }
+      const vault = authVault.read();
+      const target = vault.adminAccounts.find((a) => a.username === targetUsername);
+      if (!target) {
+        return res.status(404).json({ ok: false, error: "Account not found." });
+      }
+      vault.adminAccounts = vault.adminAccounts.filter((a) => a.username !== targetUsername);
+      authVault.write(vault);
+      if (target.email) otpManager.invalidate(target.email, "constituency-admin-login");
+      loginLockout.reset(`admin:${target.username}`);
+      return res.json({ ok: true });
+    } catch {
+      return res.status(500).json({ ok: false, error: "Could not delete account." });
+    }
+  });
+
+  app.post("/api/auth/admin/otp/request", authRateLimit, otpRequestRateLimit, async (req, res) => {
     const email = String(req.body?.email || "").trim().toLowerCase();
     const constituency = String(req.body?.constituency || "").trim().slice(0, 120);
     if (!isValidRelayEmail(email) || !constituency) {
@@ -700,10 +954,23 @@ async function startServer() {
       });
     }
 
+    const vault = authVault.read();
+    const authorized = findAuthorizedConstituencyOtpAccount(vault, email, constituency);
+    if (!authorized) {
+      return res.status(403).json({
+        ok: false,
+        error: "This email address is not authorized for the selected constituency. Contact the National Administrator.",
+      });
+    }
+
     const challenge = otpManager.issue(email, "constituency-admin-login", {
       cooldownMs: 30_000,
       ttlMs: 10 * 60_000,
-      metadata: { email, constituency },
+      metadata: {
+        email: authorized.email,
+        constituency: authorized.constituency,
+        username: authorized.username,
+      },
     });
     if (challenge.ok === false) {
       res.setHeader("Retry-After", String(challenge.retryAfterSeconds));
@@ -711,27 +978,27 @@ async function startServer() {
     }
 
     const emailRes = await sendServerEmailRelay({
-      toEmail: email,
-      toName: `${constituency} Admin`,
+      toEmail: authorized.email,
+      toName: authorized.name,
       subject: "Zambia CDF Tracker — Constituency Admin Login Code",
       purpose: "Constituency Admin Login",
       otp: challenge.code,
-      message: `Your one-time login verification code for ${constituency} CDF Tracker is: ${challenge.code}\n\nThis code expires in 10 minutes. Never share this code with anyone.`,
+      message: `Your one-time login verification code for ${authorized.constituency} CDF Tracker is: ${challenge.code}\n\nThis code expires in 10 minutes. Never share this code with anyone.`,
     });
 
     if (!emailRes.ok) {
+      otpManager.invalidate(authorized.email, "constituency-admin-login");
       return res.status(503).json({
         ok: false,
         error:
-          "Email delivery is currently unavailable. Configure SMTP or Resend secrets in Settings > Secrets to receive one-time login codes securely.",
+          "Email delivery is currently unavailable. Configure SMTP or Resend secrets on the server to receive one-time login codes.",
       });
     }
 
     return res.json({
       ok: true,
-      provider: emailRes.provider,
       expiresInSeconds: challenge.expiresInSeconds,
-      message: `Verification code sent to ${maskEmail(email)}. Check your inbox or spam folder.`,
+      message: `Verification code sent to ${maskEmail(authorized.email)}. Check your inbox or spam folder.`,
     });
   });
 
@@ -743,18 +1010,38 @@ async function startServer() {
       return res.status(400).json({ ok: false, error: "Email, constituency, and 6-digit code are required." });
     }
 
+    const vault = authVault.read();
+    const authorized = findAuthorizedConstituencyOtpAccount(vault, email, constituency);
+    if (!authorized) {
+      otpManager.invalidate(email, "constituency-admin-login");
+      return res.status(403).json({
+        ok: false,
+        error: "This email address is not authorized for the selected constituency.",
+      });
+    }
+
     const verified = otpManager.verify(email, "constituency-admin-login", code);
     if (verified.ok === false) {
       return res.status(401).json({ ok: false, error: verified.error, locked: verified.locked });
     }
 
-    const resolvedConst = String(verified.metadata?.constituency || constituency);
+    const verifiedConst = String(verified.metadata?.constituency || authorized.constituency);
+    if (
+      normalizeConstituencyKeyServer(verifiedConst) !==
+      normalizeConstituencyKeyServer(authorized.constituency)
+    ) {
+      return res.status(403).json({
+        ok: false,
+        error: "Verification code does not match your assigned constituency.",
+      });
+    }
+
     const user = {
-      username: email,
-      email,
+      username: authorized.username,
+      email: authorized.email,
       role: "Constituency Admin" as const,
-      name: `${resolvedConst} Local Admin`,
-      constituency: resolvedConst,
+      name: authorized.name,
+      constituency: authorized.constituency,
     };
     const { token, payload } = tokenManager.issue({
       sub: user.username,
@@ -762,6 +1049,7 @@ async function startServer() {
       role: user.role,
       name: user.name,
       constituency: user.constituency,
+      tokenVersion: authorized.tokenVersion,
     });
     return res.json({ ok: true, token, expiresAt: payload.exp * 1000, user });
   });
@@ -1173,7 +1461,7 @@ async function startServer() {
   app.get("/api/auth/me", (req, res) => {
     const token = extractBearerToken(req);
     const session = tokenManager.verify(token);
-    if (!session) {
+    if (!session || !isSessionStillActive(session)) {
       return res.status(401).json({ ok: false, error: "Not authenticated." });
     }
     return res.json({ ok: true, session });
@@ -2667,6 +2955,11 @@ Rules:
     }
 
     return res.status(400).json({ ok: false, error: "Unsupported webhook provider." });
+  });
+
+  // Return JSON 404 for any unmatched /api/* route instead of falling through to SPA HTML
+  app.all("/api/*", (_req, res) => {
+    res.status(404).json({ ok: false, error: "API endpoint not found." });
   });
 
   // Vite / static file serving

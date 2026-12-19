@@ -1,6 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { CitizenAccount } from '../types';
-import { API_BASE_URL } from '../lib/apiBase';
+import { fetchApiJson } from '../lib/apiBase';
 
 interface CitizenLoginModalProps {
   onClose: () => void;
@@ -45,14 +45,14 @@ export const CitizenLoginModal: React.FC<CitizenLoginModalProps> = ({
     setAccountDisplayName('');
     setBusy(true);
     try {
-      const res = await fetch(`${API_BASE_URL}/api/auth/citizen/lookup`, {
+      const result = await fetchApiJson<any>('/api/auth/citizen/lookup', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ email: cleanEmail }),
       });
-      const data = await res.json();
-      if (!res.ok || !data?.ok) {
-        setError(data?.error || 'Could not verify account status right now.');
+      const data = result.data;
+      if (!result.ok || !data?.ok) {
+        setError(result.error || data?.error || 'Could not check account right now.');
         return;
       }
       if (!data.exists) {
@@ -65,21 +65,19 @@ export const CitizenLoginModal: React.FC<CitizenLoginModalProps> = ({
       if (data.loginMethod === 'password') {
         setStage('password');
       } else {
-        const otpRes = await fetch(`${API_BASE_URL}/api/auth/citizen/otp/request`, {
+        const otpResult = await fetchApiJson<any>('/api/auth/citizen/otp/request', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ email: cleanEmail }),
         });
-        const otpData = await otpRes.json();
-        if (!otpRes.ok || !otpData?.ok) {
-          setError(otpData?.error || 'Could not send login code right now.');
+        const otpData = otpResult.data;
+        if (!otpResult.ok || !otpData?.ok) {
+          setError(otpResult.error || otpData?.error || 'Could not send login code right now.');
           return;
         }
         setOtpNotice(otpData.message || 'A login verification code was sent to your email.');
         setStage('otp');
       }
-    } catch {
-      setError('Could not reach the authentication server — please check your connection and try again.');
     } finally {
       setBusy(false);
     }
@@ -95,7 +93,7 @@ export const CitizenLoginModal: React.FC<CitizenLoginModalProps> = ({
 
     setBusy(true);
     try {
-      const res = await fetch(`${API_BASE_URL}/api/auth/citizen/login`, {
+      const result = await fetchApiJson<any>('/api/auth/citizen/login', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -104,19 +102,19 @@ export const CitizenLoginModal: React.FC<CitizenLoginModalProps> = ({
           password,
         }),
       });
-      const data = await res.json();
-      if (res.ok && data?.ok && data?.token && data?.account) {
+      const data = result.data;
+      if (result.ok && data?.ok && data?.token && data?.account) {
         onLoginSuccess(
           data.account as CitizenAccount,
           String(data.token),
-          'Citizen signed in with server-verified password'
+          'Citizen signed in with password'
         );
       } else {
-        setError(data?.error || 'Incorrect username or password.');
-        onLogFailedLogin(cleanEmail, accountDisplayName || 'Citizen');
+        setError(result.error || data?.error || 'Incorrect username or password.');
+        if (result.status === 401) {
+          onLogFailedLogin(cleanEmail, accountDisplayName || 'Citizen');
+        }
       }
-    } catch {
-      setError('Could not reach the authentication server.');
     } finally {
       setBusy(false);
     }
@@ -133,7 +131,7 @@ export const CitizenLoginModal: React.FC<CitizenLoginModalProps> = ({
 
     setBusy(true);
     try {
-      const res = await fetch(`${API_BASE_URL}/api/auth/citizen/otp/verify`, {
+      const result = await fetchApiJson<any>('/api/auth/citizen/otp/verify', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -141,18 +139,16 @@ export const CitizenLoginModal: React.FC<CitizenLoginModalProps> = ({
           code: cleanCode,
         }),
       });
-      const data = await res.json();
-      if (res.ok && data?.ok && data?.token && data?.account) {
+      const data = result.data;
+      if (result.ok && data?.ok && data?.token && data?.account) {
         onLoginSuccess(
           data.account as CitizenAccount,
           String(data.token),
-          'Citizen signed in with server-verified email code'
+          'Citizen signed in with email code'
         );
       } else {
-        setError(data?.error || 'Incorrect or expired verification code.');
+        setError(result.error || data?.error || 'Incorrect or expired verification code.');
       }
-    } catch {
-      setError('Could not reach the authentication server.');
     } finally {
       setBusy(false);
     }
