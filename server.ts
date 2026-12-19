@@ -3,7 +3,6 @@ import fs from "fs";
 import path from "path";
 import crypto from "crypto";
 import { createServer as createViteServer } from "vite";
-import { GoogleGenAI, ThinkingLevel, Type } from "@google/genai";
 import dotenv from "dotenv";
 import nodemailer from "nodemailer";
 import {
@@ -38,8 +37,9 @@ import {
 
 dotenv.config();
 
-const GEMINI_PRIMARY_MODEL = "gemini-4-hydrogen";
-const GEMINI_FALLBACK_MODEL = "gemini-3.1-flash-lite";
+const GROK_PRIMARY_MODEL = (process.env.XAI_MODEL || "grok-4.7").trim() || "grok-4.7";
+const GROK_FALLBACK_MODEL = GROK_PRIMARY_MODEL === "grok-4.6" ? "grok-4.3" : "grok-4.6";
+const XAI_CHAT_COMPLETIONS_URL = "https://api.x.ai/v1/chat/completions";
 
 let primaryQuotaCooldownUntil = 0;
 
@@ -73,13 +73,111 @@ function isQuotaOrRateLimitError(err: any): boolean {
   return status === 429 || /RESOURCE_EXHAUSTED|quota|rate.?limit|Too Many Requests/i.test(msg);
 }
 
-function createAiClient(): GoogleGenAI | null {
-  const apiKey = (process.env.GEMINI_API_KEY || "").trim();
-  if (!apiKey) return null;
-  return new GoogleGenAI({
-    apiKey,
-    httpOptions: { headers: { "User-Agent": "aistudio-build" } },
-  });
+function getXaiApiKey(): string {
+  return (process.env.XAI_API_KEY || "").trim();
+}
+
+function getActiveGrokModel(): string {
+  return (process.env.XAI_MODEL || "grok-4.7").trim() || "grok-4.7";
+}
+
+function extractJsonObject(raw: string): any {
+  const cleaned = String(raw || "")
+    .trim()
+    .replace(/^```(?:json)?\s*/i, "")
+    .replace(/\s*```$/i, "")
+    .trim();
+  if (!cleaned) return {};
+  try {
+    return JSON.parse(cleaned);
+  } catch {
+    const start = cleaned.indexOf("{");
+    const end = cleaned.lastIndexOf("}");
+    if (start >= 0 && end > start) {
+      return JSON.parse(cleaned.slice(start, end + 1));
+    }
+    throw new Error("AI response was not valid JSON.");
+  }
+}
+
+type GrokMessageContent =
+  | string
+  | Array<
+      | { type: "text"; text: string }
+      | { type: "image_url"; image_url: { url: string } }
+    >;
+
+interface GrokChatMessage {
+  role: "system" | "user" | "assistant";
+  content: GrokMessageContent;
+}
+
+async function callGrokOnce(params: {
+  model: string;
+  messages: GrokChatMessage[];
+  jsonMode?: boolean;
+  temperature?: number;
+  maxTokens?: number;
+}): Promise<string> {
+  const apiKey = getXaiApiKey();
+  if (!apiKey) {
+    const err: any = new Error("XAI_API_KEY is not configured.");
+    err.status = 503;
+    throw err;
+  }
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 35_000);
+  try {
+    const body: Record<string, any> = {
+      model: params.model,
+      messages: params.messages,
+      temperature: params.temperature ?? 0.2,
+      ...(params.maxTokens ? { max_tokens: params.maxTokens } : {}),
+      ...(params.jsonMode ? { response_format: { type: "json_object" } } : {}),
+    };
+
+    const resp = await fetch(XAI_CHAT_COMPLETIONS_URL, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Accept: "application/json",
+        Authorization: `Bearer ${apiKey}`,
+      },
+      body: JSON.stringify(body),
+      signal: controller.signal,
+    });
+    clearTimeout(timer);
+
+    const data: any = await resp.json().catch(() => ({}));
+    if (!resp.ok) {
+      const msg =
+        data?.error?.message ||
+        data?.error ||
+        `Grok API returned HTTP ${resp.status}.`;
+      const err: any = new Error(typeof msg === "string" ? msg : JSON.stringify(msg));
+      err.status = resp.status;
+      throw err;
+    }
+
+    const content = data?.choices?.[0]?.message?.content;
+    if (typeof content === "string") return content;
+    if (Array.isArray(content)) {
+      return content
+        .map((part: any) => (typeof part?.text === "string" ? part.text : ""))
+        .join("")
+        .trim();
+    }
+    return "";
+  } catch (err: any) {
+    clearTimeout(timer);
+    if (err?.name === "AbortError") {
+      const timeoutErr: any = new Error("Grok request timed out. Please try again.");
+      timeoutErr.status = 504;
+      throw timeoutErr;
+    }
+    throw err;
+  }
 }
 
 async function callWithRetry<T>(fn: () => Promise<T>, maxAttempts = 2): Promise<T> {
@@ -91,10 +189,8 @@ async function callWithRetry<T>(fn: () => Promise<T>, maxAttempts = 2): Promise<
       lastError = err;
       const status = Number(err?.status || err?.code || 0);
       const msg = String(err?.message || "");
-      const isDailyQuota = /PerDay|GenerateRequestsPerDay/i.test(msg);
       const isTransient =
-        !isDailyQuota &&
-        (status === 503 || status === 502 || status === 429 || /unavailable|temporarily/i.test(msg));
+        status === 503 || status === 502 || status === 504 || status === 429 || /unavailable|temporarily/i.test(msg);
       if (!isTransient || attempt === maxAttempts - 1) {
         throw err;
       }
@@ -105,57 +201,54 @@ async function callWithRetry<T>(fn: () => Promise<T>, maxAttempts = 2): Promise<
   throw lastError;
 }
 
-async function runGeminiWithQuotaFallback<T>(
-  runner: (model: string, isFallback: boolean) => Promise<T>
-): Promise<{ result: T; modelUsed: string }> {
+async function runGrokWithFallback(params: {
+  messages: GrokChatMessage[];
+  jsonMode?: boolean;
+  temperature?: number;
+  maxTokens?: number;
+}): Promise<{ text: string; modelUsed: string }> {
+  const primary = getActiveGrokModel();
+  const fallback = primary === "grok-4.6" ? "grok-4.3" : "grok-4.6";
   const usePrimaryFirst = Date.now() >= primaryQuotaCooldownUntil;
+
   if (usePrimaryFirst) {
     try {
-      const result = await callWithRetry(() => runner(GEMINI_PRIMARY_MODEL, false), 2);
-      return { result, modelUsed: GEMINI_PRIMARY_MODEL };
+      const text = await callWithRetry(() => callGrokOnce({ model: primary, ...params }), 2);
+      return { text, modelUsed: primary };
     } catch (err: any) {
-      if (!isQuotaOrRateLimitError(err)) {
+      const status = Number(err?.status || 0);
+      // Fallback on quota/rate-limit OR if the requested model alias isn't enabled on this key
+      if (!isQuotaOrRateLimitError(err) && status !== 404) {
         throw err;
       }
-      primaryQuotaCooldownUntil = Date.now() + 5 * 60_000;
-      console.warn(
-        `Gemini primary model (${GEMINI_PRIMARY_MODEL}) reached rate/quota limit; falling back to ${GEMINI_FALLBACK_MODEL}.`
-      );
+      if (isQuotaOrRateLimitError(err)) {
+        primaryQuotaCooldownUntil = Date.now() + 5 * 60_000;
+      }
+      console.warn(`Grok primary model (${primary}) failed (${status || "limit"}); trying ${fallback}.`);
     }
   }
 
-  const fallbackResult = await callWithRetry(() => runner(GEMINI_FALLBACK_MODEL, true), 2);
-  return { result: fallbackResult, modelUsed: GEMINI_FALLBACK_MODEL };
+  const text = await callWithRetry(() => callGrokOnce({ model: fallback, ...params }), 2);
+  return { text, modelUsed: fallback };
 }
 
-function sendGeminiError(res: express.Response, err: any, fallbackMessage: string) {
+function sendAiError(res: express.Response, err: any, fallbackMessage: string) {
   const status = Number(err?.status || err?.code || 500);
   const httpStatus = status >= 400 && status < 600 ? status : isQuotaOrRateLimitError(err) ? 429 : 500;
   let message = typeof err?.message === "string" && err.message.trim() ? err.message.trim() : fallbackMessage;
 
-  if (message.startsWith("{")) {
-    try {
-      const parsed = JSON.parse(message);
-      const inner = parsed?.error?.message || parsed?.message;
-      if (typeof inner === "string" && inner.trim()) {
-        message = inner.trim();
-      }
-    } catch {
-      // keep message as string
-    }
-  }
-
   if (httpStatus === 429 || isQuotaOrRateLimitError(err)) {
-    message =
-      "Live Gemini free-tier quota has been reached for this key. Verified live registry analysis is displayed cleanly below; check Settings > Secrets to use a higher-quota or billing-enabled API key.";
+    message = "Grok rate limit or quota reached. Please wait a moment or check your xAI billing/credits.";
+  } else if (httpStatus === 401 || httpStatus === 403) {
+    message = "Grok API key was rejected. Check XAI_API_KEY in your server environment settings.";
   } else if (message.length > 220) {
     message = message.split("\n")[0].slice(0, 220);
   }
 
-  console.warn("Gemini API response notice:", httpStatus, message);
+  console.warn("Grok API response notice:", httpStatus, message);
   res.status(httpStatus).json({
     ok: false,
-    code: httpStatus === 429 ? "RESOURCE_EXHAUSTED" : httpStatus === 403 ? "PERMISSION_DENIED" : "GEMINI_API_ERROR",
+    code: httpStatus === 429 ? "RESOURCE_EXHAUSTED" : httpStatus === 401 || httpStatus === 403 ? "PERMISSION_DENIED" : "GROK_API_ERROR",
     error: message,
   });
 }
@@ -312,14 +405,17 @@ async function startServer() {
   fs.mkdirSync(uploadsDir, { recursive: true });
 
   // Health check
-  app.get("/api/health", (_req, res) =>
-    res.json({
+  app.get("/api/health", (_req, res) => {
+    const grokReady = Boolean(getXaiApiKey());
+    return res.json({
       status: "ok",
-      model: GEMINI_PRIMARY_MODEL,
-      fallbackModel: GEMINI_FALLBACK_MODEL,
-      geminiConfigured: Boolean(process.env.GEMINI_API_KEY?.trim()),
-    })
-  );
+      aiProvider: "grok",
+      model: getActiveGrokModel(),
+      fallbackModel: GROK_FALLBACK_MODEL,
+      grokConfigured: grokReady,
+      geminiConfigured: grokReady,
+    });
+  });
 
   // ── EMAIL DELIVERY STATUS & MULTI-PROVIDER SERVER RELAY ──────────────────
   const sanitizeEmailHeaderValue = (val: unknown, maxLen: number): string =>
@@ -1754,14 +1850,13 @@ async function startServer() {
     return res.sendFile(targetPath);
   });
 
-  // ── 1. MULTI-TURN AI CHAT ENDPOINT ─────────────────────────────────────────
+  // ── 1. MULTI-TURN AI CHAT ENDPOINT (xAI Grok) ──────────────────────────────
   app.post("/api/gemini/chat", aiRateLimit, async (req, res) => {
-    const ai = createAiClient();
-    if (!ai) {
+    if (!getXaiApiKey()) {
       return res.status(503).json({
         ok: false,
-        code: "GEMINI_KEY_MISSING",
-        error: "Gemini API key is not configured on the server. Add GEMINI_API_KEY in Settings > Secrets to enable live Gemini 4 responses.",
+        code: "GROK_KEY_MISSING",
+        error: "Grok API key is not configured on the server. Add XAI_API_KEY in your server environment settings.",
       });
     }
 
@@ -1803,7 +1898,7 @@ ${requests.slice(0, 20).map((r: any) => `- ${r.id}: ${r.name} | ${r.constituency
 
     const systemInstruction = `${CDF_KNOWLEDGE_BASE}
 
-You are the CDF Intelligent Advisor powered by Gemini 4. Help citizens and administrators analyze live Zambia CDF data accurately, explain CDF Act rules, check project/constituency/province performance, and answer follow-up questions in conversation.
+You are the CDF Intelligent Advisor powered by Grok. Help citizens and administrators analyze live Zambia CDF data accurately, explain CDF Act rules, check project/constituency/province performance, and answer follow-up questions in conversation.
 
 STRICT ACCURACY & FORMATTING RULES:
 1. Quote ONLY exact figures from the VERIFIED LIVE REGISTRY SUMMARY, PROVINCIAL BREAKDOWN, SECTOR BREAKDOWN, or PROJECT LEDGER below. Never guess, round inaccurately, or invent project IDs/MP names.
@@ -1813,40 +1908,36 @@ STRICT ACCURACY & FORMATTING RULES:
 
 ${verifiedSnapshot}`;
 
-    const sanitizedHistory = (Array.isArray(history) ? history : [])
+    const sanitizedHistory: GrokChatMessage[] = (Array.isArray(history) ? history : [])
       .slice(-12)
       .filter((m: any) => (m?.role === "user" || m?.role === "assistant") && typeof m?.text === "string" && m.text.trim().length > 0)
       .map((m: any) => ({
-        role: m.role === "assistant" ? "model" : "user",
-        parts: [{ text: String(m.text).slice(0, 3000) }],
+        role: m.role === "assistant" ? "assistant" : "user",
+        content: String(m.text).slice(0, 3000),
       }));
 
     try {
-      const { result: response, modelUsed } = await runGeminiWithQuotaFallback(async (model, isFallback) => {
-        const chat = ai.chats.create({
-          model,
-          history: sanitizedHistory,
-          config: {
-            systemInstruction,
-            ...(isFallback ? {} : { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }),
-          },
-        });
-        return chat.sendMessage({ message: String(message || "").trim() });
+      const { text, modelUsed } = await runGrokWithFallback({
+        messages: [
+          { role: "system", content: systemInstruction },
+          ...sanitizedHistory,
+          { role: "user", content: String(message || "").trim() },
+        ],
+        temperature: 0.2,
       });
-      res.json({ ok: true, model: modelUsed, text: response.text || "" });
+      res.json({ ok: true, model: modelUsed, text });
     } catch (error: any) {
-      sendGeminiError(res, error, "Failed to generate chat response from Gemini.");
+      sendAiError(res, error, "Failed to generate chat response from Grok.");
     }
   });
 
   // ── 2. STRUCTURED AI ANALYTICS & CUSTOM REPRESENTATION ENDPOINT ────────────
   app.post("/api/gemini/analytics-query", aiRateLimit, async (req, res) => {
-    const ai = createAiClient();
-    if (!ai) {
+    if (!getXaiApiKey()) {
       return res.status(503).json({
         ok: false,
-        code: "GEMINI_KEY_MISSING",
-        error: "Gemini API key is not configured on the server. Add GEMINI_API_KEY in Settings > Secrets to enable live Gemini 4 analytical synthesis.",
+        code: "GROK_KEY_MISSING",
+        error: "Grok API key is not configured on the server. Add XAI_API_KEY in your server environment settings.",
       });
     }
 
@@ -1864,8 +1955,16 @@ FULL VERIFIED PORTFOLIO SNAPSHOT:
 ${JSON.stringify(analyticsSnapshot)}
 
 TASK:
-Analyze the user's question and produce a crisp, executive-grade, strictly factual analytical interpretation tailored to the representation format requested (${requestedFormat}).
-Every single ZMW amount, percentage, count, province, sector, constituency, or project cited in your output MUST match the VERIFIED COMPUTED REPORT and FULL VERIFIED PORTFOLIO SNAPSHOT above.`;
+Return ONLY a valid JSON object matching this exact structure (no markdown fences):
+{
+  "recommendedFormat": "table" | "ranking" | "summary" | "metrics" | "audit",
+  "headline": "Concise authoritative analytical headline",
+  "narrativeSummary": "2-4 sentence data-grounded explanation with exact ZMW figures, percentages, and counts",
+  "keyFindings": ["3-5 crisp verified findings with exact numbers"],
+  "recommendations": ["2-4 actionable governance/financial recommendations"],
+  "followUpPrompts": ["3 concise follow-up analytics questions"]
+}
+Every single ZMW amount, percentage, count, province, sector, constituency, or project cited MUST match the supplied data.`;
 
     const cacheKey = `analytics:${String(query).trim().toLowerCase()}:${requestedFormat}:${verifiedReport?.scopeLabel || ""}`;
     const cached = getCachedAiResponse(cacheKey);
@@ -1874,69 +1973,35 @@ Every single ZMW amount, percentage, count, province, sector, constituency, or p
     }
 
     try {
-      const { result: response, modelUsed } = await runGeminiWithQuotaFallback((model, isFallback) =>
-        ai.models.generateContent({
-          model,
-          contents: prompt,
-          config: {
-            systemInstruction:
-              "You are the Lead Public Finance Data Analyst for Zambia's CDF Portal. Return strictly factual structured JSON grounded verbatim on the verified numbers supplied. Never fabricate numbers.",
-            ...(isFallback ? {} : { thinkingConfig: { thinkingLevel: ThinkingLevel.MEDIUM } }),
-            responseMimeType: "application/json",
-            responseSchema: {
-              type: Type.OBJECT,
-              properties: {
-                recommendedFormat: {
-                  type: Type.STRING,
-                  description: "Best representation format among: table, ranking, summary, metrics, audit",
-                },
-                headline: {
-                  type: Type.STRING,
-                  description: "Concise, authoritative analytical headline summarizing the exact finding.",
-                },
-                narrativeSummary: {
-                  type: Type.STRING,
-                  description: "2-4 sentence data-grounded explanation referencing exact verified ZMW figures, percentages, and counts.",
-                },
-                keyFindings: {
-                  type: Type.ARRAY,
-                  items: { type: Type.STRING },
-                  description: "3-5 crisp, verified analytical findings with exact numbers.",
-                },
-                recommendations: {
-                  type: Type.ARRAY,
-                  items: { type: Type.STRING },
-                  description: "2-4 actionable governance or financial recommendations grounded in the data.",
-                },
-                followUpPrompts: {
-                  type: Type.ARRAY,
-                  items: { type: Type.STRING },
-                  description: "3 concise follow-up analytics questions the user can click next.",
-                },
-              },
-              required: ["recommendedFormat", "headline", "narrativeSummary", "keyFindings", "recommendations", "followUpPrompts"],
-            },
+      const { text, modelUsed } = await runGrokWithFallback({
+        messages: [
+          {
+            role: "system",
+            content:
+              "You are the Lead Public Finance Data Analyst for Zambia's CDF Portal. Return strictly factual JSON grounded verbatim on the verified numbers supplied. Never fabricate numbers.",
           },
-        })
-      );
+          { role: "user", content: prompt },
+        ],
+        jsonMode: true,
+        temperature: 0.1,
+      });
 
-      const parsed = JSON.parse((response.text || "{}").trim());
+      const parsed = extractJsonObject(text);
       const payload = { ok: true, model: modelUsed, analysis: parsed };
       setCachedAiResponse(cacheKey, payload);
       res.json(payload);
     } catch (error: any) {
-      sendGeminiError(res, error, "Failed to run custom AI analytics query.");
+      sendAiError(res, error, "Failed to run custom AI analytics query.");
     }
   });
 
   // ── 3. AI STRATEGIC INSIGHTS BRIEFING ENDPOINT ────────────────────────────
   app.post("/api/gemini/insights", aiRateLimit, async (req, res) => {
-    const ai = createAiClient();
-    if (!ai) {
+    if (!getXaiApiKey()) {
       return res.status(503).json({
         ok: false,
-        code: "GEMINI_KEY_MISSING",
-        error: "Gemini API key is not configured on the server. Add GEMINI_API_KEY in Settings > Secrets.",
+        code: "GROK_KEY_MISSING",
+        error: "Grok API key is not configured on the server. Add XAI_API_KEY in your server environment settings.",
       });
     }
 
@@ -1960,31 +2025,30 @@ Provide a concise, factual 5-point executive audit covering:
 Use exact ZMW ("K...") numbers and percentages from the verified breakdown above. Do not use "#" markdown headings.`;
 
     try {
-      const { result: response, modelUsed } = await runGeminiWithQuotaFallback((model, isFallback) =>
-        ai.models.generateContent({
-          model,
-          contents: prompt,
-          config: {
-            systemInstruction:
+      const { text, modelUsed } = await runGrokWithFallback({
+        messages: [
+          {
+            role: "system",
+            content:
               "You are a senior CDF performance analyst for Zambia's Ministry of Finance. Be factual, quantitative, and action-oriented.",
-            ...(isFallback ? {} : { thinkingConfig: { thinkingLevel: ThinkingLevel.MEDIUM } }),
           },
-        })
-      );
-      res.json({ ok: true, model: modelUsed, text: response.text || "" });
+          { role: "user", content: prompt },
+        ],
+        temperature: 0.2,
+      });
+      res.json({ ok: true, model: modelUsed, text });
     } catch (error: any) {
-      sendGeminiError(res, error, "Failed to generate strategic CDF audit.");
+      sendAiError(res, error, "Failed to generate strategic CDF audit.");
     }
   });
 
   // ── 4. REQUEST VIABILITY ANALYSIS ENDPOINT ────────────────────────────────
   app.post("/api/gemini/request-analysis", aiRateLimit, async (req, res) => {
-    const ai = createAiClient();
-    if (!ai) {
+    if (!getXaiApiKey()) {
       return res.status(503).json({
         ok: false,
-        code: "GEMINI_KEY_MISSING",
-        error: "Gemini API key is not configured on the server. Add GEMINI_API_KEY in Settings > Secrets.",
+        code: "GROK_KEY_MISSING",
+        error: "Grok API key is not configured on the server. Add XAI_API_KEY in your server environment settings.",
       });
     }
 
@@ -2015,33 +2079,32 @@ Provide a structured 5-part evaluation (no # markdown headers):
     if (cachedReq) return res.json(cachedReq);
 
     try {
-      const { result: response, modelUsed } = await runGeminiWithQuotaFallback((model, isFallback) =>
-        ai.models.generateContent({
-          model,
-          contents: prompt,
-          config: {
-            systemInstruction:
+      const { text, modelUsed } = await runGrokWithFallback({
+        messages: [
+          {
+            role: "system",
+            content:
               "You are an experienced CDFC technical appraisal officer in Zambia. Be factual, cite exact project IDs and ZMW figures, and avoid generic boilerplate.",
-            ...(isFallback ? {} : { thinkingConfig: { thinkingLevel: ThinkingLevel.MEDIUM } }),
           },
-        })
-      );
-      const payload = { ok: true, model: modelUsed, text: response.text || "" };
+          { role: "user", content: prompt },
+        ],
+        temperature: 0.2,
+      });
+      const payload = { ok: true, model: modelUsed, text };
       setCachedAiResponse(reqCacheKey, payload);
       res.json(payload);
     } catch (error: any) {
-      sendGeminiError(res, error, "Failed to analyze community request.");
+      sendAiError(res, error, "Failed to analyze community request.");
     }
   });
 
   // ── 5. FORENSIC ANOMALY & ANTI-FRAUD DETECTION ENDPOINT ───────────────────
   app.post("/api/gemini/anomaly-detection", aiRateLimit, async (req, res) => {
-    const ai = createAiClient();
-    if (!ai) {
+    if (!getXaiApiKey()) {
       return res.status(503).json({
         ok: false,
-        code: "GEMINI_KEY_MISSING",
-        error: "Gemini API key is not configured on the server. Add GEMINI_API_KEY in Settings > Secrets.",
+        code: "GROK_KEY_MISSING",
+        error: "Grok API key is not configured on the server. Add XAI_API_KEY in your server environment settings.",
       });
     }
 
@@ -2059,65 +2122,56 @@ Projects: ${projects.length} | Whistleblower Reports: ${reports.length} | Applic
 REPORTS: ${JSON.stringify(reports.slice(0, 40))}
 APPLICATIONS: ${JSON.stringify(applications.slice(0, 60))}
 
-Produce a prioritized forensic audit briefing (JSON) citing ONLY real IDs, NRCs, constituencies, and ZMW numbers present in the data.`;
+Return ONLY a valid JSON object matching this exact structure:
+{
+  "executiveSummary": "Concise forensic summary",
+  "findings": [
+    {
+      "severity": "critical" | "high" | "medium",
+      "category": "string",
+      "itemLabel": "string",
+      "constituency": "string",
+      "flag": "string",
+      "action": "string"
+    }
+  ]
+}
+Cite ONLY real IDs, NRCs, constituencies, and ZMW numbers present in the data.`;
 
     const anomalyCacheKey = `anomaly:${projects.length}:${reports.length}:${applications.length}:${deterministicFindings.length}`;
     const cachedAnomaly = getCachedAiResponse(anomalyCacheKey);
     if (cachedAnomaly) return res.json(cachedAnomaly);
 
     try {
-      const { result: response, modelUsed } = await runGeminiWithQuotaFallback((model, isFallback) =>
-        ai.models.generateContent({
-          model,
-          contents: prompt,
-          config: {
-            systemInstruction:
-              "You are a forensic auditor at the ACC of Zambia. Cite exact IDs, NRCs, constituencies, and ZMW figures strictly from the provided records.",
-            ...(isFallback ? {} : { thinkingConfig: { thinkingLevel: ThinkingLevel.MEDIUM } }),
-            responseMimeType: "application/json",
-            responseSchema: {
-              type: Type.OBJECT,
-              properties: {
-                executiveSummary: { type: Type.STRING },
-                findings: {
-                  type: Type.ARRAY,
-                  items: {
-                    type: Type.OBJECT,
-                    properties: {
-                      severity: { type: Type.STRING, description: "critical, high, or medium" },
-                      category: { type: Type.STRING },
-                      itemLabel: { type: Type.STRING },
-                      constituency: { type: Type.STRING },
-                      flag: { type: Type.STRING },
-                      action: { type: Type.STRING },
-                    },
-                    required: ["severity", "category", "itemLabel", "constituency", "flag", "action"],
-                  },
-                },
-              },
-              required: ["executiveSummary", "findings"],
-            },
+      const { text, modelUsed } = await runGrokWithFallback({
+        messages: [
+          {
+            role: "system",
+            content:
+              "You are a forensic auditor at the ACC of Zambia. Cite exact IDs, NRCs, constituencies, and ZMW figures strictly from the provided records. Respond strictly in JSON.",
           },
-        })
-      );
+          { role: "user", content: prompt },
+        ],
+        jsonMode: true,
+        temperature: 0.1,
+      });
 
-      const parsed = JSON.parse((response.text || "{}").trim());
+      const parsed = extractJsonObject(text);
       const payload = { ok: true, model: modelUsed, ...parsed };
       setCachedAiResponse(anomalyCacheKey, payload);
       res.json(payload);
     } catch (error: any) {
-      sendGeminiError(res, error, "Failed to execute forensic anomaly detection.");
+      sendAiError(res, error, "Failed to execute forensic anomaly detection.");
     }
   });
 
   // ── 6. SUPPORT APPLICATION EVALUATION ENDPOINT ────────────────────────────
   app.post("/api/gemini/app-analysis", aiRateLimit, async (req, res) => {
-    const ai = createAiClient();
-    if (!ai) {
+    if (!getXaiApiKey()) {
       return res.status(503).json({
         ok: false,
-        code: "GEMINI_KEY_MISSING",
-        error: "Gemini API key is not configured on the server. Add GEMINI_API_KEY in Settings > Secrets.",
+        code: "GROK_KEY_MISSING",
+        error: "Grok API key is not configured on the server. Add XAI_API_KEY in your server environment settings.",
       });
     }
 
@@ -2156,18 +2210,18 @@ Provide a clear 4-point plain-English evaluation (no # headers, no ** markers):
 4. FINAL RECOMMENDATION (Approve / Hold for Verification / Reject + concise reason)`;
 
     try {
-      const { result: response, modelUsed } = await runGeminiWithQuotaFallback((model, isFallback) =>
-        ai.models.generateContent({
-          model,
-          contents: prompt,
-          config: {
-            systemInstruction:
+      const { text: rawText, modelUsed } = await runGrokWithFallback({
+        messages: [
+          {
+            role: "system",
+            content:
               "You are the CDF Empowerment Sub-Committee secretary in Zambia. Be factual, cite exact NRC/amount checks, and write in plain actionable prose.",
-            ...(isFallback ? {} : { thinkingConfig: { thinkingLevel: ThinkingLevel.MEDIUM } }),
           },
-        })
-      );
-      const text = (response.text || "")
+          { role: "user", content: prompt },
+        ],
+        temperature: 0.2,
+      });
+      const text = rawText
         .replace(/#+\s*/g, "")
         .replace(/\*\*/g, "")
         .trim();
@@ -2175,7 +2229,7 @@ Provide a clear 4-point plain-English evaluation (no # headers, no ** markers):
       setCachedAiResponse(appCacheKey, payload);
       res.json(payload);
     } catch (error: any) {
-      sendGeminiError(res, error, "Failed to evaluate empowerment application.");
+      sendAiError(res, error, "Failed to evaluate empowerment application.");
     }
   });
 
@@ -2191,12 +2245,11 @@ Provide a clear 4-point plain-English evaluation (no # headers, no ** markers):
       return res.json({ ok: true, targetLanguage, translations: safeItems });
     }
 
-    const ai = createAiClient();
-    if (!ai) {
+    if (!getXaiApiKey()) {
       return res.status(503).json({
         ok: false,
-        code: "GEMINI_KEY_MISSING",
-        error: "Gemini API key is not configured on the server.",
+        code: "GROK_KEY_MISSING",
+        error: "Grok API key is not configured on the server.",
       });
     }
 
@@ -2212,41 +2265,26 @@ Provide a clear 4-point plain-English evaluation (no # headers, no ** markers):
     const prompt = `Translate the following Zambian Constituency Development Fund (CDF) infrastructure project titles into natural ${String(languageName)} (${String(targetLanguage)}).
 Keep proper geographic/place names (like Lusaka, Matero, Ndola, Kabwata, Choma, Mongu, Solwezi, Chipata), numbers, and project codes untouched, and translate descriptive infrastructure words (e.g. Clinic, Classroom Block, Borehole, Feeder Road, Bridge, Maternity Wing, Market Shelter, Solar Pump) naturally into ${String(languageName)}.
 
+Return ONLY valid JSON matching: {"translations":[{"id":"...","text":"..."}]}
+
 ITEMS TO TRANSLATE:
 ${JSON.stringify(safeItems)}`;
 
     try {
-      const { result: response, modelUsed } = await runGeminiWithQuotaFallback((model, isFallback) =>
-        ai.models.generateContent({
-          model,
-          contents: prompt,
-          config: {
-            systemInstruction:
-              "You are a fluent Zambian multilingual translator specializing in Bemba (Icibemba), Nyanja (Chinyanja), Tonga (Chitonga), Lozi (Silozi), Lunda (Chilunda), Luvale (Chiluvale), and Kaonde (Kikaonde). Return exact JSON matching the schema.",
-            ...(isFallback ? {} : { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }),
-            responseMimeType: "application/json",
-            responseSchema: {
-              type: Type.OBJECT,
-              properties: {
-                translations: {
-                  type: Type.ARRAY,
-                  items: {
-                    type: Type.OBJECT,
-                    properties: {
-                      id: { type: Type.STRING },
-                      text: { type: Type.STRING },
-                    },
-                    required: ["id", "text"],
-                  },
-                },
-              },
-              required: ["translations"],
-            },
+      const { text, modelUsed } = await runGrokWithFallback({
+        messages: [
+          {
+            role: "system",
+            content:
+              "You are a fluent Zambian multilingual translator specializing in Bemba (Icibemba), Nyanja (Chinyanja), Tonga (Chitonga), Lozi (Silozi), Lunda (Chilunda), Luvale (Chiluvale), and Kaonde (Kikaonde). Return exact JSON only.",
           },
-        })
-      );
+          { role: "user", content: prompt },
+        ],
+        jsonMode: true,
+        temperature: 0.1,
+      });
 
-      const parsed = JSON.parse((response.text || "{}").trim());
+      const parsed = extractJsonObject(text);
       const payload = {
         ok: true,
         model: modelUsed,
@@ -2256,11 +2294,11 @@ ${JSON.stringify(safeItems)}`;
       setCachedAiResponse(cacheKey, payload, 600_000);
       res.json(payload);
     } catch (error: any) {
-      sendGeminiError(res, error, "Failed to translate project titles.");
+      sendAiError(res, error, "Failed to translate project titles.");
     }
   });
 
-  // ── 7B. SMART DOCUMENT, NRC, RECEIPT & QR SCANNER (Gemini 4 Interactions API) ──
+  // ── 7B. SMART DOCUMENT, NRC, RECEIPT & QR SCANNER (xAI Grok Vision) ────────
   app.post("/api/gemini/smart-scan", aiRateLimit, async (req, res) => {
     const { imageDataUrl, mimeType, fileName, rawText, scanContext } = req.body || {};
     const cleanText = typeof rawText === "string" ? rawText.trim() : "";
@@ -2269,16 +2307,15 @@ ${JSON.stringify(safeItems)}`;
     if (!cleanDataUrl && !cleanText) {
       return res.status(400).json({
         ok: false,
-        error: "Provide an uploaded image/PDF document, camera frame, or document text to scan.",
+        error: "Provide an uploaded image document, camera frame, or document text to scan.",
       });
     }
 
-    const ai = createAiClient();
-    if (!ai) {
+    if (!getXaiApiKey()) {
       return res.status(503).json({
         ok: false,
-        code: "GEMINI_NOT_CONFIGURED",
-        error: "Gemini API key is not configured on the server for OCR document scanning.",
+        code: "GROK_NOT_CONFIGURED",
+        error: "Grok API key is not configured on the server for document scanning.",
       });
     }
 
@@ -2297,6 +2334,13 @@ ${JSON.stringify(safeItems)}`;
     }
 
     const isPdf = resolvedMime === "application/pdf" || /\.pdf$/i.test(String(fileName || ""));
+    if (isPdf && !cleanText) {
+      return res.status(400).json({
+        ok: false,
+        error: "Please upload a clear photo/screenshot (JPG, PNG, or WebP) of the document, or paste its text for scanning.",
+      });
+    }
+
     const contextHint =
       scanContext === "application"
         ? "Focus on extracting applicant identity from a Zambian National Registration Card (NRC format XXXXXX/XX/X), admission/acceptance letter, cooperative certificate, mobile phone, email, and constituency."
@@ -2307,86 +2351,63 @@ ${JSON.stringify(safeItems)}`;
             : "Focus on extracting every tracking clue: Zambia CDF tracking codes (TRK-...), Reference IDs (APP-..., REQ-..., RPT-..., BID-..., P001), Zambian NRC (XXXXXX/XX/X), ZRA TPIN (10 digits), full name, phone number, email, receipt/voucher number, and QR URL parameters.";
 
     const promptText = `You are a Zambian Constituency Development Fund (CDF) & iCDFMIS smart document OCR & verification parser.
-Inspect the supplied ${isPdf ? "PDF document" : base64Payload ? "document/card image" : "text"} carefully and extract accurate structured information.
+Inspect the supplied ${base64Payload && !isPdf ? "document/card image" : "text"} carefully and extract accurate structured information.
 ${contextHint}
+
+Return ONLY valid JSON with these exact keys:
+{
+  "documentType": "string",
+  "confidence": "high" | "medium" | "low",
+  "nrc": "XXXXXX/XX/X or empty string",
+  "trackingCodes": [],
+  "referenceIds": [],
+  "fullName": "",
+  "phone": "",
+  "email": "",
+  "tpin": "",
+  "constituency": "",
+  "ward": "",
+  "institutionOrBusiness": "",
+  "receiptOrVoucherNo": "",
+  "date": "",
+  "amountZmw": 0,
+  "summary": "",
+  "warnings": []
+}
 
 Rules:
 - Zambian NRC format is strictly 6 digits / 2 digits / 1 digit (e.g., "234561/10/1"). Normalize spaced or dashed NRCs into "XXXXXX/XX/X" if all 9 digits are clearly legible.
 - Return empty strings "" for unknown string fields, 0 for unknown amountZmw, and empty arrays [] for unknown list fields. Never invent or guess illegible digits.
-- Add concise notes in "warnings" if the image is blurry, cropped, shows a damaged NRC/seal, or appears mismatched.
-- If a QR link or URL like http://zambia-cdf-tracker-system.netlify.app/dashboard?track=TRK-... appears, place the tracking code inside trackingCodes.${
+- Add concise notes in "warnings" if the image is blurry, cropped, shows a damaged NRC/seal, or appears mismatched.${
       cleanText ? `\n\nSUPPLIED TEXT / QR PAYLOAD:\n${cleanText.slice(0, 6000)}` : ""
     }`;
 
-    const contentParts: Array<Record<string, any>> = [];
-    if (base64Payload) {
-      contentParts.push({
-        type: isPdf ? "document" : "image",
-        mime_type: resolvedMime,
-        data: base64Payload,
-      });
-    }
-    contentParts.push({
-      type: "text",
-      text: promptText,
-    });
+    const userContent: GrokMessageContent =
+      base64Payload && !isPdf
+        ? [
+            { type: "text", text: promptText },
+            {
+              type: "image_url",
+              image_url: { url: `data:${resolvedMime};base64,${base64Payload}` },
+            },
+          ]
+        : promptText;
 
     try {
-      const { result: interaction, modelUsed } = await runGeminiWithQuotaFallback<any>((model) =>
-        (ai as any).interactions.create({
-          model,
-          store: false,
-          input: contentParts,
-          system_instruction:
-            "You extract structured data from Zambian NRCs, CDF approval letters, school admission slips, supplier receipts, and contractor certificates. Respond strictly in JSON.",
-          response_format: {
-            type: "text",
-            mime_type: "application/json",
-            schema: {
-              type: "object",
-              properties: {
-                documentType: { type: "string" },
-                confidence: { type: "string" },
-                nrc: { type: "string" },
-                trackingCodes: { type: "array", items: { type: "string" } },
-                referenceIds: { type: "array", items: { type: "string" } },
-                fullName: { type: "string" },
-                phone: { type: "string" },
-                email: { type: "string" },
-                tpin: { type: "string" },
-                constituency: { type: "string" },
-                ward: { type: "string" },
-                institutionOrBusiness: { type: "string" },
-                receiptOrVoucherNo: { type: "string" },
-                date: { type: "string" },
-                amountZmw: { type: "number" },
-                summary: { type: "string" },
-                warnings: { type: "array", items: { type: "string" } },
-              },
-              required: [
-                "documentType",
-                "confidence",
-                "nrc",
-                "trackingCodes",
-                "referenceIds",
-                "fullName",
-                "phone",
-                "email",
-                "tpin",
-                "constituency",
-                "institutionOrBusiness",
-                "receiptOrVoucherNo",
-                "amountZmw",
-                "summary",
-                "warnings",
-              ],
-            },
+      const { text, modelUsed } = await runGrokWithFallback({
+        messages: [
+          {
+            role: "system",
+            content:
+              "You extract structured data from Zambian NRCs, CDF approval letters, school admission slips, supplier receipts, and contractor certificates. Respond strictly in JSON.",
           },
-        })
-      );
+          { role: "user", content: userContent },
+        ],
+        jsonMode: true,
+        temperature: 0.1,
+      });
 
-      const rawOutput = (interaction?.output_text || "{}").trim();
-      const parsed = JSON.parse(rawOutput);
+      const parsed = extractJsonObject(text);
 
       res.json({
         ok: true,
@@ -2412,7 +2433,7 @@ Rules:
         },
       });
     } catch (error: any) {
-      sendGeminiError(res, error, "Smart document scan failed. Please verify image clarity or try again.");
+      sendAiError(res, error, "Smart document scan failed. Please verify image clarity or try again.");
     }
   });
 

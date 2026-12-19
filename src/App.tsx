@@ -4901,7 +4901,7 @@ export default function App() {
 
     try {
       if (!(await checkGeminiConfigured(API_BASE_URL))) {
-        setChatApiNotice('Gemini API key not configured on server. Answered directly from verified live registry.');
+        setChatApiNotice('Grok API key not configured on server. Answered directly from verified live registry.');
         const verifiedReply = answerChatDeterministically(userMsg.text, activeScope);
         setChatMessages((prev) => [...prev, { role: 'assistant', text: verifiedReply }]);
         return;
@@ -4928,18 +4928,18 @@ export default function App() {
       if (!response.ok || !data?.text) {
         setChatApiNotice(
           data?.error ||
-            `Live Gemini chat unavailable (HTTP ${response.status}). Using verified live registry lookup.`
+            `Live Grok chat unavailable (HTTP ${response.status}). Using verified live registry lookup.`
         );
         const verifiedReply = answerChatDeterministically(userMsg.text, activeScope);
         setChatMessages((prev) => [...prev, { role: 'assistant', text: verifiedReply }]);
       } else {
         setChatMessages((prev) => [
           ...prev,
-          { role: 'assistant', text: data.text, model: data.model || 'gemini-4-hydrogen' },
+          { role: 'assistant', text: data.text, model: data.model || 'grok-4.7' },
         ]);
       }
     } catch {
-      setChatApiNotice('Could not reach Gemini chat API. Answered directly from verified live registry.');
+      setChatApiNotice('Could not reach Grok chat API. Answered directly from verified live registry.');
       const verifiedReply = answerChatDeterministically(userMsg.text, activeScope);
       setChatMessages((prev) => [...prev, { role: 'assistant', text: verifiedReply }]);
     } finally {
@@ -4963,7 +4963,7 @@ export default function App() {
 
     try {
       if (!(await checkGeminiConfigured(API_BASE_URL))) {
-        setAiAppNotice('Gemini API key not configured on server; showing verified deterministic registry appraisal.');
+        setAiAppNotice('Grok API key not configured on server; showing verified deterministic registry appraisal.');
         setAiAppAnalysis(evaluateApplicationDeterministic(app, applications, scopedConstituencies));
         return;
       }
@@ -4987,14 +4987,14 @@ export default function App() {
       if (!response.ok || !data?.text) {
         setAiAppNotice(
           data?.error ||
-            `Gemini API unavailable (HTTP ${response.status}). Showing deterministic registry verification.`
+            `Grok API unavailable (HTTP ${response.status}). Showing deterministic registry verification.`
         );
         setAiAppAnalysis(evaluateApplicationDeterministic(app, applications, scopedConstituencies));
       } else {
         setAiAppAnalysis(cleanAuditText(data.text));
       }
     } catch {
-      setAiAppNotice('Could not reach Gemini API. Showing deterministic registry verification.');
+      setAiAppNotice('Could not reach Grok API. Showing deterministic registry verification.');
       setAiAppAnalysis(evaluateApplicationDeterministic(app, applications, scopedConstituencies));
     } finally {
       setAiAppAnalysisLoading(false);
@@ -5019,7 +5019,7 @@ export default function App() {
 
     try {
       if (!(await checkGeminiConfigured(API_BASE_URL))) {
-        setAiReqNotice('Gemini API key not configured on server; showing deterministic CDF Act appraisal.');
+        setAiReqNotice('Grok API key not configured on server; showing deterministic CDF Act appraisal.');
         setAiReqAnalysis(evaluateRequestDeterministic(reqItem, projects, scopedConstituencies));
         return;
       }
@@ -5037,14 +5037,14 @@ export default function App() {
       if (!response.ok || !data?.text) {
         setAiReqNotice(
           data?.error ||
-            `Gemini API unavailable (HTTP ${response.status}). Showing deterministic CDF Act appraisal.`
+            `Grok API unavailable (HTTP ${response.status}). Showing deterministic CDF Act appraisal.`
         );
         setAiReqAnalysis(evaluateRequestDeterministic(reqItem, projects, scopedConstituencies));
       } else {
         setAiReqAnalysis(cleanAuditText(data.text));
       }
     } catch {
-      setAiReqNotice('Could not reach Gemini API. Showing deterministic CDF Act appraisal.');
+      setAiReqNotice('Could not reach Grok API. Showing deterministic CDF Act appraisal.');
       setAiReqAnalysis(evaluateRequestDeterministic(reqItem, projects, scopedConstituencies));
     } finally {
       setAiReqAnalysisLoading(false);
@@ -5068,7 +5068,7 @@ export default function App() {
 
     try {
       if (!(await checkGeminiConfigured(API_BASE_URL))) {
-        setAiAnomaliesNotice('Gemini API key not configured on server; showing verified deterministic forensic scan results.');
+        setAiAnomaliesNotice('Grok API key not configured on server; showing verified deterministic forensic scan results.');
         setAiAnomalyItems(deterministicFindings);
         setAiAnomalies(
           deterministicFindings.length > 0
@@ -5093,7 +5093,7 @@ export default function App() {
       if (!response.ok || (!data?.executiveSummary && !data?.text)) {
         setAiAnomaliesNotice(
           data?.error ||
-            `Gemini API unavailable (HTTP ${response.status}). Showing verified deterministic forensic scan results.`
+            `Grok API unavailable (HTTP ${response.status}). Showing verified deterministic forensic scan results.`
         );
         setAiAnomalyItems(deterministicFindings);
         setAiAnomalies(
@@ -5108,7 +5108,7 @@ export default function App() {
         setAiAnomalies(cleanAuditText(data.executiveSummary || data.text || ''));
       }
     } catch {
-      setAiAnomaliesNotice('Could not reach Gemini API. Showing verified deterministic forensic scan results.');
+      setAiAnomaliesNotice('Could not reach Grok API. Showing verified deterministic forensic scan results.');
       setAiAnomalyItems(deterministicFindings);
       setAiAnomalies(
         deterministicFindings.length > 0
@@ -6989,7 +6989,7 @@ export default function App() {
     setTranslateError(null);
     try {
       if (!(await checkGeminiConfigured(API_BASE_URL))) {
-        setTranslateError('Live language translation requires a server Gemini API key.');
+        setTranslateError('Live language translation requires a server Grok API key.');
         return;
       }
       const resp = await fetch(`${API_BASE_URL}/api/gemini/translate`, {

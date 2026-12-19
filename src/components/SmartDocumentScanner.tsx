@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { API_BASE_URL } from '../lib/apiBase';
 import { createPortal } from 'react-dom';
 import {
   AlertTriangle,
@@ -202,7 +203,7 @@ export const SmartDocumentScanner: React.FC<SmartDocumentScannerProps> = ({
     setBusy(true);
     setErrorMsg(null);
     try {
-      const response = await fetch('/api/gemini/smart-scan', {
+      const response = await fetch(`${API_BASE_URL}/api/gemini/smart-scan`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ ...payload, scanContext }),

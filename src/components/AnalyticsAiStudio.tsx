@@ -187,7 +187,7 @@ export const AnalyticsAiStudio: React.FC<AnalyticsAiStudioProps> = ({
         setAiModelUsed(null);
         lastFetchedKeyRef.current = '';
         setAiNotice(
-          'Live Gemini synthesis is offline (API key not configured). Showing verified figures computed directly from the live CDF registry.'
+          'Live Grok synthesis is offline (API key not configured). Showing verified figures computed directly from the live CDF registry.'
         );
         return;
       }
@@ -209,11 +209,11 @@ export const AnalyticsAiStudio: React.FC<AnalyticsAiStudioProps> = ({
         lastFetchedKeyRef.current = '';
         setAiNotice(
           data?.error ||
-            `Live Gemini synthesis unavailable (HTTP ${response.status}). Showing verified figures computed directly from the live CDF registry.`
+            `Live Grok synthesis unavailable (HTTP ${response.status}). Showing verified figures computed directly from the live CDF registry.`
         );
       } else {
         setAiAnalysis(data.analysis);
-        setAiModelUsed(data.model || 'gemini-4-hydrogen');
+        setAiModelUsed(data.model || 'grok-4.7');
         lastFetchedKeyRef.current = cacheKey;
         setAiNotice(null);
       }
@@ -477,7 +477,7 @@ export const AnalyticsAiStudio: React.FC<AnalyticsAiStudioProps> = ({
             </h4>
           </div>
           <div className="text-[11px] font-medium text-mu">
-            {aiModelUsed ? `Gemini Synthesis (${aiModelUsed})` : 'Verified Live Registry Engine'} · View: {activeFormat.toUpperCase()} · {verifiedReport.scopeLabel}
+            {aiModelUsed ? `Grok Synthesis (${aiModelUsed})` : 'Verified Live Registry Engine'} · View: {activeFormat.toUpperCase()} · {verifiedReport.scopeLabel}
           </div>
         </div>
 
