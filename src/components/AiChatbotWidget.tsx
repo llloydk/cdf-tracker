@@ -276,7 +276,7 @@ export const AiChatbotWidget: React.FC<AiChatbotWidgetProps> = ({
                     <div className="space-y-2">
                       {renderFormattedAssistantMessage(msg.text)}
                       <div className="flex items-center justify-between gap-2 pt-1 border-t border-slate-100 text-[10px] text-mu">
-                        <span>{msg.model ? `Grok (${msg.model})` : 'Verified Registry'}</span>
+                        <span>{msg.model ? `Gemini (${msg.model})` : 'Verified Registry'}</span>
                         <button
                           type="button"
                           onClick={() => handleCopy(msg.text, i)}

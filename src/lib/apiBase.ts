@@ -16,7 +16,7 @@ export async function checkGeminiConfigured(baseUrl: string = API_BASE_URL): Pro
   if (!cachedGeminiCheck) {
     cachedGeminiCheck = fetch(`${baseUrl}/api/health`)
       .then((res) => (res.ok ? res.json() : null))
-      .then((data) => Boolean(data && (data.grokConfigured === true || data.geminiConfigured === true)))
+      .then((data) => Boolean(data && data.geminiConfigured === true))
       .catch(() => false);
   }
   return cachedGeminiCheck;
