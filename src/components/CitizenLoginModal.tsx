@@ -1,11 +1,20 @@
 import React, { useState, useEffect } from 'react';
+import { Eye, EyeOff, User } from 'lucide-react';
 import { CitizenAccount } from '../types';
-import { fetchApiJson } from '../lib/apiBase';
+import {
+  signInCitizenWithFirebase,
+  translateFirebaseCitizenError,
+} from '../lib/citizenFirebaseAuth';
 
 interface CitizenLoginModalProps {
   onClose: () => void;
-  onLoginSuccess: (account: CitizenAccount, token: string, methodDescription: string) => void;
-  onLogFailedLogin: (email: string, name: string) => void;
+  onLoginSuccess: (
+    account: CitizenAccount,
+    token: string,
+    methodDescription: string,
+    uid?: string
+  ) => void;
+  onLogFailedLogin: (identifier: string, name: string) => void;
 }
 
 export const CitizenLoginModal: React.FC<CitizenLoginModalProps> = ({
@@ -13,14 +22,10 @@ export const CitizenLoginModal: React.FC<CitizenLoginModalProps> = ({
   onLoginSuccess,
   onLogFailedLogin,
 }) => {
-  const [stage, setStage] = useState<'lookup' | 'password' | 'otp'>('lookup');
-  const [email, setEmail] = useState('');
-  const [username, setUsername] = useState('');
+  const [identifier, setIdentifier] = useState('');
   const [password, setPassword] = useState('');
-  const [otpInput, setOtpInput] = useState('');
+  const [showPassword, setShowPassword] = useState(false);
   const [error, setError] = useState('');
-  const [otpNotice, setOtpNotice] = useState('');
-  const [accountDisplayName, setAccountDisplayName] = useState('');
   const [busy, setBusy] = useState(false);
 
   useEffect(() => {
@@ -31,124 +36,28 @@ export const CitizenLoginModal: React.FC<CitizenLoginModalProps> = ({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [onClose]);
 
-  const handleLookup = async () => {
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
     setError('');
-    setOtpNotice('');
-    const cleanEmail = email.trim().toLowerCase();
-    if (!cleanEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
-      setError('Please enter the email address you registered with.');
-      return;
-    }
-    setUsername('');
-    setPassword('');
-    setOtpInput('');
-    setAccountDisplayName('');
-    setBusy(true);
-    try {
-      const result = await fetchApiJson<any>('/api/auth/citizen/lookup', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ email: cleanEmail }),
-      });
-      const data = result.data;
-      if (!result.ok || !data?.ok) {
-        setError(result.error || data?.error || 'Could not check account right now.');
-        return;
-      }
-      if (!data.exists) {
-        setError('No account found for that email. Use the signup flow to register first.');
-        return;
-      }
-
-      setAccountDisplayName(String(data.name || 'Citizen'));
-
-      if (data.loginMethod === 'password') {
-        setStage('password');
-      } else {
-        const otpResult = await fetchApiJson<any>('/api/auth/citizen/otp/request', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ email: cleanEmail }),
-        });
-        const otpData = otpResult.data;
-        if (!otpResult.ok || !otpData?.ok) {
-          setError(otpResult.error || otpData?.error || 'Could not send login code right now.');
-          return;
-        }
-        setOtpNotice(otpData.message || 'A login verification code was sent to your email.');
-        setStage('otp');
-      }
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const handlePasswordSubmit = async () => {
-    setError('');
-    const cleanEmail = email.trim().toLowerCase();
-    if (!username.trim() || !password) {
-      setError('Enter both your username and password.');
+    const cleanId = identifier.trim();
+    if (!cleanId || !password) {
+      setError('Enter your email or username and password.');
       return;
     }
 
     setBusy(true);
     try {
-      const result = await fetchApiJson<any>('/api/auth/citizen/login', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          email: cleanEmail,
-          username: username.trim(),
-          password,
-        }),
-      });
-      const data = result.data;
-      if (result.ok && data?.ok && data?.token && data?.account) {
-        onLoginSuccess(
-          data.account as CitizenAccount,
-          String(data.token),
-          'Citizen signed in with password'
-        );
-      } else {
-        setError(result.error || data?.error || 'Incorrect username or password.');
-        if (result.status === 401) {
-          onLogFailedLogin(cleanEmail, accountDisplayName || 'Citizen');
-        }
-      }
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const handleOtpSubmit = async () => {
-    setError('');
-    const cleanEmail = email.trim().toLowerCase();
-    const cleanCode = otpInput.replace(/\D/g, '').trim();
-    if (cleanCode.length !== 6) {
-      setError('Enter the 6-digit verification code from your email.');
-      return;
-    }
-
-    setBusy(true);
-    try {
-      const result = await fetchApiJson<any>('/api/auth/citizen/otp/verify', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          email: cleanEmail,
-          code: cleanCode,
-        }),
-      });
-      const data = result.data;
-      if (result.ok && data?.ok && data?.token && data?.account) {
-        onLoginSuccess(
-          data.account as CitizenAccount,
-          String(data.token),
-          'Citizen signed in with email code'
-        );
-      } else {
-        setError(result.error || data?.error || 'Incorrect or expired verification code.');
-      }
+      const result = await signInCitizenWithFirebase(cleanId, password);
+      onLoginSuccess(
+        result.account,
+        result.idToken,
+        'Citizen signed in with email or username and password',
+        result.uid
+      );
+    } catch (err) {
+      const friendly = translateFirebaseCitizenError(err);
+      setError(friendly);
+      onLogFailedLogin(cleanId, 'Citizen');
     } finally {
       setBusy(false);
     }
@@ -156,152 +65,100 @@ export const CitizenLoginModal: React.FC<CitizenLoginModalProps> = ({
 
   return (
     <div
-      className="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-center justify-center p-4 animate-modal-backdrop"
+      className="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-center justify-center p-3 sm:p-4 animate-modal-backdrop"
       role="dialog"
       aria-modal="true"
-      aria-label="Citizen Log In"
+      aria-label="Citizen Sign In"
     >
-      <div className="bg-white w-full max-w-sm rounded-2xl shadow-2xl overflow-hidden animate-modal-panel">
-        <div className="p-5 border-b border-bo flex items-center justify-between">
-          <h3 className="font-serif font-bold text-lg">Citizen Log In</h3>
+      <div className="bg-white border border-bo w-full max-w-sm max-h-[92dvh] overflow-y-auto rounded-2xl shadow-2xl animate-modal-panel">
+        <div className="px-5 py-4 border-b border-bo flex items-center justify-between gap-3">
+          <div className="flex items-center gap-2 min-w-0">
+            <User className="w-5 h-5 text-forest shrink-0" />
+            <h3 className="font-serif font-bold text-base text-ink truncate">
+              Citizen Sign In
+            </h3>
+          </div>
           <button
             type="button"
             onClick={onClose}
-            aria-label="Close citizen log in dialog"
-            className="text-mu hover:text-ink text-lg leading-none cursor-pointer"
+            aria-label="Close citizen sign in dialog"
+            className="w-9 h-9 inline-flex items-center justify-center rounded-lg text-mu hover:text-ink hover:bg-slate-100 transition-colors cursor-pointer shrink-0"
           >
             ✕
           </button>
         </div>
 
-        <div className="p-5 space-y-4">
-          {stage === 'lookup' && (
-            <form
-              onSubmit={(e) => {
-                e.preventDefault();
-                handleLookup();
-              }}
-              className="space-y-4"
-            >
-              <p className="text-xs text-mu">
-                Enter the email you registered with. Premium citizens sign in with their password; free citizens receive a single-use email code.
-              </p>
-              <div className="space-y-1">
-                <label className="text-xs text-mu font-semibold block">Email Address</label>
-                <input
-                  type="email"
-                  inputMode="email"
-                  autoComplete="email"
-                  autoCapitalize="none"
-                  autoCorrect="off"
-                  spellCheck={false}
-                  placeholder="name@example.com"
-                  value={email}
-                  onChange={(e) => {
-                    setEmail(e.target.value);
-                    setUsername('');
-                    setPassword('');
-                    setAccountDisplayName('');
-                    setError('');
-                  }}
-                  className="w-full px-3 py-2 border border-bo rounded-xl text-sm focus:outline-none focus:border-sky-500"
-                />
-              </div>
-              {error && <div className="text-xs text-red-600 bg-red-50 p-3 rounded-lg font-medium">{error}</div>}
-              <button
-                type="submit"
-                disabled={busy}
-                className="w-full bg-sky-600 hover:bg-sky-500 disabled:opacity-60 text-white py-2.5 rounded-xl text-sm font-semibold cursor-pointer transition-colors"
-              >
-                {busy ? 'Checking…' : 'Continue'}
-              </button>
-            </form>
-          )}
+        <form onSubmit={handleSubmit} className="p-5 space-y-4">
+          <p className="text-xs text-mu leading-relaxed">
+            Sign in with the email or username and password you used when creating your account.
+          </p>
 
-          {stage === 'password' && (
-            <form
-              onSubmit={(e) => {
-                e.preventDefault();
-                handlePasswordSubmit();
+          <div className="space-y-1.5">
+            <label htmlFor="citizen-identifier" className="text-xs font-semibold text-ink block">
+              Email or Username
+            </label>
+            <input
+              id="citizen-identifier"
+              type="text"
+              autoComplete="username"
+              autoCapitalize="none"
+              autoCorrect="off"
+              spellCheck={false}
+              placeholder="name@example.com or username"
+              value={identifier}
+              onChange={(e) => {
+                setIdentifier(e.target.value);
+                setError('');
               }}
-              className="space-y-4"
-            >
-              <p className="text-xs text-mu">
-                Welcome back, <strong>{accountDisplayName}</strong> — enter your username and password to continue.
-              </p>
-              <div className="space-y-1">
-                <label className="text-xs text-mu font-semibold block">Username</label>
-                <input
-                  type="text"
-                  autoComplete="username"
-                  autoCapitalize="none"
-                  autoCorrect="off"
-                  spellCheck={false}
-                  placeholder="Enter your username"
-                  value={username}
-                  onChange={(e) => setUsername(e.target.value)}
-                  className="w-full px-3 py-2 border border-bo rounded-xl text-sm focus:outline-none focus:border-sky-500"
-                />
-              </div>
-              <div className="space-y-1">
-                <label className="text-xs text-mu font-semibold block">Password</label>
-                <input
-                  type="password"
-                  autoComplete="current-password"
-                  placeholder="••••••••"
-                  value={password}
-                  onChange={(e) => setPassword(e.target.value)}
-                  className="w-full px-3 py-2 border border-bo rounded-xl text-sm focus:outline-none focus:border-sky-500"
-                />
-              </div>
-              {error && <div className="text-xs text-red-600 bg-red-50 p-3 rounded-lg font-medium">{error}</div>}
-              <button
-                type="submit"
-                disabled={busy}
-                className="w-full bg-sky-600 hover:bg-sky-500 disabled:opacity-60 text-white py-2.5 rounded-xl text-sm font-semibold cursor-pointer transition-colors"
-              >
-                {busy ? 'Verifying…' : 'Log In'}
-              </button>
-            </form>
-          )}
+              className="w-full min-h-[44px] px-3 py-2.5 border border-bo rounded-xl text-sm text-ink focus:outline-none focus:border-forest"
+            />
+          </div>
 
-          {stage === 'otp' && (
-            <form
-              onSubmit={(e) => {
-                e.preventDefault();
-                handleOtpSubmit();
-              }}
-              className="space-y-4"
-            >
-              <p className="text-xs text-mu text-center">
-                Enter the 6-digit single-use verification code sent to your email.
-              </p>
-              {otpNotice && (
-                <div className="text-xs text-emerald-900 bg-emerald-50 border border-emerald-200 p-2.5 rounded-lg font-medium text-center">
-                  {otpNotice}
-                </div>
-              )}
+          <div className="space-y-1.5">
+            <label htmlFor="citizen-password" className="text-xs font-semibold text-ink block">
+              Password
+            </label>
+            <div className="relative">
               <input
-                type="text"
-                inputMode="numeric"
-                autoComplete="one-time-code"
-                placeholder="000000"
-                maxLength={6}
-                value={otpInput}
-                onChange={(e) => setOtpInput(e.target.value.replace(/\D/g, '').slice(0, 6))}
-                className="px-4 py-3 border border-bo rounded-xl text-2xl font-bold tracking-widest text-center w-full focus:outline-none focus:border-sky-500"
+                id="citizen-password"
+                type={showPassword ? 'text' : 'password'}
+                autoComplete="current-password"
+                placeholder="Enter your password"
+                value={password}
+                onChange={(e) => {
+                  setPassword(e.target.value);
+                  setError('');
+                }}
+                className="w-full min-h-[44px] pl-3 pr-11 py-2.5 border border-bo rounded-xl text-sm text-ink focus:outline-none focus:border-forest"
               />
-              {error && <div className="text-xs text-red-600 bg-red-50 p-3 rounded-lg font-medium">{error}</div>}
               <button
-                type="submit"
-                disabled={busy}
-                className="w-full bg-sky-600 hover:bg-sky-500 disabled:opacity-60 text-white py-2.5 rounded-xl text-sm font-semibold cursor-pointer transition-colors"
+                type="button"
+                onClick={() => setShowPassword((prev) => !prev)}
+                aria-label={showPassword ? 'Hide password' : 'Show password'}
+                className="absolute right-1.5 top-1/2 -translate-y-1/2 w-9 h-9 inline-flex items-center justify-center text-mu hover:text-ink cursor-pointer"
               >
-                {busy ? 'Verifying…' : 'Verify Code & Log In'}
+                {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
               </button>
-            </form>
+            </div>
+          </div>
+
+          {error && (
+            <div
+              role="alert"
+              className="rounded-xl border border-red-200 bg-red-50 px-3 py-2.5 text-xs text-red-800 font-medium leading-relaxed"
+            >
+              {error}
+            </div>
           )}
-        </div>
+
+          <button
+            type="submit"
+            disabled={busy}
+            className="w-full min-h-[44px] bg-forest hover:bg-leaf disabled:opacity-60 text-white py-2.5 px-4 rounded-xl text-sm font-semibold transition-colors cursor-pointer"
+          >
+            {busy ? 'Signing in…' : 'Sign In'}
+          </button>
+        </form>
       </div>
     </div>
   );

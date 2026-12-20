@@ -1,11 +1,18 @@
-import React, { useState, useEffect } from 'react';
-import { Shield, Eye, EyeOff, Lock, KeyRound } from 'lucide-react';
+import React, { useState, useEffect, useRef } from 'react';
+import { Shield, Eye, EyeOff, MailCheck, AlertCircle, ArrowLeft, ArrowRight } from 'lucide-react';
 import { ConstituencyInfo } from '../constituencies';
 import { SystemUser } from '../types';
 import { fetchApiJson } from '../lib/apiBase';
 
+export interface SessionRevocationNotice {
+  code: string;
+  message: string;
+}
+
 interface AdminLoginModalProps {
   constituencies: ConstituencyInfo[];
+  revocationNotice?: SessionRevocationNotice | null;
+  onDismissRevocationNotice?: () => void;
   onClose: () => void;
   onLoginSuccess: (
     user: SystemUser,
@@ -20,44 +27,37 @@ interface AdminLoginModalProps {
 
 export const AdminLoginModal: React.FC<AdminLoginModalProps> = ({
   constituencies,
+  revocationNotice,
+  onDismissRevocationNotice,
   onClose,
   onLoginSuccess,
   onLogFailedLogin,
   onSwitchToCitizenLogin,
 }) => {
-  const [loginMode, setLoginMode] = useState<'national' | 'constituency'>('national');
-  const [bootstrapAllowed, setBootstrapAllowed] = useState(false);
-  const [checkingStatus, setCheckingStatus] = useState(true);
-
-  // First-run Admin Setup state (only shown when no admin is configured yet)
-  const [setupName, setSetupName] = useState('System Administrator');
-  const [setupUsername, setSetupUsername] = useState('');
-  const [setupPassword, setSetupPassword] = useState('');
-  const [setupConfirmPassword, setSetupConfirmPassword] = useState('');
-  const [setupBusy, setSetupBusy] = useState(false);
-
-  // Standard National Officer sign-in state
-  const [usernameInput, setUsernameInput] = useState('');
-  const [passwordInput, setPasswordInput] = useState('');
+  const [step, setStep] = useState<1 | 2>(1);
+  const [role, setRole] = useState<'Admin' | 'Constituency Admin'>('Admin');
+  const [constituency, setConstituency] = useState(() => constituencies[0]?.name || '');
+  const [identifier, setIdentifier] = useState('');
+  const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
-  const [loginError, setLoginError] = useState('');
-  const [nationalBusy, setNationalBusy] = useState(false);
 
-  // Constituency Admin OTP sign-in state
-  const [selectedLoginConst, setSelectedLoginConst] = useState(() => constituencies[0]?.name || '');
-  const [constEmailInput, setConstEmailInput] = useState('');
-  const [constOtpInput, setConstOtpInput] = useState('');
-  const [constOtpSent, setConstOtpSent] = useState(false);
-  const [constLoginError, setConstLoginError] = useState('');
-  const [constOtpNotice, setConstOtpNotice] = useState('');
-  const [constSendingOtp, setConstSendingOtp] = useState(false);
-  const [constVerifyingOtp, setConstVerifyingOtp] = useState(false);
+  const [challengeToken, setChallengeToken] = useState('');
+  const [maskedEmail, setMaskedEmail] = useState('');
+  const [otpCode, setOtpCode] = useState('');
+  const [otpNotice, setOtpNotice] = useState('');
+  const [cooldown, setCooldown] = useState(0);
+
+  const [error, setError] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [resending, setResending] = useState(false);
+
+  const otpInputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
-    if (!selectedLoginConst && constituencies.length > 0) {
-      setSelectedLoginConst(constituencies[0].name);
+    if (!constituency && constituencies.length > 0) {
+      setConstituency(constituencies[0].name);
     }
-  }, [constituencies, selectedLoginConst]);
+  }, [constituencies, constituency]);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -67,506 +67,450 @@ export const AdminLoginModal: React.FC<AdminLoginModalProps> = ({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [onClose]);
 
-  const checkAuthStatus = async () => {
-    setCheckingStatus(true);
-    setLoginError('');
-    const result = await fetchApiJson<{ ok?: boolean; bootstrapAllowed?: boolean }>(
-      '/api/auth/status',
-      { method: 'GET' },
-      { retries: 1, timeoutMs: 12_000 }
-    );
-    if (result.ok && result.data?.ok) {
-      setBootstrapAllowed(Boolean(result.data.bootstrapAllowed));
-    } else {
-      setLoginError(result.error || 'Unable to reach sign-in service. Please try again.');
-    }
-    setCheckingStatus(false);
-  };
+  useEffect(() => {
+    if (cooldown <= 0) return;
+    const t = window.setTimeout(() => setCooldown((prev) => Math.max(0, prev - 1)), 1000);
+    return () => window.clearTimeout(t);
+  }, [cooldown]);
 
   useEffect(() => {
-    void checkAuthStatus();
-  }, []);
+    if (step === 2) {
+      window.setTimeout(() => otpInputRef.current?.focus(), 60);
+    }
+  }, [step]);
 
-  const handleFirstRunSetup = async () => {
-    setLoginError('');
-    const cleanUsername = setupUsername.trim();
-    const cleanName = setupName.trim() || 'System Administrator';
-    if (!/^[a-z0-9._-]{3,40}$/i.test(cleanUsername)) {
-      setLoginError('Choose a username between 3 and 40 characters (letters, numbers, dot, dash, underscore).');
-      return;
-    }
-    if (setupPassword.length < 10 || !/[A-Za-z]/.test(setupPassword) || !/\d/.test(setupPassword)) {
-      setLoginError('Password must be at least 10 characters and include both letters and numbers.');
-      return;
-    }
-    if (setupPassword !== setupConfirmPassword) {
-      setLoginError('Passwords do not match.');
-      return;
+  const handleStep1Submit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setError('');
+    setOtpNotice('');
+    if (onDismissRevocationNotice && revocationNotice) {
+      onDismissRevocationNotice();
     }
 
-    setSetupBusy(true);
+    const cleanId = identifier.trim();
+    if (!cleanId || !password) {
+      setError('Enter your username or email and password.');
+      return;
+    }
+    if (role === 'Constituency Admin' && !constituency.trim()) {
+      setError('Select your assigned constituency.');
+      return;
+    }
+
+    setBusy(true);
     try {
-      const result = await fetchApiJson<any>('/api/auth/admin/setup', {
+      const result = await fetchApiJson<{
+        ok?: boolean;
+        challengeToken?: string;
+        maskedEmail?: string;
+        message?: string;
+        error?: string;
+        retryAfterSeconds?: number;
+      }>('/api/auth/admin/login/start', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          username: cleanUsername,
-          name: cleanName,
-          password: setupPassword,
+          role,
+          identifier: cleanId,
+          password,
+          ...(role === 'Constituency Admin' ? { constituency: constituency.trim() } : {}),
         }),
       });
-      const data = result.data;
-      if (!result.ok || !data?.ok || !data?.token || !data?.user) {
-        setLoginError(result.error || data?.error || 'Could not complete administrator setup.');
-        return;
-      }
-      setBootstrapAllowed(false);
-      onLoginSuccess(
-        data.user as SystemUser,
-        String(data.token),
-        'Initialized administrator credentials and signed in',
-        `${data.user.name} (${data.user.role})`,
-        ''
-      );
-    } finally {
-      setSetupBusy(false);
-    }
-  };
 
-  const handleNationalLogin = async () => {
-    setLoginError('');
-    const cleanUsername = usernameInput.trim();
-    if (!cleanUsername || !passwordInput) {
-      setLoginError('Please enter both username and password.');
-      return;
-    }
-
-    setNationalBusy(true);
-    try {
-      const result = await fetchApiJson<any>('/api/auth/admin/login', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          username: cleanUsername,
-          password: passwordInput,
-        }),
-      });
       const data = result.data;
-      if (result.ok && data?.ok && data?.token && data?.user) {
-        const systemUser = data.user as SystemUser;
-        onLoginSuccess(
-          systemUser,
-          String(data.token),
-          systemUser.constituency
-            ? `Signed in as ${systemUser.constituency} constituency admin`
-            : 'Signed in to the admin portal',
-          `${systemUser.name} (${systemUser.role})`,
-          systemUser.constituency || ''
-        );
+      if (result.ok && data?.ok && data.challengeToken) {
+        setChallengeToken(data.challengeToken);
+        setMaskedEmail(data.maskedEmail || '');
+        setOtpCode('');
+        setOtpNotice(data.message || 'Verification code sent to your registered email.');
+        setCooldown(30);
+        setPassword('');
+        setStep(2);
       } else {
-        setLoginError(result.error || data?.error || 'Incorrect credentials. Access restricted.');
+        setError(data?.error || result.error || 'Could not verify credentials.');
+        if (result.status === 429 && data?.retryAfterSeconds) {
+          setCooldown(Math.max(1, Number(data.retryAfterSeconds)));
+        }
         if (result.status === 401) {
           onLogFailedLogin(
-            cleanUsername.toLowerCase(),
-            cleanUsername,
-            `Failed admin sign-in attempt for username "${cleanUsername}"`,
-            ''
+            cleanId,
+            role === 'Admin' ? 'National Admin' : `${constituency} Admin`,
+            `Failed admin credential check for ${cleanId}`,
+            role === 'Constituency Admin' ? constituency : ''
           );
         }
       }
     } finally {
-      setNationalBusy(false);
+      setBusy(false);
     }
   };
 
-  const handleSendConstOtp = async () => {
-    setConstLoginError('');
-    setConstOtpNotice('');
-    const cleanEmail = constEmailInput.trim().toLowerCase();
-    const targetConst = selectedLoginConst || constituencies[0]?.name || '';
-    if (!targetConst) {
-      setConstLoginError('Constituency list is still loading. Please try again.');
-      return;
-    }
-    if (!cleanEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
-      setConstLoginError('Please enter a valid registered email address.');
-      return;
-    }
-
-    setConstSendingOtp(true);
+  const handleResendCode = async () => {
+    if (!challengeToken || cooldown > 0 || resending) return;
+    setError('');
+    setOtpNotice('');
+    setResending(true);
     try {
-      const result = await fetchApiJson<any>('/api/auth/admin/otp/request', {
+      const result = await fetchApiJson<{
+        ok?: boolean;
+        message?: string;
+        error?: string;
+        retryAfterSeconds?: number;
+      }>('/api/auth/admin/login/resend', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          email: cleanEmail,
-          constituency: targetConst,
-        }),
+        body: JSON.stringify({ challengeToken }),
       });
       const data = result.data;
-      if (!result.ok || !data?.ok) {
-        setConstLoginError(result.error || data?.error || 'Could not dispatch verification code right now.');
-        return;
-      }
-      setConstOtpSent(true);
-      setConstOtpNotice(data.message || 'Verification code sent to your registered email address.');
-    } finally {
-      setConstSendingOtp(false);
-    }
-  };
-
-  const handleVerifyConstOtp = async () => {
-    setConstLoginError('');
-    const cleanEmail = constEmailInput.trim().toLowerCase();
-    const cleanOtp = constOtpInput.replace(/\D/g, '').trim();
-    const targetConst = selectedLoginConst || constituencies[0]?.name || '';
-    if (cleanOtp.length !== 6) {
-      setConstLoginError('Enter the 6-digit verification code from your email.');
-      return;
-    }
-
-    setConstVerifyingOtp(true);
-    try {
-      const result = await fetchApiJson<any>('/api/auth/admin/otp/verify', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          email: cleanEmail,
-          constituency: targetConst,
-          code: cleanOtp,
-        }),
-      });
-      const data = result.data;
-      if (result.ok && data?.ok && data?.token && data?.user) {
-        const systemUser = data.user as SystemUser;
-        onLoginSuccess(
-          systemUser,
-          String(data.token),
-          `Signed in as ${targetConst} constituency admin`,
-          `${systemUser.name} (${systemUser.role})`,
-          targetConst
-        );
+      if (result.ok && data?.ok) {
+        setOtpNotice(data.message || 'A new verification code was sent to your email.');
+        setCooldown(30);
+        otpInputRef.current?.focus();
       } else {
-        setConstLoginError(result.error || data?.error || 'Invalid or expired verification code.');
+        setError(data?.error || result.error || 'Could not resend verification code.');
         if (result.status === 401) {
-          onLogFailedLogin(
-            cleanEmail,
-            `${targetConst} Local Admin`,
-            `Failed constituency admin sign-in (invalid verification code)`,
-            targetConst
-          );
+          setStep(1);
+          setChallengeToken('');
+          setOtpCode('');
+        } else if (data?.retryAfterSeconds) {
+          setCooldown(Math.max(1, Number(data.retryAfterSeconds)));
         }
       }
     } finally {
-      setConstVerifyingOtp(false);
+      setResending(false);
+    }
+  };
+
+  const handleStep2Submit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setError('');
+    const cleanCode = otpCode.replace(/\D/g, '').trim();
+    if (cleanCode.length !== 6) {
+      setError('Enter the 6-digit verification code sent to your email.');
+      return;
+    }
+
+    setBusy(true);
+    try {
+      const result = await fetchApiJson<{
+        ok?: boolean;
+        token?: string;
+        user?: SystemUser;
+        code?: string;
+        error?: string;
+        locked?: boolean;
+      }>('/api/auth/admin/login/verify', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          challengeToken,
+          code: cleanCode,
+        }),
+      });
+
+      const data = result.data;
+      if (result.ok && data?.ok && data.token && data.user) {
+        const signedInUser = data.user;
+        onLoginSuccess(
+          signedInUser,
+          data.token,
+          signedInUser.role === 'Admin'
+            ? 'National Administrator signed in with credentials and email code'
+            : `Constituency Admin (${signedInUser.constituency || constituency}) signed in with credentials and email code`,
+          `${signedInUser.name} (${signedInUser.role})`,
+          signedInUser.constituency || ''
+        );
+      } else {
+        setError(data?.error || result.error || 'Incorrect or expired verification code.');
+        if (
+          data?.locked ||
+          data?.code === 'CHALLENGE_EXPIRED' ||
+          data?.code === 'CREDENTIALS_CHANGED' ||
+          data?.code === 'ACCOUNT_REMOVED' ||
+          data?.code === 'ACCOUNT_DISABLED'
+        ) {
+          setStep(1);
+          setChallengeToken('');
+          setOtpCode('');
+        }
+      }
+    } finally {
+      setBusy(false);
     }
   };
 
   return (
     <div
-      className="fixed inset-0 bg-black/85 z-50 flex items-center justify-center p-4 backdrop-blur-sm animate-modal-backdrop"
+      className="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-center justify-center p-3 sm:p-4 animate-modal-backdrop"
       role="dialog"
       aria-modal="true"
-      aria-label="Tracker Secure Access"
+      aria-label="Administrator Sign In"
     >
-      <div className="bg-white w-full max-w-sm rounded-2xl p-6 shadow-2xl relative space-y-4 animate-modal-panel">
-        <button
-          type="button"
-          onClick={onClose}
-          aria-label="Close sign in dialog"
-          className="absolute top-4 right-4 text-mu hover:text-ink text-lg font-bold cursor-pointer"
-        >
-          ✕
-        </button>
-        <div className="text-center space-y-1">
-          <Shield className="w-8 h-8 text-forest mx-auto" />
-          <h3 className="font-serif font-bold text-lg text-forest">Tracker Secure Access</h3>
-          <p className="text-xs text-mu">
-            Authorized staff and constituency administrator sign-in.
-          </p>
-        </div>
-
-        <div className="flex border border-bo rounded-xl overflow-hidden text-xs font-semibold">
+      <div className="bg-white border border-bo w-full max-w-md max-h-[92dvh] overflow-y-auto rounded-2xl shadow-2xl animate-modal-panel">
+        {/* Compact Header */}
+        <div className="px-5 py-4 border-b border-bo flex items-center justify-between gap-3">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <Shield className="w-5 h-5 text-forest shrink-0" />
+            <div className="min-w-0">
+              <h3 className="font-serif font-bold text-base text-ink leading-tight truncate">
+                Administrator Sign In
+              </h3>
+              <p className="text-xs text-mu leading-snug">
+                Step {step} of 2 · {step === 1 ? 'Verify preloaded credentials' : 'Verify email code'}
+              </p>
+            </div>
+          </div>
           <button
             type="button"
-            onClick={() => { setLoginMode('national'); setLoginError(''); }}
-            className={`flex-1 py-2 text-center transition-all cursor-pointer ${loginMode === 'national' ? 'bg-forest text-white' : 'bg-bg text-mu'}`}
+            onClick={onClose}
+            aria-label="Close sign in dialog"
+            className="w-9 h-9 inline-flex items-center justify-center rounded-lg text-mu hover:text-ink hover:bg-slate-100 transition-colors cursor-pointer shrink-0"
           >
-            Password Sign-In
-          </button>
-          <button
-            type="button"
-            onClick={() => { setLoginMode('constituency'); setConstLoginError(''); }}
-            className={`flex-1 py-2 text-center transition-all cursor-pointer ${loginMode === 'constituency' ? 'bg-forest text-white' : 'bg-bg text-mu'}`}
-          >
-            Email Code
+            ✕
           </button>
         </div>
 
-        {loginMode === 'national' ? (
-          checkingStatus ? (
-            <div className="py-6 text-center text-xs text-mu">Loading…</div>
-          ) : bootstrapAllowed ? (
-            <form
-              onSubmit={(e) => {
-                e.preventDefault();
-                handleFirstRunSetup();
-              }}
-              className="space-y-3"
+        <div className="p-5 space-y-4">
+          {revocationNotice && (
+            <div
+              role="alert"
+              className="rounded-xl border border-red-200 bg-red-50 px-3.5 py-3 text-xs text-red-900 flex items-start gap-2.5"
             >
-              <div className="bg-amber-50 border border-amber-200 rounded-xl p-3 text-[11px] text-amber-950 space-y-1">
-                <div className="font-bold flex items-center gap-1.5">
-                  <KeyRound className="w-3.5 h-3.5" />
-                  First-Time Administrator Setup
-                </div>
-                <p>
-                  No administrator password is configured yet. Create your private credentials below — this setup locks permanently once saved.
+              <AlertCircle className="w-4 h-4 text-red-600 shrink-0 mt-0.5" />
+              <div className="space-y-0.5">
+                <p className="font-semibold">
+                  {revocationNotice.code === 'ACCOUNT_DISABLED'
+                    ? 'Account disabled'
+                    : revocationNotice.code === 'ACCOUNT_REMOVED'
+                      ? 'Account removed'
+                      : 'Please sign in again'}
                 </p>
+                <p className="leading-relaxed">{revocationNotice.message}</p>
               </div>
-              <div className="space-y-1">
-                <label className="text-xs text-mu font-semibold block">Display Name</label>
-                <input
-                  type="text"
-                  value={setupName}
-                  onChange={(e) => setSetupName(e.target.value)}
-                  placeholder="Full name or title"
-                  className="w-full px-3 py-2 border border-bo rounded-xl text-sm focus:outline-none focus:border-forest"
-                />
+            </div>
+          )}
+
+          {step === 1 && (
+            <form onSubmit={handleStep1Submit} className="space-y-4">
+              {/* Role Segmented Switcher */}
+              <div className="grid grid-cols-2 gap-1 p-1 bg-slate-100 rounded-xl" role="tablist" aria-label="Administrator role">
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={role === 'Admin'}
+                  onClick={() => {
+                    setRole('Admin');
+                    setError('');
+                  }}
+                  className={`min-h-[42px] px-3 py-2 text-xs font-semibold rounded-lg transition-colors whitespace-nowrap cursor-pointer ${
+                    role === 'Admin'
+                      ? 'bg-white text-forest shadow-sm'
+                      : 'text-mu hover:text-ink'
+                  }`}
+                >
+                  National Admin
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={role === 'Constituency Admin'}
+                  onClick={() => {
+                    setRole('Constituency Admin');
+                    setError('');
+                  }}
+                  className={`min-h-[42px] px-3 py-2 text-xs font-semibold rounded-lg transition-colors whitespace-nowrap cursor-pointer ${
+                    role === 'Constituency Admin'
+                      ? 'bg-white text-forest shadow-sm'
+                      : 'text-mu hover:text-ink'
+                  }`}
+                >
+                  Constituency Admin
+                </button>
               </div>
-              <div className="space-y-1">
-                <label className="text-xs text-mu font-semibold block">Choose Admin Username</label>
-                <input
-                  type="text"
-                  autoComplete="username"
-                  autoCapitalize="none"
-                  autoCorrect="off"
-                  spellCheck={false}
-                  placeholder="Minimum 3 characters"
-                  value={setupUsername}
-                  onChange={(e) => setSetupUsername(e.target.value)}
-                  className="w-full px-3 py-2 border border-bo rounded-xl text-sm focus:outline-none focus:border-forest"
-                />
-              </div>
-              <div className="space-y-1">
-                <label className="text-xs text-mu font-semibold block">Strong Password</label>
-                <div className="relative">
-                  <input
-                    type={showPassword ? 'text' : 'password'}
-                    autoComplete="new-password"
-                    placeholder="10+ chars with letters & numbers"
-                    value={setupPassword}
-                    onChange={(e) => setSetupPassword(e.target.value)}
-                    className="w-full px-3 py-2 border border-bo rounded-xl text-sm focus:outline-none focus:border-forest pr-10"
-                  />
-                  <button
-                    type="button"
-                    onClick={() => setShowPassword((prev) => !prev)}
-                    aria-label={showPassword ? 'Hide password' : 'Show password'}
-                    className="absolute top-1/2 -translate-y-1/2 right-3 text-mu hover:text-ink cursor-pointer"
+
+              {role === 'Constituency Admin' && (
+                <div className="space-y-1.5">
+                  <label htmlFor="admin-constituency" className="text-xs font-semibold text-ink block">
+                    Assigned Constituency
+                  </label>
+                  <select
+                    id="admin-constituency"
+                    value={constituency}
+                    onChange={(e) => {
+                      setConstituency(e.target.value);
+                      setError('');
+                    }}
+                    className="w-full min-h-[44px] px-3 py-2.5 border border-bo rounded-xl text-sm bg-white text-ink focus:outline-none focus:border-forest"
                   >
-                    {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
-                  </button>
+                    {constituencies.map((c) => (
+                      <option key={c.name} value={c.name}>
+                        {c.name}
+                      </option>
+                    ))}
+                  </select>
                 </div>
-              </div>
-              <div className="space-y-1">
-                <label className="text-xs text-mu font-semibold block">Confirm Password</label>
-                <input
-                  type={showPassword ? 'text' : 'password'}
-                  autoComplete="new-password"
-                  placeholder="Repeat strong password"
-                  value={setupConfirmPassword}
-                  onChange={(e) => setSetupConfirmPassword(e.target.value)}
-                  className="w-full px-3 py-2 border border-bo rounded-xl text-sm focus:outline-none focus:border-forest"
-                />
-              </div>
+              )}
 
-              {loginError && <div className="text-xs text-red-600 bg-red-50 p-2.5 rounded-lg font-medium">{loginError}</div>}
-
-              <button
-                type="submit"
-                disabled={setupBusy}
-                className="w-full bg-forest hover:bg-leaf disabled:opacity-60 text-white font-semibold py-2.5 rounded-xl text-xs shadow cursor-pointer transition-colors"
-              >
-                {setupBusy ? 'Saving…' : 'Create Administrator Account'}
-              </button>
-            </form>
-          ) : (
-            <form
-              onSubmit={(e) => {
-                e.preventDefault();
-                handleNationalLogin();
-              }}
-              className="space-y-3.5"
-            >
-              <div className="space-y-1">
-                <label className="text-xs text-mu font-semibold block">Officer Username</label>
+              <div className="space-y-1.5">
+                <label htmlFor="admin-identifier" className="text-xs font-semibold text-ink block">
+                  Username or Approved Email
+                </label>
                 <input
+                  id="admin-identifier"
                   type="text"
                   autoComplete="username"
                   autoCapitalize="none"
                   autoCorrect="off"
                   spellCheck={false}
-                  placeholder="Enter your assigned username"
-                  value={usernameInput}
-                  onChange={(e) => setUsernameInput(e.target.value)}
-                  className="w-full px-3 py-2 border border-bo rounded-xl text-sm focus:outline-none focus:border-forest"
+                  placeholder={role === 'Admin' ? 'Enter admin username or email' : 'officer@council.gov.zm'}
+                  value={identifier}
+                  onChange={(e) => {
+                    setIdentifier(e.target.value);
+                    setError('');
+                  }}
+                  className="w-full min-h-[44px] px-3 py-2.5 border border-bo rounded-xl text-sm text-ink focus:outline-none focus:border-forest"
                 />
               </div>
-              <div className="space-y-1">
-                <label className="text-xs text-mu font-semibold block">Secret Password</label>
+
+              <div className="space-y-1.5">
+                <label htmlFor="admin-password" className="text-xs font-semibold text-ink block">
+                  Password
+                </label>
                 <div className="relative">
                   <input
+                    id="admin-password"
                     type={showPassword ? 'text' : 'password'}
                     autoComplete="current-password"
-                    placeholder="••••••••••"
-                    value={passwordInput}
-                    onChange={(e) => setPasswordInput(e.target.value)}
-                    className="w-full px-3 py-2 border border-bo rounded-xl text-sm focus:outline-none focus:border-forest pr-10"
+                    placeholder="Enter your password"
+                    value={password}
+                    onChange={(e) => {
+                      setPassword(e.target.value);
+                      setError('');
+                    }}
+                    className="w-full min-h-[44px] pl-3 pr-11 py-2.5 border border-bo rounded-xl text-sm text-ink focus:outline-none focus:border-forest"
                   />
                   <button
                     type="button"
                     onClick={() => setShowPassword((prev) => !prev)}
                     aria-label={showPassword ? 'Hide password' : 'Show password'}
-                    className="absolute top-1/2 -translate-y-1/2 right-3 text-mu hover:text-ink cursor-pointer"
+                    className="absolute right-1.5 top-1/2 -translate-y-1/2 w-9 h-9 inline-flex items-center justify-center text-mu hover:text-ink cursor-pointer"
                   >
                     {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
                   </button>
                 </div>
               </div>
 
-              {loginError && (
-                <div className="text-xs text-red-600 bg-red-50 p-2.5 rounded-lg font-medium flex items-center justify-between gap-2">
-                  <span>{loginError}</span>
-                  <button
-                    type="button"
-                    onClick={() => void checkAuthStatus()}
-                    className="shrink-0 underline font-semibold text-red-700 hover:text-red-900 cursor-pointer"
-                  >
-                    Retry
-                  </button>
+              {error && (
+                <div role="alert" className="rounded-xl border border-red-200 bg-red-50 px-3 py-2.5 text-xs text-red-800 font-medium">
+                  {error}
                 </div>
               )}
 
               <button
                 type="submit"
-                disabled={nationalBusy}
-                className="w-full bg-forest hover:bg-leaf disabled:opacity-60 text-white font-semibold py-2.5 rounded-xl text-xs shadow cursor-pointer transition-colors flex items-center justify-center gap-1.5"
+                disabled={busy}
+                className="w-full min-h-[44px] bg-forest hover:bg-leaf disabled:opacity-60 text-white py-2.5 px-4 rounded-xl text-sm font-semibold inline-flex items-center justify-center gap-2 transition-colors cursor-pointer"
               >
-                <Lock className="w-3.5 h-3.5" />
-                {nationalBusy ? 'Signing in…' : 'Confirm Identity & Session'}
+                <span>{busy ? 'Checking & sending code…' : 'Continue & Send Code'}</span>
+                {!busy && <ArrowRight className="w-4 h-4" />}
               </button>
+
+              <p className="text-xs text-mu leading-relaxed text-center">
+                A 6-digit verification code is always required after checking your credentials.
+              </p>
             </form>
-          )
-        ) : (
-          <div className="space-y-3.5">
-            {!constOtpSent ? (
-              <form
-                onSubmit={(e) => {
-                  e.preventDefault();
-                  handleSendConstOtp();
-                }}
-                className="space-y-3.5"
-              >
-                <div className="space-y-1">
-                  <label className="text-xs text-mu font-semibold block">Your Constituency</label>
-                  <select
-                    value={selectedLoginConst}
-                    onChange={(e) => setSelectedLoginConst(e.target.value)}
-                    className="w-full px-3 py-2 border border-bo rounded-xl text-sm bg-white focus:outline-none focus:border-forest"
-                  >
-                    {constituencies.map((c) => (
-                      <option key={c.name} value={c.name}>{c.name}</option>
-                    ))}
-                  </select>
-                </div>
-                <div className="space-y-1">
-                  <label className="text-xs text-mu font-semibold block">Approved Admin Email</label>
-                  <input
-                    type="email"
-                    inputMode="email"
-                    autoComplete="email"
-                    autoCapitalize="none"
-                    autoCorrect="off"
-                    spellCheck={false}
-                    placeholder="Enter your approved email"
-                    value={constEmailInput}
-                    onChange={(e) => setConstEmailInput(e.target.value)}
-                    className="w-full px-3 py-2 border border-bo rounded-xl text-sm focus:outline-none focus:border-forest"
-                  />
-                </div>
+          )}
 
-                {constLoginError && <div className="text-xs text-red-600 bg-red-50 p-2.5 rounded-lg font-medium">{constLoginError}</div>}
+          {step === 2 && (
+            <form onSubmit={handleStep2Submit} className="space-y-4">
+              <div className="flex items-start gap-2.5 text-xs text-ink bg-slate-50 border border-bo rounded-xl px-3.5 py-3">
+                <MailCheck className="w-4 h-4 text-forest shrink-0 mt-0.5" />
+                <div className="space-y-0.5 min-w-0">
+                  <p className="font-semibold">Check your email inbox</p>
+                  <p className="text-mu leading-relaxed">
+                    {otpNotice || `We sent a 6-digit verification code to ${maskedEmail || 'your approved email'}.`}
+                  </p>
+                </div>
+              </div>
 
-                <button
-                  type="submit"
-                  disabled={constSendingOtp}
-                  className="w-full bg-forest hover:bg-leaf disabled:opacity-60 text-white font-semibold py-2.5 rounded-xl text-xs shadow cursor-pointer transition-colors"
-                >
-                  {constSendingOtp ? 'Dispatching Secure Code…' : 'Send One-Time Login Code'}
-                </button>
-              </form>
-            ) : (
-              <form
-                onSubmit={(e) => {
-                  e.preventDefault();
-                  handleVerifyConstOtp();
-                }}
-                className="space-y-3.5"
-              >
-                <p className="text-xs text-mu text-center">
-                  Enter the 6-digit single-use code delivered to your email inbox.
-                </p>
-                {constOtpNotice && (
-                  <div className="text-xs text-emerald-900 bg-emerald-50 border border-emerald-200 p-2.5 rounded-lg font-medium text-center">
-                    {constOtpNotice}
-                  </div>
-                )}
+              <div className="space-y-1.5">
+                <label htmlFor="admin-otp" className="text-xs font-semibold text-ink block">
+                  6-Digit Verification Code
+                </label>
                 <input
+                  id="admin-otp"
+                  ref={otpInputRef}
                   type="text"
                   inputMode="numeric"
                   autoComplete="one-time-code"
                   placeholder="000000"
                   maxLength={6}
-                  value={constOtpInput}
-                  onChange={(e) => setConstOtpInput(e.target.value.replace(/\D/g, '').slice(0, 6))}
-                  className="px-4 py-2 border border-bo rounded-xl text-xl font-bold tracking-widest text-center w-full focus:outline-none focus:border-forest"
+                  value={otpCode}
+                  onChange={(e) => {
+                    setOtpCode(e.target.value.replace(/\D/g, '').slice(0, 6));
+                    setError('');
+                  }}
+                  className="w-full min-h-[52px] px-4 py-3 border border-bo rounded-xl text-2xl font-bold tracking-[0.28em] text-center font-mono tabular-nums text-ink focus:outline-none focus:border-forest"
                 />
+              </div>
 
-                {constLoginError && <div className="text-xs text-red-600 bg-red-50 p-2.5 rounded-lg font-medium">{constLoginError}</div>}
-
-                <div className="flex gap-2 pt-2">
-                  <button
-                    type="button"
-                    onClick={() => { setConstOtpSent(false); setConstOtpInput(''); setConstLoginError(''); }}
-                    className="flex-1 bg-white border border-bo text-ink py-2 rounded-xl text-xs font-semibold cursor-pointer"
-                  >
-                    Back
-                  </button>
-                  <button
-                    type="submit"
-                    disabled={constVerifyingOtp}
-                    className="flex-1 bg-forest hover:bg-leaf disabled:opacity-60 text-white py-2 rounded-xl text-xs font-semibold cursor-pointer"
-                  >
-                    {constVerifyingOtp ? 'Verifying…' : 'Verify & Login'}
-                  </button>
+              {error && (
+                <div role="alert" className="rounded-xl border border-red-200 bg-red-50 px-3 py-2.5 text-xs text-red-800 font-medium">
+                  {error}
                 </div>
-              </form>
+              )}
+
+              <button
+                type="submit"
+                disabled={busy || otpCode.length !== 6}
+                className="w-full min-h-[44px] bg-forest hover:bg-leaf disabled:opacity-60 text-white py-2.5 px-4 rounded-xl text-sm font-semibold transition-colors cursor-pointer"
+              >
+                {busy ? 'Verifying…' : 'Verify & Sign In'}
+              </button>
+
+              <div className="flex items-center justify-between gap-2 pt-1 text-xs">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setStep(1);
+                    setChallengeToken('');
+                    setOtpCode('');
+                    setOtpNotice('');
+                    setError('');
+                  }}
+                  className="inline-flex items-center gap-1.5 text-mu hover:text-ink font-semibold min-h-[40px] cursor-pointer"
+                >
+                  <ArrowLeft className="w-3.5 h-3.5" />
+                  Back
+                </button>
+                <button
+                  type="button"
+                  disabled={cooldown > 0 || resending}
+                  onClick={() => void handleResendCode()}
+                  className="text-forest hover:underline disabled:text-mu disabled:no-underline font-semibold min-h-[40px] tabular-nums cursor-pointer"
+                >
+                  {resending ? 'Sending…' : cooldown > 0 ? `Resend code in ${cooldown}s` : 'Resend code'}
+                </button>
+              </div>
+            </form>
+          )}
+
+          {/* Subtle Footer */}
+          <div className="pt-3 border-t border-bo space-y-2 text-center">
+            <p className="text-[11px] text-mu leading-relaxed">
+              Administrator accounts and passwords are managed centrally on the server.
+            </p>
+            {onSwitchToCitizenLogin && (
+              <button
+                type="button"
+                onClick={onSwitchToCitizenLogin}
+                className="text-xs font-semibold text-forest hover:underline cursor-pointer min-h-[36px]"
+              >
+                Citizen account? Sign in here
+              </button>
             )}
           </div>
-        )}
-
-        {onSwitchToCitizenLogin && (
-          <div className="pt-3 border-t border-bo text-center">
-            <button
-              type="button"
-              data-testid="switch-to-citizen-login-btn"
-              onClick={onSwitchToCitizenLogin}
-              className="text-xs font-semibold text-forest hover:underline cursor-pointer"
-            >
-              Citizen Account? Log in to My Dashboard →
-            </button>
-          </div>
-        )}
+        </div>
       </div>
     </div>
   );

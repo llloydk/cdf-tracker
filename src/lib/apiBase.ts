@@ -10,16 +10,37 @@ const rawBase = (
 const isPlaceholderBase = !rawBase || rawBase.includes('your-app-xxxxx.run.app');
 export const API_BASE_URL: string = isPlaceholderBase ? '' : rawBase;
 
-let cachedGeminiCheck: Promise<boolean> | null = null;
+let cachedGeminiTrue: boolean = false;
+let inFlightGeminiCheck: Promise<boolean> | null = null;
+let lastFalseCheckAt = 0;
 
 export async function checkGeminiConfigured(baseUrl: string = API_BASE_URL): Promise<boolean> {
-  if (!cachedGeminiCheck) {
-    cachedGeminiCheck = fetch(`${baseUrl}/api/health`)
-      .then((res) => (res.ok ? res.json() : null))
-      .then((data) => Boolean(data && data.geminiConfigured === true))
-      .catch(() => false);
+  if (cachedGeminiTrue) return true;
+  if (inFlightGeminiCheck) return inFlightGeminiCheck;
+  if (lastFalseCheckAt && Date.now() - lastFalseCheckAt < 3_000) {
+    return false;
   }
-  return cachedGeminiCheck;
+
+  inFlightGeminiCheck = fetch(`${baseUrl}/api/health`, { cache: 'no-store' })
+    .then((res) => (res.ok ? res.json() : null))
+    .then((data) => {
+      const configured = Boolean(data && data.geminiConfigured === true);
+      if (configured) {
+        cachedGeminiTrue = true;
+      } else {
+        lastFalseCheckAt = Date.now();
+      }
+      return configured;
+    })
+    .catch(() => {
+      lastFalseCheckAt = Date.now();
+      return false;
+    })
+    .finally(() => {
+      inFlightGeminiCheck = null;
+    });
+
+  return inFlightGeminiCheck;
 }
 
 export const checkAiConfigured = checkGeminiConfigured;

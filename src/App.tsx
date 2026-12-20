@@ -65,7 +65,16 @@ import {
 } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 
-import { db, handleFirestoreError, OperationType } from './lib/firebase';
+import { onAuthStateChanged } from 'firebase/auth';
+import { auth, db, handleFirestoreError, OperationType } from './lib/firebase';
+import {
+  loadCitizenProfileFromFirestore,
+  registerCitizenWithFirebase,
+  saveCitizenPremiumInFirestore,
+  saveCitizenWatchlistInFirestore,
+  signOutCitizenFromFirebase,
+  translateFirebaseCitizenError,
+} from './lib/citizenFirebaseAuth';
 import { seedDatabase, DEF_PROJECTS, enrichSeededProjectsWithContractors } from './lib/dbSeeder';
 import { ALL_CONSTITUENCIES, ALL_CONSTITUENCIES_ENRICHED, ConstituencyInfo } from './constituencies';
 import { Project, ProjectPipelineStage, Report, ProjectRequest, DeletedProjectRequest, PaymentMethod, CitizenAccount, SystemUser, Application, LiveUpdate, Announcement, AnnouncementAttachment, RequestComment, ExpenditureAttachment, WdcCommittee, AppraisalRecord, IcdfmisAppraisalStage, ContractIpcRecord, CashbookVoucherRecord, SupportFundTrackerRecord, SupportPipelineStage, LoanRepaymentInstallment, IcdfmisSupplierAccount, IcdfmisRequisitionRecord, IcdfmisBursaryScheduleRecord, IcdfmisProcessWorkflowRecord, ContractorTenderApplication, TenderPipelineStage, DepartmentalReviewEntry, WardMeeting } from './types';
@@ -88,7 +97,7 @@ import {
 import { AdminProjectEditModal } from './components/AdminProjectEditModal';
 import { ProjectLedgerModal } from './components/ProjectLedgerModal';
 import { ProjectCompareModal } from './components/ProjectCompareModal';
-import { AdminLoginModal } from './components/AdminLoginModal';
+import { AdminLoginModal, SessionRevocationNotice } from './components/AdminLoginModal';
 import { CitizenLoginModal } from './components/CitizenLoginModal';
 import { SynchronizedSummaryBar } from './components/SynchronizedSummaryBar';
 import { toggleProjectSelection } from './lib/projectComparison';
@@ -591,6 +600,7 @@ export default function App() {
   const [currentUser, setCurrentUser] = useState<SystemUser | null>(null);
   const [citizenAccount, setCitizenAccount] = useState<CitizenAccount | null>(null);
   const [adminAuthToken, setAdminAuthToken] = useState<string | null>(null);
+  const [authRevocationNotice, setAuthRevocationNotice] = useState<SessionRevocationNotice | null>(null);
   const [citizenAuthToken, setCitizenAuthToken] = useState<string | null>(null);
   const [jwtToken, setJwtToken] = useState<string | null>(null);
 
@@ -953,8 +963,9 @@ export default function App() {
   const [accessCodeInput, setAccessCodeInput] = useState('');
   const [verifiedPaymentReceipt, setVerifiedPaymentReceipt] = useState<VerifiedGatewayReceipt | null>(null);
 
-  // Returning Citizen Login modal open state
+  // Returning Citizen Login modal open state & active Firebase citizen UID
   const [showCitizenLoginModal, setShowCitizenLoginModal] = useState(false);
+  const [citizenUid, setCitizenUid] = useState<string | null>(null);
 
   const [reqName, setReqName] = useState('');
   const [reqDesc, setReqDesc] = useState('');
@@ -1398,49 +1409,53 @@ export default function App() {
     };
   }, []);
 
-  // Load authenticated citizen profile & synced watchlist from encrypted server vault
+  // Restore & keep authenticated citizen profile synced with Firebase Auth + Cloud Firestore
   useEffect(() => {
-    if (!citizenAuthToken) return;
-    let cancelled = false;
-    (async () => {
-      try {
-        const res = await fetch(`${API_BASE_URL}/api/auth/citizen/profile`, {
-          headers: { Authorization: `Bearer ${citizenAuthToken}` },
-          cache: 'no-store',
-        });
-        if (!res.ok) return;
-        const data = await res.json();
-        const remote = data?.account as CitizenAccount | undefined;
-        if (cancelled || !remote) return;
-        setCitizenAccount(remote);
-        if (
-          Array.isArray(remote.watchlistConstituencies) ||
-          Array.isArray(remote.watchlistProjectIds)
-        ) {
-          setWatchlist((prev) => {
-            const nextConst = Array.isArray(remote.watchlistConstituencies)
-              ? remote.watchlistConstituencies
-              : prev.constituencies;
-            const nextProjs = Array.isArray(remote.watchlistProjectIds)
-              ? remote.watchlistProjectIds
-              : prev.projectIds;
-            const next = { constituencies: nextConst, projectIds: nextProjs };
-            saveWatchlist(next);
-            return next;
-          });
-        }
-      } catch (err) {
-        console.warn('Citizen profile sync notice:', err);
+    let active = true;
+    const unsubscribe = onAuthStateChanged(auth, async (fbUser) => {
+      if (!active) return;
+      if (!fbUser) {
+        setCitizenUid(null);
+        setCitizenAuthToken(null);
+        setCitizenAccount(null);
+        return;
       }
-    })();
+      setCitizenUid(fbUser.uid);
+      try {
+        const idToken = await fbUser.getIdToken();
+        if (active) setCitizenAuthToken(idToken);
+      } catch (err) {
+        console.warn('Could not refresh citizen ID token:', err);
+      }
+      const remote = await loadCitizenProfileFromFirestore(fbUser.uid);
+      if (!active || !remote) return;
+      setCitizenAccount(remote);
+      if (
+        Array.isArray(remote.watchlistConstituencies) ||
+        Array.isArray(remote.watchlistProjectIds)
+      ) {
+        setWatchlist((prev) => {
+          const nextConst = Array.isArray(remote.watchlistConstituencies)
+            ? remote.watchlistConstituencies
+            : prev.constituencies;
+          const nextProjs = Array.isArray(remote.watchlistProjectIds)
+            ? remote.watchlistProjectIds
+            : prev.projectIds;
+          const next = { constituencies: nextConst, projectIds: nextProjs };
+          saveWatchlist(next);
+          return next;
+        });
+      }
+    });
     return () => {
-      cancelled = true;
+      active = false;
+      unsubscribe();
     };
-  }, [citizenAuthToken]);
+  }, []);
 
   const syncWatchlistToCitizenAccount = useCallback(
     async (next: CommunityWatchlist) => {
-      if (!citizenAccount || !citizenAuthToken) return;
+      if (!citizenAccount || !citizenUid) return;
       const updatedAccount: CitizenAccount = {
         ...citizenAccount,
         watchlistConstituencies: next.constituencies,
@@ -1448,22 +1463,12 @@ export default function App() {
       };
       setCitizenAccount(updatedAccount);
       try {
-        await fetch(`${API_BASE_URL}/api/auth/citizen/watchlist`, {
-          method: 'PUT',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${citizenAuthToken}`,
-          },
-          body: JSON.stringify({
-            watchlistConstituencies: next.constituencies,
-            watchlistProjectIds: next.projectIds,
-          }),
-        });
+        await saveCitizenWatchlistInFirestore(citizenUid, next.constituencies, next.projectIds);
       } catch (err) {
-        console.warn('Failed to sync citizen watchlist securely:', err);
+        console.warn('Failed to sync citizen watchlist to Firestore:', err);
       }
     },
-    [citizenAccount, citizenAuthToken]
+    [citizenAccount, citizenUid]
   );
 
   const handleToggleWatchProject = useCallback(
@@ -1705,6 +1710,7 @@ export default function App() {
   const handleVerifySignupOtp = async () => {
     setSignupError('');
     const cleanEmail = signupEmail.trim().toLowerCase();
+    const cleanName = signupName.trim();
     const finalUsername = (signupUsername || cleanEmail.split('@')[0]).trim().toLowerCase();
     const cleanCode = signupOtpInput.replace(/\D/g, '').trim();
     if (cleanCode.length !== 6) {
@@ -1717,25 +1723,39 @@ export default function App() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           email: cleanEmail,
-          name: signupName.trim(),
-          username: finalUsername,
-          password: signupPassword,
+          name: cleanName,
           code: cleanCode,
-          wallet: verifiedPaymentReceipt?.walletOrPhone || signupWallet,
-          plan: selectedPlan,
           receipt: verifiedPaymentReceipt || undefined,
-          watchlistConstituencies: watchlist.constituencies,
-          watchlistProjectIds: watchlist.projectIds,
         }),
       });
       const data = await res.json();
-      if (!res.ok || !data?.ok || !data?.token || !data?.account) {
+      if (!res.ok || !data?.ok || !data?.emailVerified) {
         setSignupError(data?.error || 'Incorrect or expired verification code.');
         return;
       }
-      const newAccount = data.account as CitizenAccount;
+
       const gatewayPremiumGranted = Boolean(data.premiumGranted);
-      setCitizenAuthToken(String(data.token));
+      const paymentMeta =
+        data?.paymentMeta && typeof data.paymentMeta === 'object'
+          ? (data.paymentMeta as Record<string, string>)
+          : undefined;
+
+      const created = await registerCitizenWithFirebase({
+        email: cleanEmail,
+        name: cleanName,
+        username: finalUsername,
+        password: signupPassword,
+        wallet: verifiedPaymentReceipt?.walletOrPhone || signupWallet,
+        plan: selectedPlan,
+        premium: gatewayPremiumGranted,
+        paymentMeta,
+        watchlistConstituencies: watchlist.constituencies,
+        watchlistProjectIds: watchlist.projectIds,
+      });
+
+      const newAccount = created.account;
+      setCitizenUid(created.uid);
+      setCitizenAuthToken(created.idToken);
       setCitizenAccount(newAccount);
       logAdminAction(
         'create_citizen',
@@ -1748,35 +1768,60 @@ export default function App() {
         { constituency: '' }
       );
       if (gatewayPremiumGranted) {
-        showToast('💎 Payment verified via gateway & Premium activated automatically!', 'success');
+        showToast('Payment verified via gateway & Premium activated automatically!', 'success');
       }
       setSignupPassword('');
       setSignupOtpNotice('');
       setPricingStep(5);
-    } catch {
-      setSignupError('Could not complete registration. Please check your connection.');
+    } catch (err) {
+      setSignupError(translateFirebaseCitizenError(err));
     }
   };
 
   const handleGatewayUpgradeExistingCitizen = async (receipt: VerifiedGatewayReceipt) => {
     setVerifiedPaymentReceipt(receipt);
-    if (!citizenAccount || !citizenAuthToken) return;
+    const activeUid = auth.currentUser?.uid || citizenUid;
+    if (!citizenAccount || !activeUid) return;
     try {
+      const idToken = (await auth.currentUser?.getIdToken()) || citizenAuthToken;
+      if (!idToken) {
+        setSignupError('Please sign in again to verify your payment receipt.');
+        return;
+      }
       const res = await fetch(`${API_BASE_URL}/api/auth/citizen/upgrade-premium`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          Authorization: `Bearer ${citizenAuthToken}`,
+          Authorization: `Bearer ${idToken}`,
         },
         body: JSON.stringify({ receipt }),
       });
       const data = await res.json();
-      if (!res.ok || !data?.ok || !data?.account) {
+      if (!res.ok || !data?.ok) {
         setSignupError(data?.error || 'Could not verify cryptographic payment receipt on server.');
         return;
       }
-      if (data.token) setCitizenAuthToken(String(data.token));
-      setCitizenAccount(data.account as CitizenAccount);
+      const paymentMeta =
+        data?.paymentMeta && typeof data.paymentMeta === 'object'
+          ? (data.paymentMeta as Record<string, string>)
+          : undefined;
+      const updated = await saveCitizenPremiumInFirestore(activeUid, paymentMeta);
+      setCitizenAuthToken(idToken);
+      setCitizenAccount(
+        updated || {
+          ...citizenAccount,
+          premium: true,
+          paymentProvider: paymentMeta?.paymentProvider || citizenAccount.paymentProvider,
+          paymentChannel: paymentMeta?.paymentChannel || citizenAccount.paymentChannel,
+          paymentMode:
+            paymentMeta?.paymentMode === 'live'
+              ? 'live'
+              : paymentMeta?.paymentMode === 'sandbox'
+                ? 'sandbox'
+                : citizenAccount.paymentMode,
+          paymentVerifiedAt: paymentMeta?.paymentVerifiedAt || citizenAccount.paymentVerifiedAt,
+        }
+      );
       logAdminAction(
         'update_citizen',
         citizenAccount.email,
@@ -1785,15 +1830,16 @@ export default function App() {
         `${citizenAccount.name} (Citizen)`,
         { constituency: '' }
       );
-      showToast('💎 Gateway payment confirmed! Premium access activated immediately.', 'success');
-    } catch {
-      setSignupError('Could not reach server to verify payment receipt.');
+      showToast('Gateway payment confirmed! Premium access activated immediately.', 'success');
+    } catch (err) {
+      setSignupError(translateFirebaseCitizenError(err));
     }
   };
 
   const handleActivatePremium = async () => {
     setSignupError('');
-    if (!citizenAccount || !citizenAuthToken) {
+    const activeUid = auth.currentUser?.uid || citizenUid;
+    if (!citizenAccount || !activeUid) {
       setSignupError('Please sign in first to activate an access code.');
       return;
     }
@@ -1803,37 +1849,39 @@ export default function App() {
       return;
     }
     try {
+      const idToken = (await auth.currentUser?.getIdToken()) || citizenAuthToken;
+      if (!idToken) {
+        setSignupError('Please sign in first to activate an access code.');
+        return;
+      }
       const res = await fetch(`${API_BASE_URL}/api/auth/citizen/upgrade-premium`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          Authorization: `Bearer ${citizenAuthToken}`,
+          Authorization: `Bearer ${idToken}`,
         },
         body: JSON.stringify({ accessCode: cleanCode }),
       });
       const data = await res.json();
-      if (!res.ok || !data?.ok || !data?.account) {
+      if (!res.ok || !data?.ok) {
         setSignupError(data?.error || 'Invalid access code.');
         return;
       }
-      if (data.token) setCitizenAuthToken(String(data.token));
-      setCitizenAccount(data.account as CitizenAccount);
+      const updated = await saveCitizenPremiumInFirestore(activeUid);
+      setCitizenAuthToken(idToken);
+      setCitizenAccount(updated || { ...citizenAccount, premium: true });
       setAccessCodeInput('');
       logAdminAction('update_citizen', citizenAccount.email, citizenAccount.name, `Activated premium on citizen account`, `${citizenAccount.name} (Citizen)`, { constituency: '' });
-      showToast('💎 Premium activated successfully! Accessing full analytics & reports.', 'success');
-    } catch {
-      setSignupError('Could not verify access code right now.');
+      showToast('Premium activated successfully! Accessing full analytics & reports.', 'success');
+    } catch (err) {
+      setSignupError(translateFirebaseCitizenError(err));
     }
   };
 
   const handleCitizenLogout = () => {
-    if (citizenAuthToken) {
-      void fetch(`${API_BASE_URL}/api/auth/logout`, {
-        method: 'POST',
-        headers: { Authorization: `Bearer ${citizenAuthToken}` },
-      }).catch(() => {});
-    }
     if (citizenAccount) logAdminAction('logout', citizenAccount.email, citizenAccount.name, `Citizen signed out`, `${citizenAccount.name} (Citizen)`, { constituency: '' });
+    void signOutCitizenFromFirebase();
+    setCitizenUid(null);
     setCitizenAuthToken(null);
     setCitizenAccount(null);
     setPricingStep(1);
@@ -1853,12 +1901,116 @@ export default function App() {
         headers: { Authorization: `Bearer ${adminAuthToken}` },
       }).catch(() => {});
     }
+    try {
+      if (typeof BroadcastChannel !== 'undefined') {
+        const ch = new BroadcastChannel('cdf-admin-auth');
+        ch.postMessage({ type: 'logout' });
+        ch.close();
+      }
+    } catch {}
     if (currentUser) logAdminAction('logout', currentUser.username, currentUser.name, `Signed out of the admin portal`, undefined, { constituency: currentUser.constituency || '' });
+    setAuthRevocationNotice(null);
     setAdminAuthToken(null);
     setCurrentUser(null);
     setAdminSubTab((prev) => (prev === 'access' ? 'inbox' : prev));
     setActiveTab((prev) => (prev === 'admin' || (prev === 'dashboard' && !citizenAccount) ? 'projects' : prev));
   };
+
+  // Real-time cross-device session guard: verifies active admin sessions on focus,
+  // tab visibility return, and every 25s so disabled/deleted/updated accounts sign out immediately.
+  useEffect(() => {
+    if (!adminAuthToken) return;
+    let cancelled = false;
+    let checking = false;
+
+    const forceRevokedSignOut = (notice: SessionRevocationNotice, broadcast = false) => {
+      if (cancelled) return;
+      if (broadcast) {
+        try {
+          if (typeof BroadcastChannel !== 'undefined') {
+            const ch = new BroadcastChannel('cdf-admin-auth');
+            ch.postMessage({ type: 'revoked', notice });
+            ch.close();
+          }
+        } catch {}
+      }
+      setAdminAuthToken(null);
+      setCurrentUser(null);
+      setAdminSubTab((prev) => (prev === 'access' ? 'inbox' : prev));
+      setActiveTab((prev) => (prev === 'admin' || (prev === 'dashboard' && !citizenAccount) ? 'projects' : prev));
+      setAuthRevocationNotice(notice);
+      setShowLoginModal(true);
+    };
+
+    const verifyActiveSession = async () => {
+      if (cancelled || checking) return;
+      checking = true;
+      try {
+        const res = await fetch(`${API_BASE_URL}/api/auth/me`, {
+          method: 'GET',
+          headers: {
+            Accept: 'application/json',
+            Authorization: `Bearer ${adminAuthToken}`,
+          },
+          cache: 'no-store',
+        });
+        if (cancelled || res.ok) return;
+        if (res.status === 401) {
+          const data = await res.json().catch(() => ({}));
+          forceRevokedSignOut(
+            {
+              code: String(data?.code || 'SESSION_EXPIRED'),
+              message: String(data?.error || 'Your session is no longer active. Please sign in again.'),
+            },
+            true
+          );
+        }
+      } catch {
+        // Ignore transient offline/network blips — never kick an officer offline erroneously
+      } finally {
+        checking = false;
+      }
+    };
+
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') void verifyActiveSession();
+    };
+    const onFocus = () => {
+      void verifyActiveSession();
+    };
+
+    void verifyActiveSession();
+    const intervalId = window.setInterval(() => {
+      if (document.visibilityState === 'visible') void verifyActiveSession();
+    }, 25_000);
+    window.addEventListener('focus', onFocus);
+    document.addEventListener('visibilitychange', onVisibility);
+
+    let channel: BroadcastChannel | null = null;
+    try {
+      if (typeof BroadcastChannel !== 'undefined') {
+        channel = new BroadcastChannel('cdf-admin-auth');
+        channel.onmessage = (event) => {
+          if (event?.data?.type === 'revoked' && event.data.notice) {
+            forceRevokedSignOut(event.data.notice as SessionRevocationNotice, false);
+          } else if (event?.data?.type === 'logout') {
+            setAdminAuthToken(null);
+            setCurrentUser(null);
+            setAdminSubTab((prev) => (prev === 'access' ? 'inbox' : prev));
+            setActiveTab((prev) => (prev === 'admin' || (prev === 'dashboard' && !citizenAccount) ? 'projects' : prev));
+          }
+        };
+      }
+    } catch {}
+
+    return () => {
+      cancelled = true;
+      window.clearInterval(intervalId);
+      window.removeEventListener('focus', onFocus);
+      document.removeEventListener('visibilitychange', onVisibility);
+      channel?.close();
+    };
+  }, [adminAuthToken, citizenAccount]);
 
   // Community voting on project requests ("most-supported shown first").
   //
@@ -13877,8 +14029,14 @@ export default function App() {
       {showLoginModal && (
         <AdminLoginModal
           constituencies={activeConstituencies}
-          onClose={() => setShowLoginModal(false)}
+          revocationNotice={authRevocationNotice}
+          onDismissRevocationNotice={() => setAuthRevocationNotice(null)}
+          onClose={() => {
+            setShowLoginModal(false);
+            setAuthRevocationNotice(null);
+          }}
           onLoginSuccess={(systemUser, token, auditDescription, actorOverride, targetConst) => {
+            setAuthRevocationNotice(null);
             setAdminAuthToken(token);
             setCurrentUser(systemUser);
             if (systemUser.role !== 'Admin' || systemUser.constituency) {
@@ -13891,6 +14049,7 @@ export default function App() {
             logAdminAction('failed_login', targetId, targetName, description, 'Unknown (failed login)', { constituency: targetConst });
           }}
           onSwitchToCitizenLogin={() => {
+            setAuthRevocationNotice(null);
             setShowLoginModal(false);
             setShowCitizenLoginModal(true);
           }}
@@ -14144,8 +14303,9 @@ export default function App() {
       {showCitizenLoginModal && (
         <CitizenLoginModal
           onClose={() => setShowCitizenLoginModal(false)}
-          onLoginSuccess={(account, token, methodDescription) => {
+          onLoginSuccess={(account, token, methodDescription, uid) => {
             logAdminAction('login', account.email, account.name, methodDescription, `${account.name} (Citizen)`, { constituency: '' });
+            setCitizenUid(uid || null);
             setCitizenAuthToken(token);
             setCitizenAccount(account);
             if (

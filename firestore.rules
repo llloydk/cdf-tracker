@@ -226,9 +226,84 @@ service cloud.firestore {
       allow delete: if isValidId(announcementId);
     }
 
-    // ── Citizen Accounts (locked — handled strictly via encrypted server vault) ─────
+    // ── Citizen Accounts (owner-only via Firebase Auth; zero password hashes) ────────
+    function isValidCitizenUsernameKey(val) {
+      return val is string && val.size() >= 3 && val.size() <= 40 && val.matches('^[a-z0-9._\\-]+$');
+    }
+
+    function isValidCitizenProfile(data, citizenId) {
+      return data is map
+        && data.keys().hasAll(['uid', 'email', 'name', 'username', 'plan', 'amount', 'verified', 'premium', 'createdAt'])
+        && data.keys().hasOnly([
+          'uid', 'email', 'name', 'username', 'walletMasked', 'plan', 'amount',
+          'verified', 'premium', 'createdAt', 'updatedAt',
+          'paymentProvider', 'paymentChannel', 'paymentMode', 'paymentVerifiedAt',
+          'watchlistConstituencies', 'watchlistProjectIds'
+        ])
+        && data.uid is string && data.uid == citizenId && data.uid.size() <= 128
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 200
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 80
+        && isValidCitizenUsernameKey(data.username)
+        && data.plan in ['monthly', 'yearly']
+        && (data.amount is int || data.amount is float) && data.amount >= 0
+        && data.verified is bool
+        && data.premium is bool
+        && data.createdAt is string && data.createdAt.size() >= 1 && data.createdAt.size() <= 64
+        && isOptStr(data, 'updatedAt', 64)
+        && isOptStr(data, 'walletMasked', 64)
+        && isOptStr(data, 'paymentProvider', 64)
+        && isOptStr(data, 'paymentChannel', 64)
+        && (!('paymentMode' in data) || data.paymentMode in ['live', 'sandbox'])
+        && isOptStr(data, 'paymentVerifiedAt', 64)
+        && (!('watchlistConstituencies' in data) || (data.watchlistConstituencies is list && data.watchlistConstituencies.size() <= 200))
+        && (!('watchlistProjectIds' in data) || (data.watchlistProjectIds is list && data.watchlistProjectIds.size() <= 500));
+    }
+
     match /citizens/{citizenId} {
-      allow read, write: if false;
+      allow get: if request.auth != null && isValidId(citizenId) && request.auth.uid == citizenId;
+      allow list: if false;
+      allow create: if request.auth != null
+        && isValidId(citizenId)
+        && request.auth.uid == citizenId
+        && hasNoSecretFields(request.resource.data)
+        && isValidCitizenProfile(request.resource.data, citizenId);
+      allow update: if request.auth != null
+        && isValidId(citizenId)
+        && request.auth.uid == citizenId
+        && hasNoSecretFields(request.resource.data)
+        && isValidCitizenProfile(request.resource.data, citizenId)
+        && request.resource.data.uid == resource.data.uid
+        && request.resource.data.createdAt == resource.data.createdAt
+        && request.resource.data.email == resource.data.email
+        && request.resource.data.username == resource.data.username
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+          'name', 'walletMasked', 'plan', 'amount', 'verified', 'premium', 'updatedAt',
+          'paymentProvider', 'paymentChannel', 'paymentMode', 'paymentVerifiedAt',
+          'watchlistConstituencies', 'watchlistProjectIds'
+        ]);
+      allow delete: if false;
+    }
+
+    // ── Citizen Username Lookup (exact single-doc get only; scraping list blocked) ──
+    function isValidCitizenUsernameDoc(data, usernameKey) {
+      return data is map
+        && data.keys().hasAll(['uid', 'email', 'username', 'createdAt'])
+        && data.keys().hasOnly(['uid', 'email', 'username', 'createdAt'])
+        && data.uid is string && data.uid.size() >= 1 && data.uid.size() <= 128
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 200
+        && data.username is string && data.username == usernameKey && isValidCitizenUsernameKey(data.username)
+        && data.createdAt is string && data.createdAt.size() >= 1 && data.createdAt.size() <= 64;
+    }
+
+    match /citizen_usernames/{usernameKey} {
+      allow get: if isValidCitizenUsernameKey(usernameKey);
+      allow list: if false;
+      allow create: if request.auth != null
+        && isValidCitizenUsernameKey(usernameKey)
+        && hasNoSecretFields(request.resource.data)
+        && isValidCitizenUsernameDoc(request.resource.data, usernameKey)
+        && request.resource.data.uid == request.auth.uid;
+      allow update, delete: if false;
     }
 
     // ── Public Ward Meeting Calendar & Citizen Resolution Log ───────────────────────

@@ -15,7 +15,7 @@ import {
   validatePaymentInitiationInput,
 } from "./src/lib/paymentGateway";
 import {
-  EncryptedAuthVault,
+  AdminLoginChallengeManager,
   LoginLockoutTracker,
   OtpChallengeManager,
   SessionPayload,
@@ -23,16 +23,14 @@ import {
   createRateLimiter,
   createRequireAuthMiddleware,
   createRestrictiveCorsMiddleware,
+  evaluateRenderAdminSession,
   extractBearerToken,
-  findAuthorizedConstituencyOtpAccount,
-  getEffectiveEnvAllowlist,
-  hashPasswordScrypt,
+  findRenderAdminByCredentials,
+  loadRenderAdminAccounts,
   maskEmail,
-  normalizeConstituencyKeyServer,
-  sanitizeAllowlistToken,
   securityHeadersMiddleware,
-  serializeAllowlistForRender,
-  verifyPasswordScrypt,
+  toPublicRenderDirectoryEntry,
+  verifyFirebaseIdToken,
   verifySecretConstantTime,
 } from "./src/server/security";
 
@@ -292,57 +290,28 @@ async function startServer() {
   app.use(createRestrictiveCorsMiddleware(PORT));
   app.use(express.json({ limit: "15mb" }));
 
-  // Initialize server-side cryptographic auth services (never exposed to browser)
-  const authVault = new EncryptedAuthVault();
+  // Initialize server-side Render-preloaded auth & mandatory 2FA challenge services
+  const loadFirebaseProjectId = (): string => {
+    const envPid = String(process.env.FIREBASE_PROJECT_ID || "").trim();
+    if (envPid) return envPid;
+    try {
+      const cfgPath = path.join(process.cwd(), "firebase-applet-config.json");
+      if (fs.existsSync(cfgPath)) {
+        const parsed = JSON.parse(fs.readFileSync(cfgPath, "utf8")) as { projectId?: string };
+        return String(parsed?.projectId || "").trim();
+      }
+    } catch {
+      // Ignore unreadable config file
+    }
+    return "";
+  };
+  const firebaseProjectId = loadFirebaseProjectId();
   const tokenManager = new SessionTokenManager();
+  const loginChallengeManager = new AdminLoginChallengeManager();
   const otpManager = new OtpChallengeManager();
   const loginLockout = new LoginLockoutTracker(5, 15 * 60_000, 15 * 60_000);
-  const isSessionStillActive = (session: SessionPayload): boolean => {
-    try {
-      if (session.role === "Citizen") return true;
-      const envPasscode = (process.env.ADMIN_PASSCODE || "").trim();
-      const envUsername = (process.env.ADMIN_USERNAME || "admin").trim().toLowerCase();
-      if (
-        envPasscode &&
-        session.role === "Admin" &&
-        !session.constituency &&
-        session.sub.trim().toLowerCase() === envUsername
-      ) {
-        return true;
-      }
-      const vault = authVault.read();
-      const record = vault.adminAccounts.find((a) => a.username === session.sub.trim().toLowerCase());
-      if (record) {
-        if (record.disabled) return false;
-        const storedVer = Number(record.tokenVersion) || 1;
-        const sessionVer = Number(session.tokenVersion) || 1;
-        if (storedVer !== sessionVer) return false;
-        if (record.role === "Constituency Admin") {
-          if (!record.constituency || !session.constituency) return false;
-          if (
-            normalizeConstituencyKeyServer(record.constituency) !==
-            normalizeConstituencyKeyServer(session.constituency)
-          ) {
-            return false;
-          }
-        }
-        return true;
-      }
-      // Support env-only CONSTITUENCY_ADMIN_ALLOWLIST OTP sessions (with override tokenVersion checks)
-      if (session.role === "Constituency Admin" && session.email && session.constituency) {
-        const envMatch = findAuthorizedConstituencyOtpAccount(
-          vault,
-          session.email,
-          session.constituency
-        );
-        if (!envMatch || envMatch.source !== "env") return false;
-        const sessionVer = Number(session.tokenVersion) || 1;
-        return envMatch.tokenVersion === sessionVer;
-      }
-      return false;
-    } catch {
-      return false;
-    }
+  const isSessionStillActive = (session: SessionPayload) => {
+    return evaluateRenderAdminSession(session, loadRenderAdminAccounts());
   };
   const requireAnyAuth = createRequireAuthMiddleware(tokenManager, undefined, isSessionStillActive);
   const requireAdminOnly = createRequireAuthMiddleware(tokenManager, ["Admin"], isSessionStillActive);
@@ -642,19 +611,8 @@ async function startServer() {
     }
   });
 
-  // ── ZERO-TRUST SERVER-SIDE AUTHENTICATION & ENCRYPTED CREDENTIAL VAULT ─────
-  // Zero usernames, password hashes, or OTP codes are ever shipped to the client.
-  const isStrongPassword = (pw: string): { ok: boolean; error?: string } => {
-    if (typeof pw !== "string" || pw.length < 10) {
-      return { ok: false, error: "Password must be at least 10 characters long." };
-    }
-    if (!/[A-Za-z]/.test(pw) || !/\d/.test(pw)) {
-      return { ok: false, error: "Password must include both letters and numbers." };
-    }
-    return { ok: true };
-  };
-
-  // Ensure auth responses are never cached by mobile browsers or proxies
+  // ── RENDER-PRELOADED ADMIN 2FA AUTHENTICATION (NO SETUP, NO RESET, NO IN-APP EDITS) ──
+  // All National and Constituency Admin accounts are configured strictly in Render env vars.
   app.use("/api/auth", (_req, res, next) => {
     res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate, proxy-revalidate");
     res.setHeader("Pragma", "no-cache");
@@ -663,87 +621,60 @@ async function startServer() {
   });
 
   app.get("/api/auth/status", (_req, res) => {
-    const envPasscode = (process.env.ADMIN_PASSCODE || "").trim();
-    const vault = authVault.read();
-    const envAdminActive = envPasscode.length > 0;
-    const vaultAdminCount = vault.adminAccounts.length;
+    const accounts = loadRenderAdminAccounts();
+    const nationalReady = accounts.some((a) => a.role === "Admin" && a.status === "ready");
+    const constituencyReadyCount = accounts.filter(
+      (a) => a.role === "Constituency Admin" && a.status === "ready"
+    ).length;
+    const emailReady = Boolean(
+      (process.env.SMTP_HOST?.trim() &&
+        process.env.SMTP_USER?.trim() &&
+        process.env.SMTP_PASS?.trim()) ||
+        process.env.RESEND_API_KEY?.trim()
+    );
     return res.json({
       ok: true,
-      adminConfigured: envAdminActive || vaultAdminCount > 0,
-      bootstrapAllowed: !envAdminActive && vaultAdminCount === 0,
+      mode: "render-preloaded-2fa",
+      nationalConfigured: nationalReady,
+      constituencyReadyCount,
+      emailDeliveryReady: emailReady,
     });
   });
 
-  app.post("/api/auth/admin/setup", authRateLimit, async (req, res) => {
+  const makeAdmin2faOtpPurpose = (role: string, constituency?: string) => {
+    const cleanConst = String(constituency || "")
+      .trim()
+      .toLowerCase()
+      .replace(/\bconstituency\b/g, "")
+      .replace(/[^a-z0-9]+/g, " ")
+      .trim();
+    return `admin-2fa:${role}:${cleanConst || "national"}`;
+  };
+
+  // Step 1: Verify preloaded Render username/email + password (+ constituency for Constituency Admin),
+  // then immediately send a mandatory 6-digit OTP to that exact preloaded email.
+  app.post("/api/auth/admin/login/start", authRateLimit, otpRequestRateLimit, async (req, res) => {
     try {
-      const envPasscode = (process.env.ADMIN_PASSCODE || "").trim();
-      const vault = authVault.read();
-      if (envPasscode.length > 0 || vault.adminAccounts.length > 0) {
-        return res.status(409).json({
-          ok: false,
-          error: "Administrator access has already been configured. Please sign in.",
-        });
-      }
-
-      const rawUsername = String(req.body?.username || "").trim();
-      const username = rawUsername.toLowerCase();
-      const name = String(req.body?.name || "System Administrator").trim().slice(0, 80);
+      const requestedRole = req.body?.role === "Constituency Admin" ? "Constituency Admin" : "Admin";
+      const identifier = String(req.body?.identifier || req.body?.username || "").trim();
       const password = String(req.body?.password || "");
+      const constituency = String(req.body?.constituency || "").trim();
 
-      if (!/^[a-z0-9._-]{3,40}$/i.test(rawUsername)) {
+      const cleanId = identifier.toLowerCase();
+      if (!cleanId || !password) {
         return res.status(400).json({
           ok: false,
-          error: "Choose a username between 3 and 40 characters (letters, numbers, dot, dash, underscore).",
+          error: "Enter your preloaded username or email and password.",
         });
       }
-      const pwCheck = isStrongPassword(password);
-      if (!pwCheck.ok) {
-        return res.status(400).json({ ok: false, error: pwCheck.error });
+      if (requestedRole === "Constituency Admin" && !constituency) {
+        return res.status(400).json({
+          ok: false,
+          error: "Select your assigned constituency.",
+        });
       }
 
-      const passwordHash = await hashPasswordScrypt(password);
-      vault.adminAccounts.push({
-        username,
-        displayUsername: rawUsername,
-        name: name || "System Administrator",
-        role: "Admin",
-        passwordHash,
-        createdAt: new Date().toISOString(),
-      });
-      authVault.write(vault);
-
-      const { token, payload } = tokenManager.issue({
-        sub: rawUsername,
-        role: "Admin",
-        name: name || "System Administrator",
-      });
-
-      return res.status(201).json({
-        ok: true,
-        token,
-        expiresAt: payload.exp * 1000,
-        user: {
-          username: rawUsername,
-          role: "Admin",
-          name: name || "System Administrator",
-        },
-      });
-    } catch (err) {
-      console.error("[Auth] Admin setup error:", err instanceof Error ? err.message : err);
-      return res.status(500).json({ ok: false, error: "Could not complete administrator setup." });
-    }
-  });
-
-  app.post("/api/auth/admin/login", authRateLimit, async (req, res) => {
-    try {
-      const rawUsername = String(req.body?.username || "").trim();
-      const username = rawUsername.toLowerCase();
-      const password = String(req.body?.password || "");
-      if (!username || !password) {
-        return res.status(400).json({ ok: false, error: "Username and password are required." });
-      }
-
-      const lockoutKey = `admin:${username}`;
+      const lockoutKey = `admin2fa:${requestedRole}:${constituency.toLowerCase()}:${cleanId}`;
       const lockState = loginLockout.checkLocked(lockoutKey);
       if (lockState.locked) {
         res.setHeader("Retry-After", String(lockState.retryAfterSeconds));
@@ -754,617 +685,254 @@ async function startServer() {
         });
       }
 
-      const envPasscode = (process.env.ADMIN_PASSCODE || "").trim();
-      const envUsername = (process.env.ADMIN_USERNAME || "admin").trim().toLowerCase();
-
-      if (envPasscode && username === envUsername && verifySecretConstantTime(password, envPasscode)) {
-        loginLockout.reset(lockoutKey);
-        const user = {
-          username: rawUsername,
-          role: "Admin" as const,
-          name: "System Administrator",
-        };
-        const { token, payload } = tokenManager.issue({
-          sub: user.username,
-          role: user.role,
-          name: user.name,
+      const accounts = loadRenderAdminAccounts();
+      const lookup = findRenderAdminByCredentials(accounts, requestedRole, identifier, password, constituency);
+      if (lookup.ok === false) {
+        if (lookup.code === "NOT_READY") {
+          return res.status(403).json({ ok: false, code: lookup.code, error: lookup.error });
+        }
+        const fail = loginLockout.recordFailure(lockoutKey);
+        return res.status(401).json({
+          ok: false,
+          code: "INVALID_CREDENTIALS",
+          error: fail.locked
+            ? "Account temporarily locked for 15 minutes after repeated failed attempts."
+            : `${lookup.error} (${fail.remainingAttempts} attempt(s) before lockout).`,
         });
-        return res.json({ ok: true, token, expiresAt: payload.exp * 1000, user });
       }
 
-      const vault = authVault.read();
-      const record = vault.adminAccounts.find((a) => a.username === username);
-      if (record && !record.disabled && (await verifyPasswordScrypt(password, record.passwordHash))) {
-        loginLockout.reset(lockoutKey);
-        const tokenVersion = Number(record.tokenVersion) || 1;
-        const user = {
-          username: record.displayUsername,
-          role: record.role,
-          name: record.name,
-          ...(record.constituency ? { constituency: record.constituency } : {}),
-          ...(record.email ? { email: record.email } : {}),
-        };
-        const { token, payload } = tokenManager.issue({
-          sub: user.username,
-          role: user.role,
-          name: user.name,
-          ...(user.constituency ? { constituency: user.constituency } : {}),
-          ...(user.email ? { email: user.email } : {}),
-          tokenVersion,
-        });
-        return res.json({ ok: true, token, expiresAt: payload.exp * 1000, user });
+      loginLockout.reset(lockoutKey);
+      const acct = lookup.record;
+      const otpPurpose = makeAdmin2faOtpPurpose(acct.role, acct.constituency);
+      const otpRes = otpManager.issue(acct.email, otpPurpose, {
+        cooldownMs: 30_000,
+        ttlMs: 10 * 60_000,
+      });
+      if (otpRes.ok === false) {
+        res.setHeader("Retry-After", String(otpRes.retryAfterSeconds));
+        return res.status(429).json({ ok: false, error: otpRes.error, retryAfterSeconds: otpRes.retryAfterSeconds });
       }
 
-      const fail = loginLockout.recordFailure(lockoutKey);
-      return res.status(401).json({
-        ok: false,
-        error: fail.locked
-          ? "Account temporarily locked for 15 minutes after repeated failed attempts."
-          : `Incorrect credentials. Access restricted (${fail.remainingAttempts} attempt(s) before lockout).`,
+      const emailRes = await sendServerEmailRelay({
+        toEmail: acct.email,
+        toName: acct.name,
+        subject:
+          acct.role === "Admin"
+            ? "Zambia CDF Tracker — National Admin Verification Code"
+            : `Zambia CDF Tracker — ${acct.constituency} Admin Verification Code`,
+        purpose: acct.role === "Admin" ? "National Admin Sign-In" : "Constituency Admin Sign-In",
+        otp: otpRes.code,
+        message: `Hello ${acct.name},\n\nYour single-use verification code to finish signing in to the Zambia CDF Tracker is: ${otpRes.code}\n\nThis code expires in 10 minutes. Do not share it.`,
+      });
+
+      if (!emailRes.ok) {
+        otpManager.invalidate(acct.email, otpPurpose);
+        return res.status(503).json({
+          ok: false,
+          code: "EMAIL_UNAVAILABLE",
+          error: "Verification email could not be sent right now. Check email delivery settings on the server.",
+        });
+      }
+
+      const challenge = loginChallengeManager.issue(
+        {
+          role: acct.role,
+          username: acct.displayUsername,
+          name: acct.name,
+          email: acct.email,
+          constituency: acct.constituency,
+          credFingerprint: lookup.fingerprint,
+        },
+        10 * 60
+      );
+
+      return res.json({
+        ok: true,
+        challengeToken: challenge.token,
+        expiresInSeconds: challenge.expiresInSeconds,
+        maskedEmail: maskEmail(acct.email),
+        role: acct.role,
+        constituency: acct.constituency || "",
+        message: `Verification code sent to ${maskEmail(acct.email)}.`,
       });
     } catch (err) {
-      console.error("[Auth] Admin login error:", err instanceof Error ? err.message : err);
-      return res.status(500).json({ ok: false, error: "Authentication service error." });
+      console.error("[Auth] Admin 2FA start error:", err instanceof Error ? err.message : err);
+      return res.status(500).json({ ok: false, error: "Could not start administrator sign-in." });
     }
   });
 
-  const ALLOWED_OFFICER_ROLES = new Set(["Admin", "Officer", "ACC", "Constituency Admin"]);
-
-  const toPublicOfficerRecord = (a: (ReturnType<typeof authVault.read>["adminAccounts"])[number]) => ({
-    username: a.displayUsername,
-    name: a.name,
-    role: a.role,
-    constituency: a.constituency || "",
-    email: a.email || "",
-    otpEnabled: a.otpEnabled !== false && Boolean(a.email),
-    disabled: Boolean(a.disabled),
-    createdAt: a.createdAt,
-    updatedAt: a.updatedAt || a.createdAt,
-  });
-
-  const isRenderSyncConfigured = (): boolean => {
-    const apiKey = (process.env.RENDER_API_KEY || "").trim();
-    const serviceId = (process.env.RENDER_SERVICE_ID || "").trim();
-    return apiKey.length >= 10 && /^[a-z0-9_-]{4,80}$/i.test(serviceId);
-  };
-
-  const syncAllowlistToRender = async (
-    serializedValue: string
-  ): Promise<{
-    configured: boolean;
-    synced: boolean;
-    status: "synced" | "not_configured" | "failed";
-    message: string;
-  }> => {
-    const apiKey = (process.env.RENDER_API_KEY || "").trim();
-    const serviceId = (process.env.RENDER_SERVICE_ID || "").trim();
-    if (!apiKey || !/^[a-z0-9_-]{4,80}$/i.test(serviceId)) {
-      return {
-        configured: false,
-        synced: false,
-        status: "not_configured",
-        message: "Saved on the site immediately. Automatic Render sync is not connected yet—use Copy Render Value to update Render manually.",
-      };
-    }
-
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 10_000);
+  // Resend mandatory OTP strictly to the email bound inside the verified Step 1 challenge token
+  app.post("/api/auth/admin/login/resend", otpRequestRateLimit, async (req, res) => {
     try {
-      const resp = await fetch(
-        `https://api.render.com/v1/services/${encodeURIComponent(serviceId)}/env-vars/CONSTITUENCY_ADMIN_ALLOWLIST`,
+      const challengeToken = String(req.body?.challengeToken || "").trim();
+      const challenge = loginChallengeManager.verify(challengeToken);
+      if (!challenge) {
+        return res.status(401).json({
+          ok: false,
+          code: "CHALLENGE_EXPIRED",
+          error: "Your sign-in step expired. Please enter your credentials again.",
+        });
+      }
+
+      const accounts = loadRenderAdminAccounts();
+      const liveCheck = evaluateRenderAdminSession(
         {
-          method: "PUT",
-          headers: {
-            Accept: "application/json",
-            "Content-Type": "application/json",
-            Authorization: `Bearer ${apiKey}`,
-          },
-          body: JSON.stringify({ value: serializedValue }),
-          signal: controller.signal,
-        }
+          iss: "zambia-cdf-tracker-auth",
+          sub: challenge.username,
+          role: challenge.role,
+          name: challenge.name,
+          email: challenge.email,
+          constituency: challenge.constituency,
+          credFingerprint: challenge.credFingerprint,
+          jti: "resend-check",
+          iat: 0,
+          exp: Math.floor(Date.now() / 1000) + 60,
+        },
+        accounts
       );
-      clearTimeout(timer);
-      if (!resp.ok) {
-        console.warn("[RenderSync] Env update failed with status", resp.status);
-        return {
-          configured: true,
-          synced: false,
-          status: "failed",
-          message: `Saved on the site immediately, but Render sync returned HTTP ${resp.status}. Use Copy Render Value if needed.`,
-        };
-      }
-      return {
-        configured: true,
-        synced: true,
-        status: "synced",
-        message: "Saved on the site and synced to Render environment settings.",
-      };
-    } catch {
-      clearTimeout(timer);
-      return {
-        configured: true,
-        synced: false,
-        status: "failed",
-        message: "Saved on the site immediately, but could not reach Render to sync. Use Copy Render Value if needed.",
-      };
-    }
-  };
-
-  app.get("/api/auth/admin/officers", requireNationalAdminOnly, (_req, res) => {
-    const vault = authVault.read();
-    return res.json({
-      ok: true,
-      officers: vault.adminAccounts.map(toPublicOfficerRecord),
-      serverAllowlist: getEffectiveEnvAllowlist(vault),
-      renderSyncConfigured: isRenderSyncConfigured(),
-      renderExportValue: serializeAllowlistForRender(vault),
-    });
-  });
-
-  app.post("/api/auth/admin/officers", requireNationalAdminOnly, async (req, res) => {
-    try {
-      const rawUsername = String(req.body?.username || "").trim();
-      const username = rawUsername.toLowerCase();
-      const name = String(req.body?.name || "").trim().slice(0, 80);
-      const requestedRole = String(req.body?.role || "Constituency Admin").trim();
-      const role = (ALLOWED_OFFICER_ROLES.has(requestedRole) ? requestedRole : "Constituency Admin") as
-        | "Admin"
-        | "Officer"
-        | "ACC"
-        | "Constituency Admin";
-      const constituency = String(req.body?.constituency || "").trim().slice(0, 120);
-      const rawEmail = String(req.body?.email || "").trim().toLowerCase();
-      const otpEnabled = Boolean(req.body?.otpEnabled ?? Boolean(rawEmail));
-      const password = String(req.body?.password || "");
-
-      if (!/^[a-z0-9._-]{3,40}$/i.test(rawUsername) || !name) {
-        return res.status(400).json({ ok: false, error: "Valid username (3-40 chars) and display name are required." });
-      }
-      if (role === "Constituency Admin" && !constituency) {
-        return res.status(400).json({ ok: false, error: "Please select an assigned constituency for this account." });
-      }
-      if (rawEmail && !isValidRelayEmail(rawEmail)) {
-        return res.status(400).json({ ok: false, error: "Please enter a valid approved email address." });
-      }
-      if (otpEnabled && !rawEmail) {
-        return res.status(400).json({ ok: false, error: "Provide an approved email address to enable email code sign-in." });
-      }
-      const pwCheck = isStrongPassword(password);
-      if (!pwCheck.ok) {
-        return res.status(400).json({ ok: false, error: pwCheck.error });
-      }
-
-      const vault = authVault.read();
-      if (vault.adminAccounts.some((a) => a.username === username)) {
-        return res.status(409).json({ ok: false, error: "An account with that username already exists." });
-      }
-      if (
-        role === "Constituency Admin" &&
-        rawEmail &&
-        vault.adminAccounts.some((a) => a.role === "Constituency Admin" && a.email && a.email.toLowerCase() === rawEmail)
-      ) {
-        return res.status(409).json({ ok: false, error: "That email address is already assigned to another constituency account." });
-      }
-
-      const nowIso = new Date().toISOString();
-      const record = {
-        username,
-        displayUsername: rawUsername,
-        name,
-        role,
-        ...(constituency && role !== "Admin" ? { constituency } : {}),
-        ...(rawEmail ? { email: rawEmail } : {}),
-        otpEnabled: role === "Constituency Admin" ? Boolean(rawEmail && otpEnabled) : false,
-        disabled: false,
-        tokenVersion: 1,
-        passwordHash: await hashPasswordScrypt(password),
-        createdAt: nowIso,
-        updatedAt: nowIso,
-      };
-      vault.adminAccounts.push(record);
-      authVault.write(vault);
-
-      const renderExportValue = serializeAllowlistForRender(vault);
-      const renderSync =
-        role === "Constituency Admin" && rawEmail && otpEnabled
-          ? await syncAllowlistToRender(renderExportValue)
-          : undefined;
-
-      return res.status(201).json({
-        ok: true,
-        officer: toPublicOfficerRecord(record),
-        serverAllowlist: getEffectiveEnvAllowlist(vault),
-        renderExportValue,
-        ...(renderSync ? { renderSync } : {}),
-      });
-    } catch {
-      return res.status(500).json({ ok: false, error: "Could not create account." });
-    }
-  });
-
-  app.patch("/api/auth/admin/officers/:username", requireNationalAdminOnly, async (req, res) => {
-    try {
-      const targetUsername = String(req.params.username || "").trim().toLowerCase();
-      if (!targetUsername) {
-        return res.status(400).json({ ok: false, error: "Account username is required." });
-      }
-      const actor = (req as any).authSession as SessionPayload;
-      const vault = authVault.read();
-      const idx = vault.adminAccounts.findIndex((a) => a.username === targetUsername);
-      if (idx === -1) {
-        return res.status(404).json({ ok: false, error: "Account not found." });
-      }
-      const existing = vault.adminAccounts[idx];
-      const previousEmail = existing.email || "";
-
-      const nextName =
-        req.body?.name !== undefined ? String(req.body.name || "").trim().slice(0, 80) : existing.name;
-      if (!nextName) {
-        return res.status(400).json({ ok: false, error: "Display name cannot be empty." });
-      }
-
-      const requestedRole = req.body?.role !== undefined ? String(req.body.role || "").trim() : existing.role;
-      const nextRole = (ALLOWED_OFFICER_ROLES.has(requestedRole) ? requestedRole : existing.role) as
-        | "Admin"
-        | "Officer"
-        | "ACC"
-        | "Constituency Admin";
-
-      const nextConstituency =
-        req.body?.constituency !== undefined
-          ? String(req.body.constituency || "").trim().slice(0, 120)
-          : existing.constituency || "";
-
-      if (nextRole === "Constituency Admin" && !nextConstituency) {
-        return res.status(400).json({ ok: false, error: "Assigned constituency is required for Constituency Admin." });
-      }
-
-      const nextEmail =
-        req.body?.email !== undefined ? String(req.body.email || "").trim().toLowerCase() : existing.email || "";
-      if (nextEmail && !isValidRelayEmail(nextEmail)) {
-        return res.status(400).json({ ok: false, error: "Please enter a valid approved email address." });
-      }
-
-      if (
-        nextRole === "Constituency Admin" &&
-        nextEmail &&
-        vault.adminAccounts.some(
-          (a, i) => i !== idx && a.role === "Constituency Admin" && a.email && a.email.toLowerCase() === nextEmail
-        )
-      ) {
-        return res.status(409).json({ ok: false, error: "That email address is already assigned to another constituency account." });
-      }
-
-      const nextOtpEnabled =
-        nextRole === "Constituency Admin"
-          ? Boolean(nextEmail && (req.body?.otpEnabled !== undefined ? req.body.otpEnabled : existing.otpEnabled !== false))
-          : false;
-
-      const nextDisabled =
-        req.body?.disabled !== undefined ? Boolean(req.body.disabled) : Boolean(existing.disabled);
-
-      const isSelf = actor.sub.trim().toLowerCase() === existing.username;
-      if (isSelf && (nextDisabled || nextRole !== "Admin")) {
-        return res.status(400).json({
+      if (!liveCheck.active) {
+        return res.status(401).json({
           ok: false,
-          error: "You cannot disable or remove Admin access from your own currently signed-in account.",
+          code: "code" in liveCheck ? liveCheck.code : "CREDENTIALS_CHANGED",
+          error: "error" in liveCheck ? liveCheck.error : "Credentials changed. Please sign in again.",
         });
       }
 
-      let nextPasswordHash = existing.passwordHash;
-      let securityStateChanged =
-        nextRole !== existing.role ||
-        (nextRole !== "Admin" ? nextConstituency : "") !== (existing.constituency || "") ||
-        nextEmail !== previousEmail ||
-        nextOtpEnabled !== Boolean(existing.otpEnabled !== false && Boolean(previousEmail)) ||
-        nextDisabled !== Boolean(existing.disabled);
+      const otpPurpose = makeAdmin2faOtpPurpose(challenge.role, challenge.constituency);
+      const otpRes = otpManager.issue(challenge.email, otpPurpose, {
+        cooldownMs: 30_000,
+        ttlMs: 10 * 60_000,
+      });
+      if (otpRes.ok === false) {
+        res.setHeader("Retry-After", String(otpRes.retryAfterSeconds));
+        return res.status(429).json({ ok: false, error: otpRes.error, retryAfterSeconds: otpRes.retryAfterSeconds });
+      }
 
-      if (req.body?.password !== undefined && String(req.body.password).length > 0) {
-        const pwCheck = isStrongPassword(String(req.body.password));
-        if (!pwCheck.ok) {
-          return res.status(400).json({ ok: false, error: pwCheck.error });
+      const emailRes = await sendServerEmailRelay({
+        toEmail: challenge.email,
+        toName: challenge.name,
+        subject:
+          challenge.role === "Admin"
+            ? "Zambia CDF Tracker — National Admin Verification Code"
+            : `Zambia CDF Tracker — ${challenge.constituency} Admin Verification Code`,
+        purpose: challenge.role === "Admin" ? "National Admin Sign-In" : "Constituency Admin Sign-In",
+        otp: otpRes.code,
+        message: `Hello ${challenge.name},\n\nYour new single-use verification code is: ${otpRes.code}\n\nThis code expires in 10 minutes. Do not share it.`,
+      });
+      if (!emailRes.ok) {
+        otpManager.invalidate(challenge.email, otpPurpose);
+        return res.status(503).json({
+          ok: false,
+          code: "EMAIL_UNAVAILABLE",
+          error: "Could not resend verification email right now.",
+        });
+      }
+
+      return res.json({
+        ok: true,
+        expiresInSeconds: otpRes.expiresInSeconds,
+        message: `New verification code sent to ${maskEmail(challenge.email)}.`,
+      });
+    } catch {
+      return res.status(500).json({ ok: false, error: "Could not resend verification code." });
+    }
+  });
+
+  // Step 2: Verify 6-digit email OTP + re-validate live Render record fingerprint + issue session token
+  app.post("/api/auth/admin/login/verify", authRateLimit, (req, res) => {
+    try {
+      const challengeToken = String(req.body?.challengeToken || "").trim();
+      const code = String(req.body?.code || "").trim();
+      const challenge = loginChallengeManager.verify(challengeToken);
+      if (!challenge) {
+        return res.status(401).json({
+          ok: false,
+          code: "CHALLENGE_EXPIRED",
+          error: "Your sign-in step expired. Please enter your credentials again.",
+        });
+      }
+
+      const accounts = loadRenderAdminAccounts();
+      const liveCheck = evaluateRenderAdminSession(
+        {
+          iss: "zambia-cdf-tracker-auth",
+          sub: challenge.username,
+          role: challenge.role,
+          name: challenge.name,
+          email: challenge.email,
+          constituency: challenge.constituency,
+          credFingerprint: challenge.credFingerprint,
+          jti: "verify-check",
+          iat: 0,
+          exp: Math.floor(Date.now() / 1000) + 60,
+        },
+        accounts
+      );
+      if (!liveCheck.active) {
+        loginChallengeManager.markConsumed(challenge);
+        return res.status(401).json({
+          ok: false,
+          code: "code" in liveCheck ? liveCheck.code : "CREDENTIALS_CHANGED",
+          error: "error" in liveCheck ? liveCheck.error : "Credentials changed. Please sign in again.",
+        });
+      }
+
+      const otpPurpose = makeAdmin2faOtpPurpose(challenge.role, challenge.constituency);
+      const verified = otpManager.verify(challenge.email, otpPurpose, code);
+      if (verified.ok === false) {
+        if (verified.locked) {
+          loginChallengeManager.markConsumed(challenge);
         }
-        nextPasswordHash = await hashPasswordScrypt(String(req.body.password));
-        securityStateChanged = true;
-      }
-
-      const updated = {
-        ...existing,
-        name: nextName,
-        role: nextRole,
-        constituency: nextRole !== "Admin" && nextConstituency ? nextConstituency : undefined,
-        email: nextEmail || undefined,
-        otpEnabled: nextOtpEnabled,
-        disabled: nextDisabled,
-        passwordHash: nextPasswordHash,
-        tokenVersion: securityStateChanged ? (Number(existing.tokenVersion) || 1) + 1 : Number(existing.tokenVersion) || 1,
-        updatedAt: new Date().toISOString(),
-      };
-      vault.adminAccounts[idx] = updated;
-      authVault.write(vault);
-
-      if (previousEmail) otpManager.invalidate(previousEmail, "constituency-admin-login");
-      if (nextEmail) otpManager.invalidate(nextEmail, "constituency-admin-login");
-      loginLockout.reset(`admin:${existing.username}`);
-
-      const renderExportValue = serializeAllowlistForRender(vault);
-      const renderSync =
-        existing.role === "Constituency Admin" || nextRole === "Constituency Admin"
-          ? await syncAllowlistToRender(renderExportValue)
-          : undefined;
-
-      return res.json({
-        ok: true,
-        officer: toPublicOfficerRecord(updated),
-        serverAllowlist: getEffectiveEnvAllowlist(vault),
-        renderExportValue,
-        ...(renderSync ? { renderSync } : {}),
-      });
-    } catch {
-      return res.status(500).json({ ok: false, error: "Could not update account." });
-    }
-  });
-
-  app.delete("/api/auth/admin/officers/:username", requireNationalAdminOnly, async (req, res) => {
-    try {
-      const targetUsername = String(req.params.username || "").trim().toLowerCase();
-      const actor = (req as any).authSession as SessionPayload;
-      if (actor.sub.trim().toLowerCase() === targetUsername) {
-        return res.status(400).json({
+        return res.status(401).json({
           ok: false,
-          error: "You cannot delete your own currently signed-in administrator account.",
+          code: verified.locked ? "OTP_LOCKED" : "INVALID_OTP",
+          error: verified.error,
+          locked: verified.locked,
         });
       }
-      const vault = authVault.read();
-      const target = vault.adminAccounts.find((a) => a.username === targetUsername);
-      if (!target) {
-        return res.status(404).json({ ok: false, error: "Account not found." });
-      }
-      vault.adminAccounts = vault.adminAccounts.filter((a) => a.username !== targetUsername);
-      authVault.write(vault);
-      if (target.email) otpManager.invalidate(target.email, "constituency-admin-login");
-      loginLockout.reset(`admin:${target.username}`);
 
-      const renderExportValue = serializeAllowlistForRender(vault);
-      const renderSync =
-        target.role === "Constituency Admin" && target.email
-          ? await syncAllowlistToRender(renderExportValue)
-          : undefined;
-
-      return res.json({
-        ok: true,
-        serverAllowlist: getEffectiveEnvAllowlist(vault),
-        renderExportValue,
-        ...(renderSync ? { renderSync } : {}),
-      });
-    } catch {
-      return res.status(500).json({ ok: false, error: "Could not delete account." });
-    }
-  });
-
-  app.put("/api/auth/admin/allowlist", requireNationalAdminOnly, async (req, res) => {
-    try {
-      const constituency = sanitizeAllowlistToken(String(req.body?.constituency || "")).slice(0, 120);
-      const constituencyKey = normalizeConstituencyKeyServer(constituency);
-      const email = sanitizeAllowlistToken(String(req.body?.email || "")).toLowerCase();
-      const otpEnabled = req.body?.otpEnabled !== false;
-      const disabled = Boolean(req.body?.disabled);
-
-      if (!constituency || !constituencyKey) {
-        return res.status(400).json({ ok: false, error: "Valid constituency name is required." });
-      }
-      if (!email || !isValidRelayEmail(email)) {
-        return res.status(400).json({ ok: false, error: "Valid approved email address is required." });
-      }
-
-      const vault = authVault.read();
-      const currentList = getEffectiveEnvAllowlist(vault);
-      const previous = currentList.find((e) => e.constituencyKey === constituencyKey);
-      const prevOverride = vault.envAllowlistOverrides?.[constituencyKey];
-      const nextVersion = Math.max(Number(previous?.tokenVersion) || 1, Number(prevOverride?.tokenVersion) || 1) + 1;
-
-      vault.envAllowlistOverrides = vault.envAllowlistOverrides || {};
-      vault.envAllowlistOverrides[constituencyKey] = {
-        constituency,
-        email,
-        otpEnabled,
-        disabled,
-        removed: false,
-        tokenVersion: nextVersion,
-        updatedAt: new Date().toISOString(),
+      loginChallengeManager.markConsumed(challenge);
+      const user = {
+        username: challenge.username,
+        role: challenge.role,
+        name: challenge.name,
+        email: challenge.email,
+        ...(challenge.constituency ? { constituency: challenge.constituency } : {}),
       };
-      authVault.write(vault);
-
-      if (previous?.email) otpManager.invalidate(previous.email, "constituency-admin-login");
-      otpManager.invalidate(email, "constituency-admin-login");
-
-      const serverAllowlist = getEffectiveEnvAllowlist(vault);
-      const renderExportValue = serializeAllowlistForRender(vault);
-      const renderSync = await syncAllowlistToRender(renderExportValue);
+      const { token, payload } = tokenManager.issue({
+        sub: user.username,
+        role: user.role,
+        name: user.name,
+        email: user.email,
+        ...(user.constituency ? { constituency: user.constituency } : {}),
+        credFingerprint: challenge.credFingerprint,
+      });
 
       return res.json({
         ok: true,
-        entry: serverAllowlist.find((e) => e.constituencyKey === constituencyKey) || null,
-        serverAllowlist,
-        renderExportValue,
-        renderSync,
+        token,
+        expiresAt: payload.exp * 1000,
+        user,
       });
     } catch {
-      return res.status(500).json({ ok: false, error: "Could not save approved email." });
+      return res.status(500).json({ ok: false, error: "Could not verify sign-in code." });
     }
   });
 
-  app.delete("/api/auth/admin/allowlist/:constituencyKey", requireNationalAdminOnly, async (req, res) => {
-    try {
-      const targetKey = normalizeConstituencyKeyServer(String(req.params.constituencyKey || ""));
-      if (!targetKey) {
-        return res.status(400).json({ ok: false, error: "Constituency key is required." });
-      }
-
-      const vault = authVault.read();
-      const currentList = getEffectiveEnvAllowlist(vault);
-      const existing = currentList.find((e) => e.constituencyKey === targetKey);
-      if (!existing) {
-        return res.status(404).json({ ok: false, error: "Entry not found." });
-      }
-
-      vault.envAllowlistOverrides = vault.envAllowlistOverrides || {};
-      vault.envAllowlistOverrides[targetKey] = {
-        constituency: existing.constituency,
-        email: existing.email,
-        otpEnabled: false,
-        disabled: true,
-        removed: true,
-        tokenVersion: (Number(existing.tokenVersion) || 1) + 1,
-        updatedAt: new Date().toISOString(),
-      };
-      authVault.write(vault);
-
-      otpManager.invalidate(existing.email, "constituency-admin-login");
-
-      const serverAllowlist = getEffectiveEnvAllowlist(vault);
-      const renderExportValue = serializeAllowlistForRender(vault);
-      const renderSync = await syncAllowlistToRender(renderExportValue);
-
-      return res.json({
-        ok: true,
-        serverAllowlist,
-        renderExportValue,
-        renderSync,
-      });
-    } catch {
-      return res.status(500).json({ ok: false, error: "Could not remove approved email." });
-    }
-  });
-
-  app.post("/api/auth/admin/otp/request", authRateLimit, otpRequestRateLimit, async (req, res) => {
-    const email = String(req.body?.email || "").trim().toLowerCase();
-    const constituency = String(req.body?.constituency || "").trim().slice(0, 120);
-    if (!isValidRelayEmail(email) || !constituency) {
-      return res.status(400).json({
-        ok: false,
-        error: "Valid email address and constituency are required.",
-      });
-    }
-
-    const vault = authVault.read();
-    const authorized = findAuthorizedConstituencyOtpAccount(vault, email, constituency);
-    if (!authorized) {
-      return res.status(403).json({
-        ok: false,
-        error: "This email address is not authorized for the selected constituency. Contact the National Administrator.",
-      });
-    }
-
-    const challenge = otpManager.issue(email, "constituency-admin-login", {
-      cooldownMs: 30_000,
-      ttlMs: 10 * 60_000,
-      metadata: {
-        email: authorized.email,
-        constituency: authorized.constituency,
-        username: authorized.username,
-      },
-    });
-    if (challenge.ok === false) {
-      res.setHeader("Retry-After", String(challenge.retryAfterSeconds));
-      return res.status(429).json({ ok: false, error: challenge.error });
-    }
-
-    const emailRes = await sendServerEmailRelay({
-      toEmail: authorized.email,
-      toName: authorized.name,
-      subject: "Zambia CDF Tracker — Constituency Admin Login Code",
-      purpose: "Constituency Admin Login",
-      otp: challenge.code,
-      message: `Your one-time login verification code for ${authorized.constituency} CDF Tracker is: ${challenge.code}\n\nThis code expires in 10 minutes. Never share this code with anyone.`,
-    });
-
-    if (!emailRes.ok) {
-      otpManager.invalidate(authorized.email, "constituency-admin-login");
-      return res.status(503).json({
-        ok: false,
-        error:
-          "Email delivery is currently unavailable. Configure SMTP or Resend secrets on the server to receive one-time login codes.",
-      });
-    }
-
+  // Read-only Render directory — strictly National Administrator ONLY (never exposes passwords/hashes)
+  app.get("/api/auth/admin/directory", requireNationalAdminOnly, (_req, res) => {
+    const accounts = loadRenderAdminAccounts().map(toPublicRenderDirectoryEntry);
     return res.json({
       ok: true,
-      expiresInSeconds: challenge.expiresInSeconds,
-      message: `Verification code sent to ${maskEmail(authorized.email)}. Check your inbox or spam folder.`,
+      source: "render",
+      readOnly: true,
+      accounts,
     });
   });
 
-  app.post("/api/auth/admin/otp/verify", authRateLimit, (req, res) => {
-    const email = String(req.body?.email || "").trim().toLowerCase();
-    const constituency = String(req.body?.constituency || "").trim().slice(0, 120);
-    const code = String(req.body?.code || "").trim();
-    if (!email || !constituency || !code) {
-      return res.status(400).json({ ok: false, error: "Email, constituency, and 6-digit code are required." });
-    }
-
-    const vault = authVault.read();
-    const authorized = findAuthorizedConstituencyOtpAccount(vault, email, constituency);
-    if (!authorized) {
-      otpManager.invalidate(email, "constituency-admin-login");
-      return res.status(403).json({
-        ok: false,
-        error: "This email address is not authorized for the selected constituency.",
-      });
-    }
-
-    const verified = otpManager.verify(email, "constituency-admin-login", code);
-    if (verified.ok === false) {
-      return res.status(401).json({ ok: false, error: verified.error, locked: verified.locked });
-    }
-
-    const verifiedConst = String(verified.metadata?.constituency || authorized.constituency);
-    if (
-      normalizeConstituencyKeyServer(verifiedConst) !==
-      normalizeConstituencyKeyServer(authorized.constituency)
-    ) {
-      return res.status(403).json({
-        ok: false,
-        error: "Verification code does not match your assigned constituency.",
-      });
-    }
-
-    const user = {
-      username: authorized.username,
-      email: authorized.email,
-      role: "Constituency Admin" as const,
-      name: authorized.name,
-      constituency: authorized.constituency,
-    };
-    const { token, payload } = tokenManager.issue({
-      sub: user.username,
-      email: user.email,
-      role: user.role,
-      name: user.name,
-      constituency: user.constituency,
-      tokenVersion: authorized.tokenVersion,
-    });
-    return res.json({ ok: true, token, expiresAt: payload.exp * 1000, user });
-  });
-
-  app.post("/api/auth/citizen/lookup", authRateLimit, (req, res) => {
-    const email = String(req.body?.email || "").trim().toLowerCase();
-    if (!isValidRelayEmail(email)) {
-      return res.status(400).json({ ok: false, error: "Please enter a valid email address." });
-    }
-    const vault = authVault.read();
-    const citizen = vault.citizenAccounts[email];
-    if (!citizen) {
-      return res.json({ ok: true, exists: false });
-    }
-    return res.json({
-      ok: true,
-      exists: true,
-      name: citizen.name,
-      loginMethod: citizen.premium ? "password" : "otp",
-    });
-  });
-
+  // ── CITIZEN REGISTRATION OTP & PREMIUM VERIFICATION (ACCOUNTS STORED IN FIREBASE) ──
+  // Citizens register and sign in permanently via Firebase Auth + Cloud Firestore so
+  // credentials survive Render restarts forever.
   app.post("/api/auth/citizen/register/request-otp", otpRequestRateLimit, async (req, res) => {
     const email = String(req.body?.email || "").trim().toLowerCase();
     const name = String(req.body?.name || "").trim().slice(0, 80);
@@ -1373,14 +941,6 @@ async function startServer() {
       return res.status(400).json({
         ok: false,
         error: "Name, valid email, and a password of at least 8 characters are required.",
-      });
-    }
-
-    const vault = authVault.read();
-    if (vault.citizenAccounts[email]) {
-      return res.status(409).json({
-        ok: false,
-        error: 'An account with this email already exists. Use "Already registered? Log in" instead.',
       });
     }
 
@@ -1405,8 +965,7 @@ async function startServer() {
     if (!emailRes.ok) {
       return res.status(503).json({
         ok: false,
-        error:
-          "Email delivery is currently unavailable. Configure SMTP or Resend secrets in Settings > Secrets so verification codes can be delivered securely.",
+        error: "Email delivery is currently unavailable. Please try again shortly.",
       });
     }
 
@@ -1422,21 +981,11 @@ async function startServer() {
     try {
       const email = String(req.body?.email || "").trim().toLowerCase();
       const name = String(req.body?.name || "").trim().slice(0, 80);
-      const rawUsername = String(req.body?.username || email.split("@")[0] || "").trim().toLowerCase();
-      const password = String(req.body?.password || "");
       const code = String(req.body?.code || "").trim();
-      const wallet = String(req.body?.wallet || "").trim().slice(0, 64);
-      const plan: "monthly" | "yearly" = req.body?.plan === "yearly" ? "yearly" : "monthly";
       const receipt = req.body?.receipt;
-      const watchlistConstituencies = Array.isArray(req.body?.watchlistConstituencies)
-        ? req.body.watchlistConstituencies.slice(0, 200).map((x: any) => String(x).slice(0, 120))
-        : [];
-      const watchlistProjectIds = Array.isArray(req.body?.watchlistProjectIds)
-        ? req.body.watchlistProjectIds.slice(0, 500).map((x: any) => String(x).slice(0, 80))
-        : [];
 
-      if (!name || !isValidRelayEmail(email) || password.length < 8 || !code) {
-        return res.status(400).json({ ok: false, error: "All required registration fields must be provided." });
+      if (!name || !isValidRelayEmail(email) || !code) {
+        return res.status(400).json({ ok: false, error: "All required verification fields must be provided." });
       }
 
       const verified = otpManager.verify(email, "citizen-register", code);
@@ -1444,13 +993,8 @@ async function startServer() {
         return res.status(401).json({ ok: false, error: verified.error, locked: verified.locked });
       }
 
-      const vault = authVault.read();
-      if (vault.citizenAccounts[email]) {
-        return res.status(409).json({ ok: false, error: "An account with this email already exists." });
-      }
-
       let premiumGranted = false;
-      let paymentMeta: Record<string, any> = {};
+      let paymentMeta: Record<string, string> = {};
       if (receipt && typeof receipt === "object") {
         const validPlanAmount =
           Number(receipt.amount) === resolveServerPlanAmountZmw("monthly") ||
@@ -1470,225 +1014,35 @@ async function startServer() {
         if (isHmacValid) {
           premiumGranted = true;
           paymentMeta = {
-            paymentProvider: String(receipt.provider || ""),
-            paymentReferenceEnc: authVault.encryptSensitiveField(String(receipt.reference || "")),
-            paymentChannel: String(receipt.channel || ""),
+            paymentProvider: String(receipt.provider || "").slice(0, 64),
+            paymentChannel: String(receipt.channel || "").slice(0, 64),
             paymentMode: receipt.mode === "live" ? "live" : "sandbox",
-            paymentVerifiedAt: String(receipt.verifiedAt || ""),
-            paymentSignatureEnc: authVault.encryptSensitiveField(String(receipt.receiptSignature || "")),
+            paymentVerifiedAt: String(receipt.verifiedAt || "").slice(0, 64),
           };
         }
       }
 
-      const passwordHash = await hashPasswordScrypt(password);
-      const record = {
-        email,
-        name,
-        username: rawUsername || email.split("@")[0],
-        passwordHash,
-        walletEnc: authVault.encryptSensitiveField(wallet || String(receipt?.walletOrPhone || "")),
-        plan,
-        amount: plan === "monthly" ? 50 : 500,
-        verified: true,
-        premium: premiumGranted,
-        createdAt: new Date().toISOString(),
-        watchlistConstituencies,
-        watchlistProjectIds,
-        ...paymentMeta,
-      };
-      vault.citizenAccounts[email] = record;
-      authVault.write(vault);
-
-      const { token, payload } = tokenManager.issue({
-        sub: record.email,
-        email: record.email,
-        role: "Citizen",
-        name: record.name,
-        premium: record.premium,
-      });
-
-      return res.status(201).json({
-        ok: true,
-        token,
-        expiresAt: payload.exp * 1000,
-        premiumGranted,
-        account: authVault.toPublicCitizen(record),
-      });
-    } catch (err) {
-      console.error("[Auth] Citizen registration error:", err instanceof Error ? err.message : err);
-      return res.status(500).json({ ok: false, error: "Could not complete registration." });
-    }
-  });
-
-  app.post("/api/auth/citizen/login", authRateLimit, async (req, res) => {
-    try {
-      const email = String(req.body?.email || "").trim().toLowerCase();
-      const username = String(req.body?.username || "").trim().toLowerCase();
-      const password = String(req.body?.password || "");
-      if (!email || !password) {
-        return res.status(400).json({ ok: false, error: "Email and password are required." });
-      }
-
-      const lockoutKey = `citizen:${email}`;
-      const lockState = loginLockout.checkLocked(lockoutKey);
-      if (lockState.locked) {
-        res.setHeader("Retry-After", String(lockState.retryAfterSeconds));
-        return res.status(429).json({
-          ok: false,
-          error: `Account temporarily locked for ${Math.ceil(lockState.retryAfterSeconds / 60)} minute(s).`,
-        });
-      }
-
-      const vault = authVault.read();
-      const record = vault.citizenAccounts[email];
-      const usernameOk = !username || record?.username.toLowerCase() === username;
-      const passwordOk = record ? await verifyPasswordScrypt(password, record.passwordHash) : false;
-
-      if (!record || !usernameOk || !passwordOk) {
-        const fail = loginLockout.recordFailure(lockoutKey);
-        return res.status(401).json({
-          ok: false,
-          error: fail.locked
-            ? "Account temporarily locked for 15 minutes after repeated failed attempts."
-            : "Incorrect username or password.",
-        });
-      }
-
-      loginLockout.reset(lockoutKey);
-      const { token, payload } = tokenManager.issue({
-        sub: record.email,
-        email: record.email,
-        role: "Citizen",
-        name: record.name,
-        premium: record.premium,
-      });
-
       return res.json({
         ok: true,
-        token,
-        expiresAt: payload.exp * 1000,
-        account: authVault.toPublicCitizen(record),
+        emailVerified: true,
+        premiumGranted,
+        paymentMeta,
       });
-    } catch {
-      return res.status(500).json({ ok: false, error: "Authentication service error." });
+    } catch (err) {
+      console.error("[Auth] Citizen registration verify error:", err instanceof Error ? err.message : err);
+      return res.status(500).json({ ok: false, error: "Could not verify registration code." });
     }
   });
 
-  app.post("/api/auth/citizen/otp/request", otpRequestRateLimit, async (req, res) => {
-    const email = String(req.body?.email || "").trim().toLowerCase();
-    if (!isValidRelayEmail(email)) {
-      return res.status(400).json({ ok: false, error: "Please enter a valid email address." });
-    }
-    const vault = authVault.read();
-    const record = vault.citizenAccounts[email];
-    if (!record) {
-      return res.status(404).json({ ok: false, error: "No registered account found for that email." });
-    }
-
-    const challenge = otpManager.issue(email, "citizen-login", {
-      cooldownMs: 30_000,
-      ttlMs: 10 * 60_000,
-    });
-    if (challenge.ok === false) {
-      res.setHeader("Retry-After", String(challenge.retryAfterSeconds));
-      return res.status(429).json({ ok: false, error: challenge.error });
-    }
-
-    const emailRes = await sendServerEmailRelay({
-      toEmail: record.email,
-      toName: record.name,
-      subject: "Zambia CDF Tracker — Citizen Login Code",
-      purpose: "Citizen Login",
-      otp: challenge.code,
-      message: `Hello ${record.name},\n\nYour one-time login code is: ${challenge.code}\n\nThis code expires in 10 minutes. Do not share it.`,
-    });
-
-    if (!emailRes.ok) {
-      return res.status(503).json({
+  app.post("/api/auth/citizen/upgrade-premium", authRateLimit, async (req, res) => {
+    const bearer = extractBearerToken(req);
+    const firebaseUser = await verifyFirebaseIdToken(bearer, firebaseProjectId);
+    if (!firebaseUser) {
+      return res.status(401).json({
         ok: false,
-        error: "Email delivery is unavailable right now. Please try again later or ask the administrator to configure SMTP/Resend secrets.",
+        code: "SESSION_EXPIRED",
+        error: "Please sign in to your citizen account first.",
       });
-    }
-
-    return res.json({
-      ok: true,
-      provider: emailRes.provider,
-      expiresInSeconds: challenge.expiresInSeconds,
-      message: `A login verification code was sent to ${maskEmail(record.email)}.`,
-    });
-  });
-
-  app.post("/api/auth/citizen/otp/verify", authRateLimit, (req, res) => {
-    const email = String(req.body?.email || "").trim().toLowerCase();
-    const code = String(req.body?.code || "").trim();
-    const verified = otpManager.verify(email, "citizen-login", code);
-    if (verified.ok === false) {
-      return res.status(401).json({ ok: false, error: verified.error, locked: verified.locked });
-    }
-    const vault = authVault.read();
-    const record = vault.citizenAccounts[email];
-    if (!record) {
-      return res.status(404).json({ ok: false, error: "Citizen account not found." });
-    }
-    const { token, payload } = tokenManager.issue({
-      sub: record.email,
-      email: record.email,
-      role: "Citizen",
-      name: record.name,
-      premium: record.premium,
-    });
-    return res.json({
-      ok: true,
-      token,
-      expiresAt: payload.exp * 1000,
-      account: authVault.toPublicCitizen(record),
-    });
-  });
-
-  app.get("/api/auth/citizen/profile", requireAnyAuth, (req, res) => {
-    const session = (req as any).authSession as SessionPayload;
-    if (session.role !== "Citizen") {
-      return res.status(403).json({ ok: false, error: "Citizen session required." });
-    }
-    const vault = authVault.read();
-    const record = vault.citizenAccounts[session.sub.toLowerCase()];
-    if (!record) {
-      return res.status(404).json({ ok: false, error: "Citizen account not found." });
-    }
-    return res.json({ ok: true, account: authVault.toPublicCitizen(record) });
-  });
-
-  app.put("/api/auth/citizen/watchlist", requireAnyAuth, (req, res) => {
-    const session = (req as any).authSession as SessionPayload;
-    if (session.role !== "Citizen") {
-      return res.status(403).json({ ok: false, error: "Citizen session required." });
-    }
-    const vault = authVault.read();
-    const record = vault.citizenAccounts[session.sub.toLowerCase()];
-    if (!record) {
-      return res.status(404).json({ ok: false, error: "Citizen account not found." });
-    }
-    const constituencies = Array.isArray(req.body?.watchlistConstituencies)
-      ? req.body.watchlistConstituencies.slice(0, 200).map((x: any) => String(x).slice(0, 120))
-      : record.watchlistConstituencies;
-    const projectIds = Array.isArray(req.body?.watchlistProjectIds)
-      ? req.body.watchlistProjectIds.slice(0, 500).map((x: any) => String(x).slice(0, 80))
-      : record.watchlistProjectIds;
-    record.watchlistConstituencies = Array.from(new Set(constituencies));
-    record.watchlistProjectIds = Array.from(new Set(projectIds));
-    authVault.write(vault);
-    return res.json({ ok: true, account: authVault.toPublicCitizen(record) });
-  });
-
-  app.post("/api/auth/citizen/upgrade-premium", requireAnyAuth, (req, res) => {
-    const session = (req as any).authSession as SessionPayload;
-    if (session.role !== "Citizen") {
-      return res.status(403).json({ ok: false, error: "Citizen session required." });
-    }
-    const vault = authVault.read();
-    const record = vault.citizenAccounts[session.sub.toLowerCase()];
-    if (!record) {
-      return res.status(404).json({ ok: false, error: "Citizen account not found." });
     }
 
     const accessCode = String(req.body?.accessCode || "").trim();
@@ -1696,6 +1050,7 @@ async function startServer() {
     const configuredAccessCode = (process.env.PREMIUM_ACCESS_CODE || "").trim();
 
     let authorized = false;
+    let paymentMeta: Record<string, string> = {};
     if (configuredAccessCode && accessCode && verifySecretConstantTime(accessCode, configuredAccessCode)) {
       authorized = true;
     } else if (receipt && typeof receipt === "object") {
@@ -1715,15 +1070,12 @@ async function startServer() {
           String(receipt.receiptSignature || "")
         );
       if (authorized) {
-        record.paymentProvider = String(receipt.provider || "");
-        record.paymentReferenceEnc = authVault.encryptSensitiveField(String(receipt.reference || ""));
-        record.paymentChannel = String(receipt.channel || "");
-        record.paymentMode = receipt.mode === "live" ? "live" : "sandbox";
-        record.paymentVerifiedAt = String(receipt.verifiedAt || "");
-        record.paymentSignatureEnc = authVault.encryptSensitiveField(String(receipt.receiptSignature || ""));
-        if (receipt.walletOrPhone) {
-          record.walletEnc = authVault.encryptSensitiveField(String(receipt.walletOrPhone));
-        }
+        paymentMeta = {
+          paymentProvider: String(receipt.provider || "").slice(0, 64),
+          paymentChannel: String(receipt.channel || "").slice(0, 64),
+          paymentMode: receipt.mode === "live" ? "live" : "sandbox",
+          paymentVerifiedAt: String(receipt.verifiedAt || "").slice(0, 64),
+        };
       }
     }
 
@@ -1734,28 +1086,31 @@ async function startServer() {
       });
     }
 
-    record.premium = true;
-    authVault.write(vault);
-    const { token, payload } = tokenManager.issue({
-      sub: record.email,
-      email: record.email,
-      role: "Citizen",
-      name: record.name,
-      premium: true,
-    });
     return res.json({
       ok: true,
-      token,
-      expiresAt: payload.exp * 1000,
-      account: authVault.toPublicCitizen(record),
+      uid: firebaseUser.uid,
+      premium: true,
+      paymentMeta,
     });
   });
 
   app.get("/api/auth/me", (req, res) => {
     const token = extractBearerToken(req);
     const session = tokenManager.verify(token);
-    if (!session || !isSessionStillActive(session)) {
-      return res.status(401).json({ ok: false, error: "Not authenticated." });
+    if (!session) {
+      return res.status(401).json({
+        ok: false,
+        code: "SESSION_EXPIRED",
+        error: "Your sign-in session expired. Please sign in again.",
+      });
+    }
+    const status = isSessionStillActive(session);
+    if (!status.active) {
+      return res.status(401).json({
+        ok: false,
+        code: "code" in status ? status.code : "UNAUTHORIZED",
+        error: "error" in status ? status.error : "Your sign-in session is no longer active. Please sign in again.",
+      });
     }
     return res.json({ ok: true, session });
   });

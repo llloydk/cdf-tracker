@@ -5,12 +5,20 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import {
+  ActivationTokenManager,
+  AdminLoginChallengeManager,
+  computeRenderCredentialFingerprint,
   decryptAesGcm,
+  diagnoseConstituencyOtpAccount,
   encryptAesGcm,
   EncryptedAuthVault,
+  evaluateAdminSessionStatus,
+  evaluateRenderAdminSession,
   findAuthorizedConstituencyOtpAccount,
+  findRenderAdminByCredentials,
   getEffectiveEnvAllowlist,
   hashPasswordScrypt,
+  loadRenderAdminAccounts,
   LoginLockoutTracker,
   maskEmail,
   maskWalletOrPhone,
@@ -20,6 +28,7 @@ import {
   sanitizeAllowlistToken,
   serializeAllowlistForRender,
   SessionTokenManager,
+  toPublicRenderDirectoryEntry,
   verifyPasswordScrypt,
   verifySecretConstantTime,
 } from '../server/security';
@@ -294,5 +303,467 @@ describe('server security cryptography & vault', () => {
     assert.ok(serialized.includes('Matero:lead@matero.gov.zm'));
     assert.equal(serialized.includes('old@example.com'), false);
     assert.equal(serialized.includes('munali@example.com'), false);
+  });
+
+  it('diagnoses constituency OTP and first-time activation statuses accurately', async () => {
+    const pwHash = await hashPasswordScrypt('OfficerPass#2026');
+    const baseEnv = 'Matero:lead@matero.gov.zm,Kanyama:old@kanyama.gov.zm,Mandevu:mandevu@council.gov.zm';
+    const vaultData = {
+      version: 1,
+      updatedAt: new Date().toISOString(),
+      citizenAccounts: {},
+      adminAccounts: [
+        {
+          username: 'kabwata.admin',
+          displayUsername: 'kabwata.admin',
+          name: 'Kabwata Officer',
+          role: 'Constituency Admin' as const,
+          constituency: 'Kabwata',
+          email: 'officer@kabwata.gov.zm',
+          otpEnabled: true,
+          disabled: false,
+          tokenVersion: 1,
+          passwordHash: pwHash,
+          createdAt: new Date().toISOString(),
+        },
+        {
+          username: 'munali.admin',
+          displayUsername: 'munali.admin',
+          name: 'Munali Officer',
+          role: 'Constituency Admin' as const,
+          constituency: 'Munali',
+          email: 'officer@munali.gov.zm',
+          otpEnabled: false,
+          disabled: false,
+          tokenVersion: 1,
+          passwordHash: pwHash,
+          createdAt: new Date().toISOString(),
+        },
+        {
+          username: 'chawama.admin',
+          displayUsername: 'chawama.admin',
+          name: 'Chawama Officer',
+          role: 'Constituency Admin' as const,
+          constituency: 'Chawama',
+          email: 'old@chawama.gov.zm',
+          otpEnabled: true,
+          disabled: true,
+          tokenVersion: 2,
+          passwordHash: pwHash,
+          createdAt: new Date().toISOString(),
+        },
+      ],
+      envAllowlistOverrides: {
+        kanyama: {
+          constituency: 'Kanyama',
+          email: 'old@kanyama.gov.zm',
+          otpEnabled: true,
+          disabled: true,
+          tokenVersion: 2,
+          updatedAt: new Date().toISOString(),
+        },
+        mandevu: {
+          constituency: 'Mandevu',
+          email: 'mandevu@council.gov.zm',
+          otpEnabled: false,
+          disabled: false,
+          tokenVersion: 2,
+          updatedAt: new Date().toISOString(),
+        },
+      },
+    };
+
+    const okVault = diagnoseConstituencyOtpAccount(vaultData, 'officer@kabwata.gov.zm', 'Kabwata', baseEnv);
+    assert.equal(okVault.status, 'authorized');
+    const okEnv = diagnoseConstituencyOtpAccount(vaultData, 'lead@matero.gov.zm', 'Matero', baseEnv);
+    assert.equal(okEnv.status, 'authorized');
+
+    assert.equal(diagnoseConstituencyOtpAccount(vaultData, 'old@chawama.gov.zm', 'Chawama', baseEnv).status, 'disabled');
+    assert.equal(diagnoseConstituencyOtpAccount(vaultData, 'old@kanyama.gov.zm', 'Kanyama', baseEnv).status, 'disabled');
+
+    assert.equal(diagnoseConstituencyOtpAccount(vaultData, 'officer@munali.gov.zm', 'Munali', baseEnv).status, 'otp_disabled');
+    assert.equal(diagnoseConstituencyOtpAccount(vaultData, 'mandevu@council.gov.zm', 'Mandevu', baseEnv).status, 'otp_disabled');
+
+    assert.equal(diagnoseConstituencyOtpAccount(vaultData, 'stranger@gmail.com', 'Kabwata', baseEnv).status, 'not_authorized');
+    assert.equal(diagnoseConstituencyOtpAccount(vaultData, 'officer@kabwata.gov.zm', 'Munali', baseEnv).status, 'not_authorized');
+  });
+
+  it('evaluates live admin session revocation codes for vault and env accounts', async () => {
+    const pwHash = await hashPasswordScrypt('OfficerPass#2026');
+    const baseEnv = 'Matero:lead@matero.gov.zm,Kanyama:kanyama@gov.zm,Lusaka Central:central@gov.zm';
+    const tokenMgr = new SessionTokenManager('test-session-secret-key-at-least-32-chars');
+    const vaultData = {
+      version: 1,
+      updatedAt: new Date().toISOString(),
+      citizenAccounts: {},
+      adminAccounts: [
+        {
+          username: 'kabwata.admin',
+          displayUsername: 'kabwata.admin',
+          name: 'Kabwata Officer',
+          role: 'Constituency Admin' as const,
+          constituency: 'Kabwata',
+          email: 'officer@kabwata.gov.zm',
+          otpEnabled: true,
+          disabled: false,
+          tokenVersion: 2,
+          passwordHash: pwHash,
+          createdAt: new Date().toISOString(),
+        },
+        {
+          username: 'chawama.admin',
+          displayUsername: 'chawama.admin',
+          name: 'Chawama Officer',
+          role: 'Constituency Admin' as const,
+          constituency: 'Chawama',
+          email: 'chawama@gov.zm',
+          otpEnabled: true,
+          disabled: true,
+          tokenVersion: 1,
+          passwordHash: pwHash,
+          createdAt: new Date().toISOString(),
+        },
+      ],
+      envAllowlistOverrides: {
+        kanyama: {
+          constituency: 'Kanyama',
+          email: 'kanyama@gov.zm',
+          otpEnabled: false,
+          disabled: true,
+          removed: true,
+          tokenVersion: 3,
+          updatedAt: new Date().toISOString(),
+        },
+        'lusaka central': {
+          constituency: 'Lusaka Central',
+          email: 'central@gov.zm',
+          otpEnabled: true,
+          disabled: false,
+          tokenVersion: 2,
+          updatedAt: new Date().toISOString(),
+        },
+      },
+    };
+
+    const envConfig = { envPasscode: '', envUsername: 'admin', envAllowlistRaw: baseEnv };
+
+    // Valid vault session
+    const validVault = tokenMgr.issue({
+      sub: 'kabwata.admin',
+      role: 'Constituency Admin',
+      name: 'Kabwata Officer',
+      constituency: 'Kabwata',
+      tokenVersion: 2,
+    }).payload;
+    assert.deepEqual(evaluateAdminSessionStatus(validVault, vaultData, envConfig), { active: true });
+
+    // Vault password/version changed
+    const staleVaultVer = tokenMgr.issue({
+      sub: 'kabwata.admin',
+      role: 'Constituency Admin',
+      name: 'Kabwata Officer',
+      constituency: 'Kabwata',
+      tokenVersion: 1,
+    }).payload;
+    const staleVaultRes = evaluateAdminSessionStatus(staleVaultVer, vaultData, envConfig);
+    assert.equal(staleVaultRes.active, false);
+    if (!staleVaultRes.active) assert.equal(staleVaultRes.code, 'CREDENTIALS_CHANGED');
+
+    // Vault constituency reassigned
+    const movedConst = tokenMgr.issue({
+      sub: 'kabwata.admin',
+      role: 'Constituency Admin',
+      name: 'Kabwata Officer',
+      constituency: 'Munali',
+      tokenVersion: 2,
+    }).payload;
+    const movedRes = evaluateAdminSessionStatus(movedConst, vaultData, envConfig);
+    assert.equal(movedRes.active, false);
+    if (!movedRes.active) assert.equal(movedRes.code, 'CREDENTIALS_CHANGED');
+
+    // Vault account disabled
+    const disabledVault = tokenMgr.issue({
+      sub: 'chawama.admin',
+      role: 'Constituency Admin',
+      name: 'Chawama Officer',
+      constituency: 'Chawama',
+      tokenVersion: 1,
+    }).payload;
+    const disabledRes = evaluateAdminSessionStatus(disabledVault, vaultData, envConfig);
+    assert.equal(disabledRes.active, false);
+    if (!disabledRes.active) assert.equal(disabledRes.code, 'ACCOUNT_DISABLED');
+
+    // Deleted vault account
+    const deletedVault = tokenMgr.issue({
+      sub: 'ghost.admin',
+      role: 'Officer',
+      name: 'Ghost Officer',
+      tokenVersion: 1,
+    }).payload;
+    const deletedRes = evaluateAdminSessionStatus(deletedVault, vaultData, envConfig);
+    assert.equal(deletedRes.active, false);
+    if (!deletedRes.active) assert.equal(deletedRes.code, 'ACCOUNT_REMOVED');
+
+    // Valid env session
+    const validEnv = tokenMgr.issue({
+      sub: 'lead@matero.gov.zm',
+      role: 'Constituency Admin',
+      name: 'Matero Local Admin',
+      email: 'lead@matero.gov.zm',
+      constituency: 'Matero',
+      tokenVersion: 1,
+    }).payload;
+    assert.deepEqual(evaluateAdminSessionStatus(validEnv, vaultData, envConfig), { active: true });
+
+    // Removed env session via override
+    const removedEnv = tokenMgr.issue({
+      sub: 'kanyama@gov.zm',
+      role: 'Constituency Admin',
+      name: 'Kanyama Local Admin',
+      email: 'kanyama@gov.zm',
+      constituency: 'Kanyama',
+      tokenVersion: 1,
+    }).payload;
+    const removedEnvRes = evaluateAdminSessionStatus(removedEnv, vaultData, envConfig);
+    assert.equal(removedEnvRes.active, false);
+    if (!removedEnvRes.active) assert.equal(removedEnvRes.code, 'ACCOUNT_REMOVED');
+
+    // Env session version mismatch
+    const changedEnv = tokenMgr.issue({
+      sub: 'central@gov.zm',
+      role: 'Constituency Admin',
+      name: 'Lusaka Central Local Admin',
+      email: 'central@gov.zm',
+      constituency: 'Lusaka Central',
+      tokenVersion: 1,
+    }).payload;
+    const changedEnvRes = evaluateAdminSessionStatus(changedEnv, vaultData, envConfig);
+    assert.equal(changedEnvRes.active, false);
+    if (!changedEnvRes.active) assert.equal(changedEnvRes.code, 'CREDENTIALS_CHANGED');
+  });
+
+  it('issues single-use activation tokens that stay retryable until consumed and reject tampering or wrong typ', () => {
+    const actMgr = new ActivationTokenManager('test-activation-secret-key-at-least-32-chars');
+    const { token, expiresInSeconds } = actMgr.issue(
+      {
+        email: 'Officer@Kabwata.Gov.ZM',
+        constituency: 'Kabwata',
+        source: 'env',
+        name: 'Kabwata Local Admin',
+      },
+      60
+    );
+    assert.equal(expiresInSeconds, 60);
+
+    // Retryable verify before markConsumed (so form validation typos don't burn the token)
+    const v1 = actMgr.verify(token);
+    const v2 = actMgr.verify(token);
+    assert.ok(v1);
+    assert.ok(v2);
+    assert.equal(v1?.email, 'officer@kabwata.gov.zm');
+    assert.equal(v1?.constituency, 'Kabwata');
+
+    // Tampered token rejected
+    const [h, p, s] = token.split('.');
+    const forgedPayload = Buffer.from(JSON.stringify({ ...v1, email: 'attacker@evil.com' })).toString('base64url');
+    assert.equal(actMgr.verify(`${h}.${forgedPayload}.${s}`), null);
+
+    // Wrong header typ/session token rejected
+    const sessionMgr = new SessionTokenManager('test-activation-secret-key-at-least-32-chars');
+    const sessionTok = sessionMgr.issue({ sub: 'admin', role: 'Admin', name: 'Admin' }, 60).token;
+    assert.equal(actMgr.verify(sessionTok), null);
+
+    // Mark consumed then reject replay
+    if (v1) actMgr.markConsumed(v1);
+    assert.equal(actMgr.verify(token), null);
+    assert.equal(actMgr.consume(token), null);
+
+    // Expired token rejected immediately
+    const expired = actMgr.issue(
+      { email: 'late@kabwata.gov.zm', constituency: 'Kabwata', source: 'vault' },
+      -1
+    );
+    assert.equal(actMgr.verify(expired.token), null);
+  });
+
+  it('loads Render-only National and Constituency admin accounts and keeps legacy allowlist rows read-only', () => {
+    const accounts = loadRenderAdminAccounts({
+      adminUsername: 'nat.admin',
+      adminPasscode: 'NatPass:2026!',
+      adminEmail: 'National@CDF.gov.zm',
+      adminName: 'Lead National Admin',
+      constituencyAccountsRaw: [
+        'Kabwata:kabwata.lead:lead@kabwata.gov.zm:Pass:With:Colons#1',
+        'Munali:munali.lead:bad-email:MunaliPass#2',
+        'Chawama:chawama.lead:chawama@gov.zm:',
+      ].join('\n'),
+      constituencyAllowlistRaw: 'Kabwata:lead@kabwata.gov.zm,Matero:matero@gov.zm',
+    });
+
+    assert.equal(accounts.length, 5);
+    const nat = accounts.find((a) => a.role === 'Admin');
+    assert.ok(nat);
+    assert.equal(nat?.username, 'nat.admin');
+    assert.equal(nat?.email, 'national@cdf.gov.zm');
+    assert.equal(nat?.password, 'NatPass:2026!');
+    assert.equal(nat?.status, 'ready');
+
+    const kabwata = accounts.find((a) => a.constituencyKey === 'kabwata');
+    assert.ok(kabwata);
+    assert.equal(kabwata?.password, 'Pass:With:Colons#1', 'passwords containing colons must be preserved');
+    assert.equal(kabwata?.status, 'ready');
+
+    const munali = accounts.find((a) => a.constituencyKey === 'munali');
+    assert.equal(munali?.status, 'needs_email');
+
+    const chawama = accounts.find((a) => a.constituencyKey === 'chawama');
+    assert.equal(chawama?.status, 'needs_password');
+
+    const matero = accounts.find((a) => a.constituencyKey === 'matero');
+    assert.equal(matero?.status, 'needs_password');
+
+    // Directory projection must never expose passwords
+    const pub = toPublicRenderDirectoryEntry(kabwata!);
+    assert.equal((pub as any).password, undefined);
+    assert.equal(pub.username, 'kabwata.lead');
+    assert.equal(pub.email, 'lead@kabwata.gov.zm');
+    assert.equal(pub.status, 'ready');
+    assert.equal(pub.source, 'render');
+  });
+
+  it('validates preloaded Render admin credentials by role, constituency, and email or username', () => {
+    const accounts = loadRenderAdminAccounts({
+      adminUsername: 'nat.admin',
+      adminPasscode: 'NatPass#2026',
+      adminEmail: 'national@cdf.gov.zm',
+      constituencyAccountsRaw:
+        'Kabwata:kabwata.lead:lead@kabwata.gov.zm:KabPass#2026,Munali:munali.lead:invalid:MunPass#2026',
+      constituencyAllowlistRaw: 'Matero:matero@gov.zm',
+    });
+
+    // National Admin by username or email
+    assert.equal(findRenderAdminByCredentials(accounts, 'Admin', 'NAT.ADMIN', 'NatPass#2026').ok, true);
+    assert.equal(findRenderAdminByCredentials(accounts, 'Admin', 'national@cdf.gov.zm', 'NatPass#2026').ok, true);
+    assert.equal(findRenderAdminByCredentials(accounts, 'Admin', 'nat.admin', 'WrongPass').ok, false);
+
+    // Constituency Admin requires matching constituency
+    const kabOk = findRenderAdminByCredentials(accounts, 'Constituency Admin', 'lead@kabwata.gov.zm', 'KabPass#2026', 'Kabwata Constituency');
+    assert.equal(kabOk.ok, true);
+    const wrongConst = findRenderAdminByCredentials(accounts, 'Constituency Admin', 'lead@kabwata.gov.zm', 'KabPass#2026', 'Munali');
+    assert.equal(wrongConst.ok, false);
+
+    // Missing email or password return NOT_READY
+    const missingEmail = findRenderAdminByCredentials(accounts, 'Constituency Admin', 'munali.lead', 'MunPass#2026', 'Munali');
+    assert.equal(missingEmail.ok, false);
+    if (!missingEmail.ok) assert.equal(missingEmail.code, 'NOT_READY');
+
+    const missingPw = findRenderAdminByCredentials(accounts, 'Constituency Admin', 'matero@gov.zm', 'Anything', 'Matero');
+    assert.equal(missingPw.ok, false);
+    if (!missingPw.ok) assert.equal(missingPw.code, 'NOT_READY');
+  });
+
+  it('revokes Render admin sessions immediately when removed, disabled, or password/email changes', () => {
+    const tokenMgr = new SessionTokenManager('test-render-session-secret-32-chars-min');
+    const initial = loadRenderAdminAccounts({
+      adminUsername: 'nat.admin',
+      adminPasscode: 'NatPass#1',
+      adminEmail: 'nat@cdf.gov.zm',
+      constituencyAccountsRaw: 'Kabwata:kabwata.lead:lead@kabwata.gov.zm:KabPass#1',
+    });
+    const kab = initial.find((a) => a.constituencyKey === 'kabwata')!;
+    const fp = computeRenderCredentialFingerprint(kab);
+    const session = tokenMgr.issue({
+      sub: kab.username,
+      role: 'Constituency Admin',
+      name: kab.name,
+      email: kab.email,
+      constituency: kab.constituency,
+      credFingerprint: fp,
+    }).payload;
+
+    assert.deepEqual(evaluateRenderAdminSession(session, initial), { active: true });
+
+    // Password changed in Render
+    const changedPw = loadRenderAdminAccounts({
+      adminUsername: 'nat.admin',
+      adminPasscode: 'NatPass#1',
+      adminEmail: 'nat@cdf.gov.zm',
+      constituencyAccountsRaw: 'Kabwata:kabwata.lead:lead@kabwata.gov.zm:KabPass#2',
+    });
+    const resPw = evaluateRenderAdminSession(session, changedPw);
+    assert.equal(resPw.active, false);
+    if (!resPw.active) assert.equal(resPw.code, 'CREDENTIALS_CHANGED');
+
+    // Removed from Render
+    const removed = loadRenderAdminAccounts({
+      adminUsername: 'nat.admin',
+      adminPasscode: 'NatPass#1',
+      adminEmail: 'nat@cdf.gov.zm',
+      constituencyAccountsRaw: '',
+    });
+    const resRemoved = evaluateRenderAdminSession(session, removed);
+    assert.equal(resRemoved.active, false);
+    if (!resRemoved.active) assert.equal(resRemoved.code, 'ACCOUNT_REMOVED');
+
+    // Missing email in Render
+    const missingEmail = loadRenderAdminAccounts({
+      adminUsername: 'nat.admin',
+      adminPasscode: 'NatPass#1',
+      adminEmail: 'nat@cdf.gov.zm',
+      constituencyAccountsRaw: 'Kabwata:kabwata.lead:not-an-email:KabPass#1',
+    });
+    const resDisabled = evaluateRenderAdminSession(session, missingEmail);
+    assert.equal(resDisabled.active, false);
+    if (!resDisabled.active) assert.equal(resDisabled.code, 'ACCOUNT_DISABLED');
+  });
+
+  it('issues retryable single-use AdminLoginChallengeManager MFA tokens and rejects tampering or wrong typ', () => {
+    const mfa = new AdminLoginChallengeManager('test-mfa-secret-key-at-least-32-chars');
+    const { token, expiresInSeconds } = mfa.issue(
+      {
+        role: 'Constituency Admin',
+        username: 'kabwata.lead',
+        name: 'Kabwata Admin',
+        email: 'Lead@Kabwata.Gov.ZM',
+        constituency: 'Kabwata',
+        credFingerprint: 'fp_123456',
+      },
+      60
+    );
+    assert.equal(expiresInSeconds, 60);
+
+    const v1 = mfa.verify(token);
+    const v2 = mfa.verify(token);
+    assert.ok(v1);
+    assert.ok(v2);
+    assert.equal(v1?.email, 'lead@kabwata.gov.zm');
+    assert.equal(v1?.purpose, 'admin-2fa');
+
+    // Tampered payload rejected
+    const [h, , s] = token.split('.');
+    const forged = Buffer.from(JSON.stringify({ ...v1, role: 'Admin' })).toString('base64url');
+    assert.equal(mfa.verify(`${h}.${forged}.${s}`), null);
+
+    // Session token rejected
+    const sess = new SessionTokenManager('test-mfa-secret-key-at-least-32-chars');
+    const sessTok = sess.issue({ sub: 'nat', role: 'Admin', name: 'Nat' }, 60).token;
+    assert.equal(mfa.verify(sessTok), null);
+
+    // Consumed token rejected
+    mfa.markConsumed(v1!);
+    assert.equal(mfa.verify(token), null);
+
+    // Expired token rejected
+    const expTok = mfa.issue(
+      {
+        role: 'Admin',
+        username: 'nat.admin',
+        name: 'Nat',
+        email: 'nat@cdf.gov.zm',
+        credFingerprint: 'fp_nat',
+      },
+      -1
+    ).token;
+    assert.equal(mfa.verify(expTok), null);
   });
 });

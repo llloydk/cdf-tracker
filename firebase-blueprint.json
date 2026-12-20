@@ -486,23 +486,40 @@
     },
     "Citizen": {
       "title": "Citizen",
-      "description": "Registered citizen subscriber account",
+      "description": "Registered citizen subscriber profile stored in Cloud Firestore (credentials handled by Firebase Authentication; no password hashes stored)",
       "type": "object",
       "properties": {
-        "email": { "type": "string" },
-        "name": { "type": "string" },
-        "username": { "type": "string" },
-        "passwordHash": { "type": "string" },
-        "wallet": { "type": "string" },
-        "plan": { "type": "string" },
+        "uid": { "type": "string", "maxLength": 128 },
+        "email": { "type": "string", "maxLength": 200 },
+        "name": { "type": "string", "maxLength": 80 },
+        "username": { "type": "string", "maxLength": 40, "pattern": "^[a-z0-9._-]{3,40}$" },
+        "walletMasked": { "type": "string", "maxLength": 64 },
+        "plan": { "type": "string", "enum": ["monthly", "yearly"] },
         "amount": { "type": "number" },
         "verified": { "type": "boolean" },
         "premium": { "type": "boolean" },
-        "createdAt": { "type": "string" },
+        "createdAt": { "type": "string", "maxLength": 64 },
+        "updatedAt": { "type": "string", "maxLength": 64 },
+        "paymentProvider": { "type": "string", "maxLength": 64 },
+        "paymentChannel": { "type": "string", "maxLength": 64 },
+        "paymentMode": { "type": "string", "enum": ["live", "sandbox"] },
+        "paymentVerifiedAt": { "type": "string", "maxLength": 64 },
         "watchlistConstituencies": { "type": "array" },
         "watchlistProjectIds": { "type": "array" }
       },
-      "required": ["email", "name", "username", "passwordHash", "verified", "premium"]
+      "required": ["uid", "email", "name", "username", "plan", "amount", "verified", "premium", "createdAt"]
+    },
+    "CitizenUsername": {
+      "title": "CitizenUsername",
+      "description": "Exact-match username lookup document for citizen username plus password sign-in (listing disabled)",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128 },
+        "email": { "type": "string", "maxLength": 200 },
+        "username": { "type": "string", "maxLength": 40, "pattern": "^[a-z0-9._-]{3,40}$" },
+        "createdAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["uid", "email", "username", "createdAt"]
     },
     "WardMeeting": {
       "title": "WardMeeting",
@@ -605,7 +622,11 @@
     },
     "citizens": {
       "schema": "Citizen",
-      "description": "Collection of registered citizen portal accounts"
+      "description": "Collection of owner-only registered citizen portal profiles"
+    },
+    "citizen_usernames": {
+      "schema": "CitizenUsername",
+      "description": "Exact-match username to email lookup records for citizen sign-in (list disabled)"
     },
     "ward_meetings": {
       "schema": "WardMeeting",

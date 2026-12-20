@@ -14,6 +14,7 @@ export interface SessionPayload {
   constituency?: string;
   premium?: boolean;
   tokenVersion?: number;
+  credFingerprint?: string;
   jti: string;
   iat: number;
   exp: number;
@@ -32,6 +33,7 @@ export interface StoredAdminAccount {
   passwordHash: string; // scrypt$N$r$p$salt$hash
   createdAt: string;
   updatedAt?: string;
+  activatedAt?: string;
 }
 
 export function normalizeConstituencyKeyServer(value: string): string {
@@ -67,6 +69,290 @@ export function parseEnvConstituencyAllowlist(raw = process.env.CONSTITUENCY_ADM
     entries.push({ constituency, constituencyKey, email });
   }
   return entries;
+}
+
+export type RenderAdminStatus = "ready" | "needs_email" | "needs_password";
+
+export interface RenderAdminRecord {
+  id: string;
+  role: "Admin" | "Constituency Admin";
+  name: string;
+  username: string;
+  displayUsername: string;
+  constituency?: string;
+  constituencyKey?: string;
+  email: string;
+  password: string;
+  status: RenderAdminStatus;
+  source: "render";
+}
+
+export interface PublicRenderDirectoryEntry {
+  id: string;
+  role: "Admin" | "Constituency Admin";
+  name: string;
+  username: string;
+  constituency: string;
+  email: string;
+  status: RenderAdminStatus;
+  source: "render";
+}
+
+export interface RenderAdminEnvInput {
+  adminUsername?: string;
+  adminPasscode?: string;
+  adminEmail?: string;
+  adminName?: string;
+  emailAdminTo?: string;
+  constituencyAccountsRaw?: string;
+  constituencyAllowlistRaw?: string;
+}
+
+const SIMPLE_EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
+/**
+ * Loads National and Constituency Admin accounts strictly from Render environment variables.
+ * Format for CONSTITUENCY_ADMIN_ACCOUNTS (comma, semicolon, or newline separated):
+ *   Constituency:username:email:password
+ * Legacy CONSTITUENCY_ADMIN_ALLOWLIST (Constituency:email) entries appear as read-only
+ * "needs_password" rows so they cannot sign in until a username and password are set in Render.
+ */
+export function loadRenderAdminAccounts(env?: RenderAdminEnvInput): RenderAdminRecord[] {
+  const accounts: RenderAdminRecord[] = [];
+
+  // 1. National Administrator
+  const displayUsername = String(env?.adminUsername ?? process.env.ADMIN_USERNAME ?? "admin").trim() || "admin";
+  const username = displayUsername.toLowerCase();
+  const password = String(env?.adminPasscode ?? process.env.ADMIN_PASSCODE ?? "").trim();
+  const email = String(
+    env?.adminEmail ?? process.env.ADMIN_EMAIL ?? env?.emailAdminTo ?? process.env.EMAIL_ADMIN_TO ?? ""
+  )
+    .trim()
+    .toLowerCase();
+  const name = String(env?.adminName ?? process.env.ADMIN_NAME ?? "National Administrator").trim() || "National Administrator";
+  const validEmail = SIMPLE_EMAIL_RE.test(email) ? email : "";
+
+  if (password || validEmail) {
+    const status: RenderAdminStatus = !password ? "needs_password" : !validEmail ? "needs_email" : "ready";
+    accounts.push({
+      id: `national:${username}`,
+      role: "Admin",
+      name,
+      username,
+      displayUsername,
+      email: validEmail,
+      password,
+      status,
+      source: "render",
+    });
+  }
+
+  // 2. Constituency Administrators (CONSTITUENCY_ADMIN_ACCOUNTS = Constituency:username:email:password)
+  const rawAccounts = String(env?.constituencyAccountsRaw ?? process.env.CONSTITUENCY_ADMIN_ACCOUNTS ?? "");
+  const coveredKeys = new Set<string>();
+  const seenAccountIds = new Set<string>();
+
+  for (const line of rawAccounts.split(/[,;\n\r]+/)) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    const c1 = trimmed.indexOf(":");
+    const c2 = c1 > 0 ? trimmed.indexOf(":", c1 + 1) : -1;
+    const c3 = c2 > 0 ? trimmed.indexOf(":", c2 + 1) : -1;
+    if (c1 <= 0 || c2 <= c1 + 1 || c3 <= c2 + 1) continue;
+
+    const constituency = trimmed.slice(0, c1).trim();
+    const constKey = normalizeConstituencyKeyServer(constituency);
+    const dispUser = trimmed.slice(c1 + 1, c2).trim();
+    const lowerUser = dispUser.toLowerCase();
+    const rawEmail = trimmed.slice(c2 + 1, c3).trim().toLowerCase();
+    const acctPassword = trimmed.slice(c3 + 1).trim();
+    if (!constKey || !lowerUser) continue;
+
+    const validAcctEmail = SIMPLE_EMAIL_RE.test(rawEmail) ? rawEmail : "";
+    const status: RenderAdminStatus = !acctPassword ? "needs_password" : !validAcctEmail ? "needs_email" : "ready";
+    const id = `const:${constKey}:${lowerUser}`;
+    if (seenAccountIds.has(id)) continue;
+    seenAccountIds.add(id);
+    if (validAcctEmail) coveredKeys.add(`${constKey}::${validAcctEmail}`);
+
+    accounts.push({
+      id,
+      role: "Constituency Admin",
+      name: `${constituency} Admin`,
+      username: lowerUser,
+      displayUsername: dispUser,
+      constituency,
+      constituencyKey: constKey,
+      email: validAcctEmail,
+      password: acctPassword,
+      status,
+      source: "render",
+    });
+  }
+
+  // 3. Legacy read-only allowlist rows (cannot sign in until username & password exist in CONSTITUENCY_ADMIN_ACCOUNTS)
+  const rawLegacy = String(env?.constituencyAllowlistRaw ?? process.env.CONSTITUENCY_ADMIN_ALLOWLIST ?? "");
+  for (const entry of parseEnvConstituencyAllowlist(rawLegacy)) {
+    const pairKey = `${entry.constituencyKey}::${entry.email}`;
+    if (coveredKeys.has(pairKey)) continue;
+    coveredKeys.add(pairKey);
+    accounts.push({
+      id: `legacy:${entry.constituencyKey}:${entry.email}`,
+      role: "Constituency Admin",
+      name: `${entry.constituency} Admin`,
+      username: entry.email,
+      displayUsername: entry.email,
+      constituency: entry.constituency,
+      constituencyKey: entry.constituencyKey,
+      email: entry.email,
+      password: "",
+      status: "needs_password",
+      source: "render",
+    });
+  }
+
+  return accounts;
+}
+
+export function computeRenderCredentialFingerprint(record: RenderAdminRecord): string {
+  return crypto
+    .createHash("sha256")
+    .update(
+      `v2|${record.role}|${record.constituencyKey || ""}|${record.username.toLowerCase()}|${record.email.toLowerCase()}|${record.password}`,
+      "utf8"
+    )
+    .digest("hex")
+    .slice(0, 24);
+}
+
+export function toPublicRenderDirectoryEntry(record: RenderAdminRecord): PublicRenderDirectoryEntry {
+  return {
+    id: record.id,
+    role: record.role,
+    name: record.name,
+    username: record.displayUsername,
+    constituency: record.constituency || "",
+    email: record.email,
+    status: record.status,
+    source: "render",
+  };
+}
+
+export type RenderCredentialLookupResult =
+  | { ok: true; record: RenderAdminRecord; fingerprint: string }
+  | { ok: false; code: "NOT_READY" | "INVALID_CREDENTIALS"; error: string };
+
+export function findRenderAdminByCredentials(
+  accounts: RenderAdminRecord[],
+  role: "Admin" | "Constituency Admin",
+  identifier: string,
+  password: string,
+  constituency?: string
+): RenderCredentialLookupResult {
+  const cleanId = String(identifier || "").trim().toLowerCase();
+  const cleanPw = String(password || "");
+  if (!cleanId || !cleanPw) {
+    return { ok: false, code: "INVALID_CREDENTIALS", error: "Enter your username or email and password." };
+  }
+
+  const targetConstKey = role === "Constituency Admin" ? normalizeConstituencyKeyServer(constituency || "") : "";
+  if (role === "Constituency Admin" && !targetConstKey) {
+    return { ok: false, code: "INVALID_CREDENTIALS", error: "Select your assigned constituency." };
+  }
+
+  const candidates = accounts.filter((acct) => {
+    if (acct.role !== role) return false;
+    if (role === "Constituency Admin" && acct.constituencyKey !== targetConstKey) return false;
+    return acct.username === cleanId || (Boolean(acct.email) && acct.email === cleanId);
+  });
+
+  if (candidates.length === 0) {
+    return {
+      ok: false,
+      code: "INVALID_CREDENTIALS",
+      error: "Credentials do not match any preloaded administrator account.",
+    };
+  }
+
+  // Prefer ready candidates first
+  const ordered = [...candidates].sort((a, b) => (a.status === "ready" ? -1 : b.status === "ready" ? 1 : 0));
+  const candidate = ordered[0];
+
+  if (candidate.status === "needs_password") {
+    return {
+      ok: false,
+      code: "NOT_READY",
+      error: "This account does not have a preloaded password configured on the server yet. Update it in Render.",
+    };
+  }
+  if (candidate.status === "needs_email") {
+    return {
+      ok: false,
+      code: "NOT_READY",
+      error: "This account does not have a preloaded verification email configured on the server yet. Update it in Render.",
+    };
+  }
+  if (!verifySecretConstantTime(cleanPw, candidate.password)) {
+    return {
+      ok: false,
+      code: "INVALID_CREDENTIALS",
+      error: "Credentials do not match any preloaded administrator account.",
+    };
+  }
+
+  return {
+    ok: true,
+    record: candidate,
+    fingerprint: computeRenderCredentialFingerprint(candidate),
+  };
+}
+
+export function evaluateRenderAdminSession(
+  session: SessionPayload,
+  accounts: RenderAdminRecord[]
+): SessionValidationResult {
+  if (session.role === "Citizen") return { active: true };
+  if (session.role !== "Admin" && session.role !== "Constituency Admin") {
+    return {
+      active: false,
+      code: "ACCOUNT_REMOVED",
+      error: "This administrator role is no longer active. Contact the National Administrator.",
+    };
+  }
+
+  const subLower = String(session.sub || "").trim().toLowerCase();
+  const constKey = session.role === "Constituency Admin" ? normalizeConstituencyKeyServer(session.constituency || "") : "";
+
+  const record = accounts.find((acct) => {
+    if (acct.role !== session.role) return false;
+    if (session.role === "Constituency Admin" && acct.constituencyKey !== constKey) return false;
+    return acct.username === subLower;
+  });
+
+  if (!record) {
+    return {
+      active: false,
+      code: "ACCOUNT_REMOVED",
+      error: "This account is no longer preloaded in Render. Contact the National Administrator.",
+    };
+  }
+  if (record.status !== "ready") {
+    return {
+      active: false,
+      code: "ACCOUNT_DISABLED",
+      error: "This account is missing required login settings in Render. Contact the National Administrator.",
+    };
+  }
+  const expectedFp = computeRenderCredentialFingerprint(record);
+  if (!session.credFingerprint || !verifySecretConstantTime(session.credFingerprint, expectedFp)) {
+    return {
+      active: false,
+      code: "CREDENTIALS_CHANGED",
+      error: "Your administrator credentials were updated in Render. Please sign in again.",
+    };
+  }
+
+  return { active: true };
 }
 
 export interface EnvAllowlistOverride {
@@ -252,6 +538,181 @@ export function findAuthorizedConstituencyOtpAccount(
   }
 
   return null;
+}
+
+export type ConstituencyOtpDiagnosis =
+  | { status: "authorized"; match: AuthorizedConstituencyOtpMatch }
+  | { status: "disabled"; constituency: string; email: string }
+  | { status: "otp_disabled"; constituency: string; email: string }
+  | { status: "not_authorized" };
+
+/**
+ * Diagnoses a constituency OTP / first-time activation lookup so the server can give
+ * clear guidance when an approved email is disabled or has email-code sign-in turned off.
+ */
+export function diagnoseConstituencyOtpAccount(
+  vault: AuthVaultData,
+  email: string,
+  constituency: string,
+  envAllowlistRaw?: string
+): ConstituencyOtpDiagnosis {
+  const cleanEmail = String(email || "").trim().toLowerCase();
+  const targetKey = normalizeConstituencyKeyServer(constituency);
+  if (!cleanEmail || !targetKey) return { status: "not_authorized" };
+
+  const authorized = findAuthorizedConstituencyOtpAccount(vault, cleanEmail, constituency, envAllowlistRaw);
+  if (authorized) {
+    return { status: "authorized", match: authorized };
+  }
+
+  const vaultMatch = vault.adminAccounts.find(
+    (acct) =>
+      acct.role === "Constituency Admin" &&
+      Boolean(acct.email && acct.email.toLowerCase() === cleanEmail) &&
+      Boolean(acct.constituency && normalizeConstituencyKeyServer(acct.constituency) === targetKey)
+  );
+  if (vaultMatch && vaultMatch.constituency && vaultMatch.email) {
+    if (vaultMatch.disabled) {
+      return { status: "disabled", constituency: vaultMatch.constituency, email: vaultMatch.email.toLowerCase() };
+    }
+    if (vaultMatch.otpEnabled === false) {
+      return { status: "otp_disabled", constituency: vaultMatch.constituency, email: vaultMatch.email.toLowerCase() };
+    }
+  }
+
+  const effectiveEnv = getEffectiveEnvAllowlist(vault, envAllowlistRaw);
+  const envMatch = effectiveEnv.find((entry) => entry.email === cleanEmail && entry.constituencyKey === targetKey);
+  if (envMatch) {
+    if (envMatch.disabled) {
+      return { status: "disabled", constituency: envMatch.constituency, email: envMatch.email };
+    }
+    if (!envMatch.otpEnabled) {
+      return { status: "otp_disabled", constituency: envMatch.constituency, email: envMatch.email };
+    }
+  }
+
+  return { status: "not_authorized" };
+}
+
+export type SessionRevocationCode = "ACCOUNT_DISABLED" | "ACCOUNT_REMOVED" | "CREDENTIALS_CHANGED";
+
+export type SessionValidationResult =
+  | { active: true }
+  | { active: false; code: SessionRevocationCode; error: string };
+
+/**
+ * Evaluates whether an already-issued admin/officer session is still active and returns
+ * a specific plain-language reason when the account was disabled, removed, or updated.
+ */
+export function evaluateAdminSessionStatus(
+  session: SessionPayload,
+  vault: AuthVaultData,
+  envConfig?: { envPasscode?: string; envUsername?: string; envAllowlistRaw?: string }
+): SessionValidationResult {
+  if (session.role === "Citizen") return { active: true };
+
+  const envPasscode = (envConfig?.envPasscode ?? process.env.ADMIN_PASSCODE ?? "").trim();
+  const envUsername = (envConfig?.envUsername ?? process.env.ADMIN_USERNAME ?? "admin").trim().toLowerCase();
+  if (
+    envPasscode &&
+    session.role === "Admin" &&
+    !session.constituency &&
+    session.sub.trim().toLowerCase() === envUsername
+  ) {
+    return { active: true };
+  }
+
+  const subLower = session.sub.trim().toLowerCase();
+  const record = vault.adminAccounts.find((a) => a.username === subLower);
+  if (record) {
+    if (record.disabled) {
+      return {
+        active: false,
+        code: "ACCOUNT_DISABLED",
+        error: "Your administrator access has been disabled. Contact the National Administrator.",
+      };
+    }
+    const storedVer = Number(record.tokenVersion) || 1;
+    const sessionVer = Number(session.tokenVersion) || 1;
+    if (storedVer !== sessionVer) {
+      return {
+        active: false,
+        code: "CREDENTIALS_CHANGED",
+        error: "Your access details or password were updated. Please sign in again to continue.",
+      };
+    }
+    if (record.role === "Constituency Admin") {
+      if (
+        !record.constituency ||
+        !session.constituency ||
+        normalizeConstituencyKeyServer(record.constituency) !==
+          normalizeConstituencyKeyServer(session.constituency)
+      ) {
+        return {
+          active: false,
+          code: "CREDENTIALS_CHANGED",
+          error: "Your assigned constituency changed. Please sign in again to continue.",
+        };
+      }
+    }
+    return { active: true };
+  }
+
+  // Env-backed Constituency Admin OTP session
+  if (session.role === "Constituency Admin" && session.email && session.constituency) {
+    const targetKey = normalizeConstituencyKeyServer(session.constituency);
+    const cleanEmail = session.email.trim().toLowerCase();
+    const override = vault.envAllowlistOverrides?.[targetKey];
+    if (override?.removed) {
+      return {
+        active: false,
+        code: "ACCOUNT_REMOVED",
+        error: "This account has been removed from the system. Contact the National Administrator if you need access.",
+      };
+    }
+    if (override?.disabled && (!override.email || override.email.toLowerCase() === cleanEmail)) {
+      return {
+        active: false,
+        code: "ACCOUNT_DISABLED",
+        error: "Your administrator access has been disabled. Contact the National Administrator.",
+      };
+    }
+    const diagnosis = diagnoseConstituencyOtpAccount(
+      vault,
+      cleanEmail,
+      session.constituency,
+      envConfig?.envAllowlistRaw
+    );
+    if (diagnosis.status === "disabled") {
+      return {
+        active: false,
+        code: "ACCOUNT_DISABLED",
+        error: "Your administrator access has been disabled. Contact the National Administrator.",
+      };
+    }
+    if (diagnosis.status !== "authorized" || diagnosis.match.source !== "env") {
+      return {
+        active: false,
+        code: "ACCOUNT_REMOVED",
+        error: "This account has been removed or updated. Contact the National Administrator if you need access.",
+      };
+    }
+    const sessionVer = Number(session.tokenVersion) || 1;
+    if (diagnosis.match.tokenVersion !== sessionVer) {
+      return {
+        active: false,
+        code: "CREDENTIALS_CHANGED",
+        error: "Your access details were updated. Please sign in again to continue.",
+      };
+    }
+    return { active: true };
+  }
+
+  return {
+    active: false,
+    code: "ACCOUNT_REMOVED",
+    error: "This account is no longer active in the system. Contact the National Administrator if you need access.",
+  };
 }
 
 export interface StoredCitizenAccount {
@@ -640,6 +1101,7 @@ export class SessionTokenManager {
       constituency?: string;
       premium?: boolean;
       tokenVersion?: number;
+      credFingerprint?: string;
     },
     ttlSeconds = 8 * 60 * 60
   ): { token: string; payload: SessionPayload } {
@@ -653,6 +1115,7 @@ export class SessionTokenManager {
       ...(claims.constituency ? { constituency: claims.constituency } : {}),
       ...(typeof claims.premium === "boolean" ? { premium: claims.premium } : {}),
       ...(typeof claims.tokenVersion === "number" ? { tokenVersion: claims.tokenVersion } : {}),
+      ...(claims.credFingerprint ? { credFingerprint: claims.credFingerprint } : {}),
       jti: crypto.randomBytes(16).toString("hex"),
       iat: nowSec,
       exp: nowSec + ttlSeconds,
@@ -700,6 +1163,236 @@ export class SessionTokenManager {
     if (!verified) return false;
     this.revokedJtis.set(verified.jti, verified.exp);
     return true;
+  }
+}
+
+export interface ActivationTokenPayload {
+  purpose: "admin-activate";
+  email: string;
+  constituency: string;
+  source: "vault" | "env";
+  username?: string;
+  name?: string;
+  jti: string;
+  iat: number;
+  exp: number;
+}
+
+/**
+ * Short-lived, single-use HMAC-signed token issued after Step 1 email OTP verification
+ * so Step 2 (Set Password) cannot bypass verification or be replayed.
+ */
+export class ActivationTokenManager {
+  private readonly secretKey: Buffer;
+  private readonly consumedJtis = new Map<string, number>();
+
+  constructor(secretSource?: string) {
+    const raw =
+      (secretSource || process.env.SESSION_SECRET || "").trim() ||
+      crypto.randomBytes(32).toString("hex");
+    this.secretKey = crypto
+      .createHash("sha256")
+      .update(`zambia-cdf-tracker:activate:v1:${raw}`, "utf8")
+      .digest();
+  }
+
+  private sign(input: string): Buffer {
+    return crypto.createHmac("sha256", this.secretKey).update(input, "utf8").digest();
+  }
+
+  private cleanup() {
+    const nowSec = Math.floor(Date.now() / 1000);
+    for (const [jti, exp] of this.consumedJtis.entries()) {
+      if (exp <= nowSec) this.consumedJtis.delete(jti);
+    }
+  }
+
+  public issue(
+    claims: { email: string; constituency: string; source: "vault" | "env"; username?: string; name?: string },
+    ttlSeconds = 10 * 60
+  ): { token: string; expiresInSeconds: number } {
+    this.cleanup();
+    const nowSec = Math.floor(Date.now() / 1000);
+    const payload: ActivationTokenPayload = {
+      purpose: "admin-activate",
+      email: claims.email.trim().toLowerCase(),
+      constituency: claims.constituency.trim(),
+      source: claims.source,
+      ...(claims.username ? { username: claims.username } : {}),
+      ...(claims.name ? { name: claims.name } : {}),
+      jti: crypto.randomBytes(16).toString("hex"),
+      iat: nowSec,
+      exp: nowSec + ttlSeconds,
+    };
+    const headerPart = base64UrlEncode(JSON.stringify({ alg: "HS256", typ: "ACT" }));
+    const payloadPart = base64UrlEncode(JSON.stringify(payload));
+    const sigPart = base64UrlEncode(this.sign(`${headerPart}.${payloadPart}`));
+    return { token: `${headerPart}.${payloadPart}.${sigPart}`, expiresInSeconds: ttlSeconds };
+  }
+
+  public verify(token: string | undefined | null): ActivationTokenPayload | null {
+    if (!token || typeof token !== "string") return null;
+    const parts = token.trim().split(".");
+    if (parts.length !== 3) return null;
+    const [headerPart, payloadPart, sigPart] = parts;
+    if (!headerPart || !payloadPart || !sigPart) return null;
+    try {
+      const expectedSig = base64UrlEncode(this.sign(`${headerPart}.${payloadPart}`));
+      const a = Buffer.from(sigPart, "utf8");
+      const b = Buffer.from(expectedSig, "utf8");
+      if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return null;
+
+      const header = JSON.parse(base64UrlDecode(headerPart));
+      if (header?.alg !== "HS256" || header?.typ !== "ACT") return null;
+
+      const payload = JSON.parse(base64UrlDecode(payloadPart)) as ActivationTokenPayload;
+      const nowSec = Math.floor(Date.now() / 1000);
+      if (
+        payload?.purpose !== "admin-activate" ||
+        !payload.email ||
+        !payload.constituency ||
+        !payload.jti ||
+        typeof payload.exp !== "number"
+      ) {
+        return null;
+      }
+      if (payload.exp <= nowSec) return null;
+
+      this.cleanup();
+      if (this.consumedJtis.has(payload.jti)) return null;
+      return payload;
+    } catch {
+      return null;
+    }
+  }
+
+  public markConsumed(payload: ActivationTokenPayload): void {
+    this.cleanup();
+    this.consumedJtis.set(payload.jti, payload.exp);
+  }
+
+  public consume(token: string | undefined | null): ActivationTokenPayload | null {
+    const payload = this.verify(token);
+    if (!payload) return null;
+    this.markConsumed(payload);
+    return payload;
+  }
+}
+
+export interface AdminLoginChallengePayload {
+  purpose: "admin-2fa";
+  role: "Admin" | "Constituency Admin";
+  username: string;
+  name: string;
+  email: string;
+  constituency?: string;
+  credFingerprint: string;
+  jti: string;
+  iat: number;
+  exp: number;
+}
+
+/**
+ * Short-lived, single-use HMAC-signed challenge token issued ONLY after Step 1 password
+ * verification against Render env vars succeeds, binding Step 2 email OTP strictly to that account.
+ */
+export class AdminLoginChallengeManager {
+  private readonly secretKey: Buffer;
+  private readonly consumedJtis = new Map<string, number>();
+
+  constructor(secretSource?: string) {
+    const raw =
+      (secretSource || process.env.SESSION_SECRET || "").trim() ||
+      crypto.randomBytes(32).toString("hex");
+    this.secretKey = crypto
+      .createHash("sha256")
+      .update(`zambia-cdf-tracker:admin-2fa:v1:${raw}`, "utf8")
+      .digest();
+  }
+
+  private sign(input: string): Buffer {
+    return crypto.createHmac("sha256", this.secretKey).update(input, "utf8").digest();
+  }
+
+  private cleanup() {
+    const nowSec = Math.floor(Date.now() / 1000);
+    for (const [jti, exp] of this.consumedJtis.entries()) {
+      if (exp <= nowSec) this.consumedJtis.delete(jti);
+    }
+  }
+
+  public issue(
+    claims: {
+      role: "Admin" | "Constituency Admin";
+      username: string;
+      name: string;
+      email: string;
+      constituency?: string;
+      credFingerprint: string;
+    },
+    ttlSeconds = 10 * 60
+  ): { token: string; expiresInSeconds: number } {
+    this.cleanup();
+    const nowSec = Math.floor(Date.now() / 1000);
+    const payload: AdminLoginChallengePayload = {
+      purpose: "admin-2fa",
+      role: claims.role,
+      username: claims.username,
+      name: claims.name,
+      email: claims.email.trim().toLowerCase(),
+      ...(claims.constituency ? { constituency: claims.constituency } : {}),
+      credFingerprint: claims.credFingerprint,
+      jti: crypto.randomBytes(16).toString("hex"),
+      iat: nowSec,
+      exp: nowSec + ttlSeconds,
+    };
+    const headerPart = base64UrlEncode(JSON.stringify({ alg: "HS256", typ: "MFA" }));
+    const payloadPart = base64UrlEncode(JSON.stringify(payload));
+    const sigPart = base64UrlEncode(this.sign(`${headerPart}.${payloadPart}`));
+    return { token: `${headerPart}.${payloadPart}.${sigPart}`, expiresInSeconds: ttlSeconds };
+  }
+
+  public verify(token: string | undefined | null): AdminLoginChallengePayload | null {
+    if (!token || typeof token !== "string") return null;
+    const parts = token.trim().split(".");
+    if (parts.length !== 3) return null;
+    const [headerPart, payloadPart, sigPart] = parts;
+    if (!headerPart || !payloadPart || !sigPart) return null;
+    try {
+      const expectedSig = base64UrlEncode(this.sign(`${headerPart}.${payloadPart}`));
+      const a = Buffer.from(sigPart, "utf8");
+      const b = Buffer.from(expectedSig, "utf8");
+      if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return null;
+
+      const header = JSON.parse(base64UrlDecode(headerPart));
+      if (header?.alg !== "HS256" || header?.typ !== "MFA") return null;
+
+      const payload = JSON.parse(base64UrlDecode(payloadPart)) as AdminLoginChallengePayload;
+      const nowSec = Math.floor(Date.now() / 1000);
+      if (
+        payload?.purpose !== "admin-2fa" ||
+        !payload.role ||
+        !payload.username ||
+        !payload.email ||
+        !payload.credFingerprint ||
+        !payload.jti ||
+        typeof payload.exp !== "number"
+      ) {
+        return null;
+      }
+      if (payload.exp <= nowSec) return null;
+
+      this.cleanup();
+      if (this.consumedJtis.has(payload.jti)) return null;
+      return payload;
+    } catch {
+      return null;
+    }
+  }
+
+  public markConsumed(payload: AdminLoginChallengePayload): void {
+    this.cleanup();
+    this.consumedJtis.set(payload.jti, payload.exp);
   }
 }
 
@@ -1025,17 +1718,34 @@ export function extractBearerToken(req: express.Request): string | null {
 export function createRequireAuthMiddleware(
   tokenManager: SessionTokenManager,
   allowedRoles?: AuthRole[],
-  validateSession?: (session: SessionPayload) => boolean
+  validateSession?: (session: SessionPayload) => boolean | SessionValidationResult
 ): express.RequestHandler {
   return (req, res, next) => {
     const token = extractBearerToken(req);
     const session = tokenManager.verify(token);
-    if (!session || (validateSession && !validateSession(session))) {
+    if (!session) {
       return res.status(401).json({
         ok: false,
-        code: "UNAUTHORIZED",
-        error: "Valid authentication session required. Please sign in again.",
+        code: "SESSION_EXPIRED",
+        error: "Your sign-in session expired. Please sign in again.",
       });
+    }
+    if (validateSession) {
+      const verdict = validateSession(session);
+      if (verdict === false) {
+        return res.status(401).json({
+          ok: false,
+          code: "UNAUTHORIZED",
+          error: "Valid authentication session required. Please sign in again.",
+        });
+      }
+      if (typeof verdict === "object" && !verdict.active) {
+        return res.status(401).json({
+          ok: false,
+          code: "code" in verdict ? verdict.code : "UNAUTHORIZED",
+          error: "error" in verdict ? verdict.error : "Valid authentication session required. Please sign in again.",
+        });
+      }
     }
     if (allowedRoles && allowedRoles.length > 0 && !allowedRoles.includes(session.role)) {
       return res.status(403).json({
@@ -1048,3 +1758,78 @@ export function createRequireAuthMiddleware(
     return next();
   };
 }
+
+// ── ZERO-IAM FIREBASE ID TOKEN VERIFIER (for citizen Bearer calls) ────────────
+let cachedGoogleCerts: { certs: Record<string, string>; expiresAt: number } | null = null;
+
+async function fetchGoogleSecureTokenCerts(): Promise<Record<string, string>> {
+  const now = Date.now();
+  if (cachedGoogleCerts && cachedGoogleCerts.expiresAt > now) {
+    return cachedGoogleCerts.certs;
+  }
+  const resp = await fetch(
+    "https://www.googleapis.com/robot/v1/metadata/x509/securetoken@system.gserviceaccount.com"
+  );
+  if (!resp.ok) {
+    throw new Error(`Could not fetch Firebase signing certificates (HTTP ${resp.status}).`);
+  }
+  const certs = (await resp.json()) as Record<string, string>;
+  const cacheControl = resp.headers.get("cache-control") || "";
+  const maxAgeMatch = cacheControl.match(/max-age=(\d+)/i);
+  const ttlSec = maxAgeMatch ? Math.min(Number(maxAgeMatch[1]), 6 * 3600) : 3600;
+  cachedGoogleCerts = {
+    certs,
+    expiresAt: now + Math.max(60, ttlSec) * 1000,
+  };
+  return certs;
+}
+
+export interface VerifiedFirebaseToken {
+  uid: string;
+  email: string;
+  emailVerified: boolean;
+}
+
+export async function verifyFirebaseIdToken(
+  idToken: string | undefined | null,
+  expectedProjectId: string
+): Promise<VerifiedFirebaseToken | null> {
+  if (!idToken || typeof idToken !== "string" || !expectedProjectId) return null;
+  const parts = idToken.trim().split(".");
+  if (parts.length !== 3) return null;
+  const [headerPart, payloadPart, sigPart] = parts;
+  if (!headerPart || !payloadPart || !sigPart) return null;
+
+  try {
+    const header = JSON.parse(base64UrlDecode(headerPart)) as { alg?: string; kid?: string };
+    if (header.alg !== "RS256" || !header.kid) return null;
+
+    const certs = await fetchGoogleSecureTokenCerts();
+    const certPem = certs[header.kid];
+    if (!certPem) return null;
+
+    const verifier = crypto.createVerify("RSA-SHA256");
+    verifier.update(`${headerPart}.${payloadPart}`, "utf8");
+    verifier.end();
+    const sigBuf = Buffer.from(sigPart.replace(/-/g, "+").replace(/_/g, "/"), "base64");
+    if (!verifier.verify(certPem, sigBuf)) return null;
+
+    const payload = JSON.parse(base64UrlDecode(payloadPart)) as Record<string, any>;
+    const nowSec = Math.floor(Date.now() / 1000);
+    const expectedIss = `https://securetoken.google.com/${expectedProjectId}`;
+    if (payload.iss !== expectedIss) return null;
+    if (payload.aud !== expectedProjectId) return null;
+    if (typeof payload.exp !== "number" || payload.exp <= nowSec) return null;
+    if (typeof payload.iat !== "number" || payload.iat > nowSec + 300) return null;
+    if (typeof payload.sub !== "string" || !payload.sub.trim() || payload.sub.length > 128) return null;
+
+    return {
+      uid: payload.sub.trim(),
+      email: typeof payload.email === "string" ? payload.email.trim().toLowerCase() : "",
+      emailVerified: Boolean(payload.email_verified),
+    };
+  } catch {
+    return null;
+  }
+}
+
