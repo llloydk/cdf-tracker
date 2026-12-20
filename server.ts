@@ -331,13 +331,13 @@ async function startServer() {
 
   const authRateLimit = createRateLimiter({
     windowMs: 15 * 60_000,
-    max: 30,
-    message: "Too many authentication attempts. Please wait 15 minutes and try again.",
+    max: 60,
+    message: "Too many attempts. Please wait a moment and try again.",
   });
   const otpRequestRateLimit = createRateLimiter({
     windowMs: 15 * 60_000,
-    max: 10,
-    message: "Too many verification code requests. Please wait before requesting another code.",
+    max: 30,
+    message: "Too many verification code requests. Please wait a moment and try again.",
   });
   const emailRateLimit = createRateLimiter({
     windowMs: 15 * 60_000,
@@ -397,6 +397,10 @@ async function startServer() {
         /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(email)
     );
 
+  let cachedSmtpTransporter: ReturnType<typeof nodemailer.createTransport> | null = null;
+  let cachedSmtpConfigKey = "";
+  let smtpCooldownUntil = 0;
+
   const sendServerEmailRelay = async (params: {
     toEmail: string;
     toName?: string;
@@ -432,29 +436,38 @@ async function startServer() {
 
     const errors: string[] = [];
 
-    // 1. Custom SMTP via Nodemailer when configured in environment secrets
+    // 1. Custom SMTP via Nodemailer (pooled + short timeout + 3-min fast-fail cooldown so blocked SMTP never slows down OTP)
     const smtpHost = process.env.SMTP_HOST?.trim();
     const smtpUser = process.env.SMTP_USER?.trim();
     const smtpPass = process.env.SMTP_PASS?.trim();
-    if (smtpHost && smtpUser && smtpPass) {
+    const nowMs = Date.now();
+    if (smtpHost && smtpUser && smtpPass && nowMs >= smtpCooldownUntil) {
       try {
         const port = Number(process.env.SMTP_PORT || 587);
+        const resolvedPort = Number.isFinite(port) && port > 0 ? port : 587;
         const secure =
           String(process.env.SMTP_SECURE || "").trim().toLowerCase() === "true" ||
-          port === 465;
-        const transporter = nodemailer.createTransport({
-          host: smtpHost,
-          port: Number.isFinite(port) && port > 0 ? port : 587,
-          secure,
-          auth: { user: smtpUser, pass: smtpPass },
-          connectionTimeout: 10_000,
-          socketTimeout: 12_000,
-        });
+          resolvedPort === 465;
+        const cfgKey = `${smtpHost}:${resolvedPort}:${secure}:${smtpUser}`;
+        if (!cachedSmtpTransporter || cachedSmtpConfigKey !== cfgKey) {
+          cachedSmtpTransporter = nodemailer.createTransport({
+            pool: true,
+            maxConnections: 2,
+            host: smtpHost,
+            port: resolvedPort,
+            secure,
+            auth: { user: smtpUser, pass: smtpPass },
+            connectionTimeout: 4_500,
+            greetingTimeout: 4_500,
+            socketTimeout: 6_000,
+          });
+          cachedSmtpConfigKey = cfgKey;
+        }
         const fromAddr = sanitizeEmailHeaderValue(
           process.env.SMTP_FROM || smtpUser,
           254
         );
-        await transporter.sendMail({
+        await cachedSmtpTransporter.sendMail({
           from: fromAddr,
           to: rawToEmail,
           subject,
@@ -467,7 +480,11 @@ async function startServer() {
           message: `Email delivered via SMTP to ${maskEmail(rawToEmail)}.`,
         };
       } catch (smtpErr: any) {
+        smtpCooldownUntil = Date.now() + 3 * 60_000;
+        cachedSmtpTransporter = null;
+        cachedSmtpConfigKey = "";
         errors.push(`SMTP: ${smtpErr?.message || "delivery failed"}`);
+        console.warn("[Email] SMTP delivery failed; cooling down for 3 min and falling back:", smtpErr?.message || smtpErr);
       }
     }
 
@@ -493,7 +510,7 @@ async function startServer() {
             subject,
             text: message,
           }),
-          signal: AbortSignal.timeout(12_000),
+          signal: AbortSignal.timeout(7_000),
         });
         if (resendResp.ok) {
           return {
@@ -544,7 +561,7 @@ async function startServer() {
             from_name: "CDF Fund Tracker",
           },
         }),
-        signal: AbortSignal.timeout(12_000),
+        signal: AbortSignal.timeout(7_000),
       });
       const ejsText = await ejsResp.text().catch(() => "");
       if (ejsResp.ok) {
@@ -653,7 +670,7 @@ async function startServer() {
 
   // Step 1: Verify preloaded Render username/email + password (+ constituency for Constituency Admin),
   // then immediately send a mandatory 6-digit OTP to that exact preloaded email.
-  app.post("/api/auth/admin/login/start", authRateLimit, otpRequestRateLimit, async (req, res) => {
+  app.post("/api/auth/admin/login/start", authRateLimit, async (req, res) => {
     try {
       const requestedRole = req.body?.role === "Constituency Admin" ? "Constituency Admin" : "Admin";
       const identifier = String(req.body?.identifier || req.body?.username || "").trim();
@@ -707,7 +724,7 @@ async function startServer() {
       const acct = lookup.record;
       const otpPurpose = makeAdmin2faOtpPurpose(acct.role, acct.constituency);
       const otpRes = otpManager.issue(acct.email, otpPurpose, {
-        cooldownMs: 30_000,
+        cooldownMs: 20_000,
         ttlMs: 10 * 60_000,
       });
       if (otpRes.ok === false) {
@@ -802,7 +819,7 @@ async function startServer() {
 
       const otpPurpose = makeAdmin2faOtpPurpose(challenge.role, challenge.constituency);
       const otpRes = otpManager.issue(challenge.email, otpPurpose, {
-        cooldownMs: 30_000,
+        cooldownMs: 20_000,
         ttlMs: 10 * 60_000,
       });
       if (otpRes.ok === false) {

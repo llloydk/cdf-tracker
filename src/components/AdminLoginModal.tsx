@@ -25,6 +25,40 @@ interface AdminLoginModalProps {
   onSwitchToCitizenLogin?: () => void;
 }
 
+type AdminRoleTab = 'Admin' | 'Constituency Admin';
+
+interface RoleFormState {
+  step: 1 | 2;
+  identifier: string;
+  password: string;
+  showPassword: boolean;
+  challengeToken: string;
+  maskedEmail: string;
+  otpCode: string;
+  otpNotice: string;
+  cooldown: number;
+  error: string;
+  busy: boolean;
+  resending: boolean;
+}
+
+function createEmptyRoleState(): RoleFormState {
+  return {
+    step: 1,
+    identifier: '',
+    password: '',
+    showPassword: false,
+    challengeToken: '',
+    maskedEmail: '',
+    otpCode: '',
+    otpNotice: '',
+    cooldown: 0,
+    error: '',
+    busy: false,
+    resending: false,
+  };
+}
+
 export const AdminLoginModal: React.FC<AdminLoginModalProps> = ({
   constituencies,
   revocationNotice,
@@ -34,24 +68,25 @@ export const AdminLoginModal: React.FC<AdminLoginModalProps> = ({
   onLogFailedLogin,
   onSwitchToCitizenLogin,
 }) => {
-  const [step, setStep] = useState<1 | 2>(1);
-  const [role, setRole] = useState<'Admin' | 'Constituency Admin'>('Admin');
+  const [role, setRole] = useState<AdminRoleTab>('Admin');
   const [constituency, setConstituency] = useState(() => constituencies[0]?.name || '');
-  const [identifier, setIdentifier] = useState('');
-  const [password, setPassword] = useState('');
-  const [showPassword, setShowPassword] = useState(false);
-
-  const [challengeToken, setChallengeToken] = useState('');
-  const [maskedEmail, setMaskedEmail] = useState('');
-  const [otpCode, setOtpCode] = useState('');
-  const [otpNotice, setOtpNotice] = useState('');
-  const [cooldown, setCooldown] = useState(0);
-
-  const [error, setError] = useState('');
-  const [busy, setBusy] = useState(false);
-  const [resending, setResending] = useState(false);
+  const [forms, setForms] = useState<Record<AdminRoleTab, RoleFormState>>({
+    Admin: createEmptyRoleState(),
+    'Constituency Admin': createEmptyRoleState(),
+  });
 
   const otpInputRef = useRef<HTMLInputElement | null>(null);
+  const current = forms[role];
+
+  const patchRole = (targetRole: AdminRoleTab, patch: Partial<RoleFormState>) => {
+    setForms((prev) => ({
+      ...prev,
+      [targetRole]: {
+        ...prev[targetRole],
+        ...patch,
+      },
+    }));
+  };
 
   useEffect(() => {
     if (!constituency && constituencies.length > 0) {
@@ -68,36 +103,50 @@ export const AdminLoginModal: React.FC<AdminLoginModalProps> = ({
   }, [onClose]);
 
   useEffect(() => {
-    if (cooldown <= 0) return;
-    const t = window.setTimeout(() => setCooldown((prev) => Math.max(0, prev - 1)), 1000);
+    const natCd = forms.Admin.cooldown;
+    const constCd = forms['Constituency Admin'].cooldown;
+    if (natCd <= 0 && constCd <= 0) return;
+    const t = window.setTimeout(() => {
+      setForms((prev) => ({
+        Admin: prev.Admin.cooldown > 0 ? { ...prev.Admin, cooldown: Math.max(0, prev.Admin.cooldown - 1) } : prev.Admin,
+        'Constituency Admin':
+          prev['Constituency Admin'].cooldown > 0
+            ? { ...prev['Constituency Admin'], cooldown: Math.max(0, prev['Constituency Admin'].cooldown - 1) }
+            : prev['Constituency Admin'],
+      }));
+    }, 1000);
     return () => window.clearTimeout(t);
-  }, [cooldown]);
+  }, [forms.Admin.cooldown, forms['Constituency Admin'].cooldown]);
 
   useEffect(() => {
-    if (step === 2) {
+    if (current.step === 2) {
       window.setTimeout(() => otpInputRef.current?.focus(), 60);
     }
-  }, [step]);
+  }, [role, current.step]);
 
   const handleStep1Submit = async (e: React.FormEvent) => {
     e.preventDefault();
-    setError('');
-    setOtpNotice('');
+    const activeRole = role;
+    const activeForm = forms[activeRole];
+    if (activeForm.busy) return;
+
+    patchRole(activeRole, { error: '', otpNotice: '' });
     if (onDismissRevocationNotice && revocationNotice) {
       onDismissRevocationNotice();
     }
 
-    const cleanId = identifier.trim();
-    if (!cleanId || !password) {
-      setError('Enter your username or email and password.');
+    const cleanId = activeForm.identifier.trim();
+    const activeConst = activeRole === 'Constituency Admin' ? constituency.trim() : '';
+    if (!cleanId || !activeForm.password) {
+      patchRole(activeRole, { error: 'Enter your username or email and password.' });
       return;
     }
-    if (role === 'Constituency Admin' && !constituency.trim()) {
-      setError('Select your assigned constituency.');
+    if (activeRole === 'Constituency Admin' && !activeConst) {
+      patchRole(activeRole, { error: 'Select your assigned constituency.' });
       return;
     }
 
-    setBusy(true);
+    patchRole(activeRole, { busy: true });
     try {
       const result = await fetchApiJson<{
         ok?: boolean;
@@ -106,91 +155,115 @@ export const AdminLoginModal: React.FC<AdminLoginModalProps> = ({
         message?: string;
         error?: string;
         retryAfterSeconds?: number;
-      }>('/api/auth/admin/login/start', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          role,
-          identifier: cleanId,
-          password,
-          ...(role === 'Constituency Admin' ? { constituency: constituency.trim() } : {}),
-        }),
-      });
+      }>(
+        '/api/auth/admin/login/start',
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            role: activeRole,
+            identifier: cleanId,
+            password: activeForm.password,
+            ...(activeRole === 'Constituency Admin' ? { constituency: activeConst } : {}),
+          }),
+        },
+        { timeoutMs: 22_000, retries: 0 }
+      );
 
       const data = result.data;
       if (result.ok && data?.ok && data.challengeToken) {
-        setChallengeToken(data.challengeToken);
-        setMaskedEmail(data.maskedEmail || '');
-        setOtpCode('');
-        setOtpNotice(data.message || 'Verification code sent to your registered email.');
-        setCooldown(30);
-        setPassword('');
-        setStep(2);
+        patchRole(activeRole, {
+          challengeToken: data.challengeToken,
+          maskedEmail: data.maskedEmail || '',
+          otpCode: '',
+          otpNotice: data.message || 'Verification code sent to your registered email.',
+          cooldown: 20,
+          password: '',
+          error: '',
+          step: 2,
+          busy: false,
+        });
       } else {
-        setError(data?.error || 'Invalid credentials.');
-        if (result.status === 429 && data?.retryAfterSeconds) {
-          setCooldown(Math.max(1, Number(data.retryAfterSeconds)));
-        }
+        patchRole(activeRole, {
+          error: data?.error || (result.status === 0 ? result.error || 'Could not reach the sign-in service.' : 'Invalid credentials.'),
+          ...(result.status === 429 && data?.retryAfterSeconds
+            ? { cooldown: Math.max(1, Number(data.retryAfterSeconds)) }
+            : {}),
+          busy: false,
+        });
         if (result.status === 401) {
           onLogFailedLogin(
             cleanId,
-            role === 'Admin' ? 'National Admin' : `${constituency} Admin`,
-            `Failed admin credential check for ${cleanId}`,
-            role === 'Constituency Admin' ? constituency : ''
+            activeRole === 'Admin' ? 'National Admin' : `${activeConst} Admin`,
+            `Failed admin sign-in attempt for ${cleanId}`,
+            activeConst
           );
         }
       }
-    } finally {
-      setBusy(false);
+    } catch {
+      patchRole(activeRole, { error: 'Could not reach the sign-in service.', busy: false });
     }
   };
 
   const handleResendCode = async () => {
-    if (!challengeToken || cooldown > 0 || resending) return;
-    setError('');
-    setOtpNotice('');
-    setResending(true);
+    const activeRole = role;
+    const activeForm = forms[activeRole];
+    if (!activeForm.challengeToken || activeForm.cooldown > 0 || activeForm.resending) return;
+
+    patchRole(activeRole, { error: '', otpNotice: '', resending: true });
     try {
       const result = await fetchApiJson<{
         ok?: boolean;
         message?: string;
         error?: string;
         retryAfterSeconds?: number;
-      }>('/api/auth/admin/login/resend', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ challengeToken }),
-      });
+      }>(
+        '/api/auth/admin/login/resend',
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ challengeToken: activeForm.challengeToken }),
+        },
+        { timeoutMs: 22_000, retries: 0 }
+      );
       const data = result.data;
       if (result.ok && data?.ok) {
-        setOtpNotice(data.message || 'A new verification code was sent to your email.');
-        setCooldown(30);
+        patchRole(activeRole, {
+          otpNotice: data.message || 'A new verification code was sent to your email.',
+          cooldown: 20,
+          resending: false,
+        });
         otpInputRef.current?.focus();
       } else {
-        setError(data?.error || result.error || 'Could not resend verification code.');
-        if (result.status === 401) {
-          setStep(1);
-          setChallengeToken('');
-          setOtpCode('');
-        } else if (data?.retryAfterSeconds) {
-          setCooldown(Math.max(1, Number(data.retryAfterSeconds)));
-        }
+        patchRole(activeRole, {
+          error: data?.error || 'Could not resend verification code.',
+          ...(result.status === 401
+            ? { step: 1, challengeToken: '', otpCode: '' }
+            : data?.retryAfterSeconds
+              ? { cooldown: Math.max(1, Number(data.retryAfterSeconds)) }
+              : {}),
+          resending: false,
+        });
       }
-    } finally {
-      setResending(false);
+    } catch {
+      patchRole(activeRole, { error: 'Could not resend verification code.', resending: false });
     }
   };
 
   const handleStep2Submit = async (e: React.FormEvent) => {
     e.preventDefault();
-    setError('');
-    const cleanCode = otpCode.replace(/\D/g, '').trim();
+    const activeRole = role;
+    const activeForm = forms[activeRole];
+    if (activeForm.busy) return;
+
+    patchRole(activeRole, { error: '' });
+    const cleanCode = activeForm.otpCode.replace(/\D/g, '').trim();
     if (cleanCode.length !== 6) {
-      setError('Enter the 6-digit verification code sent to your email.');
+      patchRole(activeRole, { error: 'Enter the 6-digit verification code sent to your email.' });
       return;
     }
 
-    setBusy(true);
+    patchRole(activeRole, { busy: true });
     try {
       const result = await fetchApiJson<{
         ok?: boolean;
@@ -199,14 +272,18 @@ export const AdminLoginModal: React.FC<AdminLoginModalProps> = ({
         code?: string;
         error?: string;
         locked?: boolean;
-      }>('/api/auth/admin/login/verify', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          challengeToken,
-          code: cleanCode,
-        }),
-      });
+      }>(
+        '/api/auth/admin/login/verify',
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            challengeToken: activeForm.challengeToken,
+            code: cleanCode,
+          }),
+        },
+        { timeoutMs: 15_000, retries: 0 }
+      );
 
       const data = result.data;
       if (result.ok && data?.ok && data.token && data.user) {
@@ -221,23 +298,24 @@ export const AdminLoginModal: React.FC<AdminLoginModalProps> = ({
           signedInUser.constituency || ''
         );
       } else {
-        setError(data?.error || 'Invalid or expired verification code.');
-        if (
+        const mustRestart =
           data?.locked ||
           data?.code === 'CHALLENGE_EXPIRED' ||
           data?.code === 'CREDENTIALS_CHANGED' ||
           data?.code === 'ACCOUNT_REMOVED' ||
-          data?.code === 'ACCOUNT_DISABLED'
-        ) {
-          setStep(1);
-          setChallengeToken('');
-          setOtpCode('');
-        }
+          data?.code === 'ACCOUNT_DISABLED';
+        patchRole(activeRole, {
+          error: data?.error || 'Invalid or expired verification code.',
+          ...(mustRestart ? { step: 1, challengeToken: '', otpCode: '' } : {}),
+          busy: false,
+        });
       }
-    } finally {
-      setBusy(false);
+    } catch {
+      patchRole(activeRole, { error: 'Could not verify sign-in code.', busy: false });
     }
   };
+
+  const idPrefix = role === 'Admin' ? 'national-admin' : 'constituency-admin';
 
   return (
     <div
@@ -256,7 +334,7 @@ export const AdminLoginModal: React.FC<AdminLoginModalProps> = ({
                 Administrator Sign In
               </h3>
               <p className="text-xs text-mu leading-snug">
-                Step {step} of 2 · {step === 1 ? 'Enter credentials' : 'Verify email code'}
+                {role === 'Admin' ? 'National Admin' : 'Constituency Admin'} · Step {current.step} of 2
               </p>
             </div>
           </div>
@@ -290,55 +368,50 @@ export const AdminLoginModal: React.FC<AdminLoginModalProps> = ({
             </div>
           )}
 
-          {step === 1 && (
-            <form onSubmit={handleStep1Submit} className="space-y-4">
-              {/* Role Segmented Switcher */}
-              <div className="grid grid-cols-2 gap-1 p-1 bg-slate-100 rounded-xl" role="tablist" aria-label="Administrator role">
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={role === 'Admin'}
-                  onClick={() => {
-                    setRole('Admin');
-                    setError('');
-                  }}
-                  className={`min-h-[42px] px-3 py-2 text-xs font-semibold rounded-lg transition-colors whitespace-nowrap cursor-pointer ${
-                    role === 'Admin'
-                      ? 'bg-white text-forest shadow-sm'
-                      : 'text-mu hover:text-ink'
-                  }`}
-                >
-                  National Admin
-                </button>
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={role === 'Constituency Admin'}
-                  onClick={() => {
-                    setRole('Constituency Admin');
-                    setError('');
-                  }}
-                  className={`min-h-[42px] px-3 py-2 text-xs font-semibold rounded-lg transition-colors whitespace-nowrap cursor-pointer ${
-                    role === 'Constituency Admin'
-                      ? 'bg-white text-forest shadow-sm'
-                      : 'text-mu hover:text-ink'
-                  }`}
-                >
-                  Constituency Admin
-                </button>
-              </div>
+          {/* Role Segmented Switcher — each tab keeps completely separate fields & steps */}
+          <div className="grid grid-cols-2 gap-1 p-1 bg-slate-100 rounded-xl" role="tablist" aria-label="Administrator role">
+            <button
+              type="button"
+              role="tab"
+              aria-selected={role === 'Admin'}
+              onClick={() => setRole('Admin')}
+              className={`min-h-[42px] px-3 py-2 text-xs font-semibold rounded-lg transition-colors whitespace-nowrap cursor-pointer ${
+                role === 'Admin'
+                  ? 'bg-white text-forest shadow-sm'
+                  : 'text-mu hover:text-ink'
+              }`}
+            >
+              National Admin
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={role === 'Constituency Admin'}
+              onClick={() => setRole('Constituency Admin')}
+              className={`min-h-[42px] px-3 py-2 text-xs font-semibold rounded-lg transition-colors whitespace-nowrap cursor-pointer ${
+                role === 'Constituency Admin'
+                  ? 'bg-white text-forest shadow-sm'
+                  : 'text-mu hover:text-ink'
+              }`}
+            >
+              Constituency Admin
+            </button>
+          </div>
 
+          {current.step === 1 && (
+            <form key={`${role}-step1`} onSubmit={handleStep1Submit} className="space-y-4" autoComplete="off">
               {role === 'Constituency Admin' && (
                 <div className="space-y-1.5">
-                  <label htmlFor="admin-constituency" className="text-xs font-semibold text-ink block">
+                  <label htmlFor={`${idPrefix}-constituency`} className="text-xs font-semibold text-ink block">
                     Assigned Constituency
                   </label>
                   <select
-                    id="admin-constituency"
+                    id={`${idPrefix}-constituency`}
+                    name={`${idPrefix}-constituency`}
                     value={constituency}
                     onChange={(e) => {
                       setConstituency(e.target.value);
-                      setError('');
+                      patchRole('Constituency Admin', { error: '' });
                     }}
                     className="w-full min-h-[44px] px-3 py-2.5 border border-bo rounded-xl text-sm bg-white text-ink focus:outline-none focus:border-forest"
                   >
@@ -352,132 +425,132 @@ export const AdminLoginModal: React.FC<AdminLoginModalProps> = ({
               )}
 
               <div className="space-y-1.5">
-                <label htmlFor="admin-identifier" className="text-xs font-semibold text-ink block">
+                <label htmlFor={`${idPrefix}-identifier`} className="text-xs font-semibold text-ink block">
                   Username or Approved Email
                 </label>
                 <input
-                  id="admin-identifier"
+                  id={`${idPrefix}-identifier`}
+                  name={`${idPrefix}-identifier`}
                   type="text"
-                  autoComplete="username"
+                  autoComplete="off"
                   autoCapitalize="none"
                   autoCorrect="off"
                   spellCheck={false}
-                  placeholder={role === 'Admin' ? 'Enter admin username or email' : 'officer@council.gov.zm'}
-                  value={identifier}
-                  onChange={(e) => {
-                    setIdentifier(e.target.value);
-                    setError('');
-                  }}
+                  placeholder={role === 'Admin' ? 'Enter admin username or email' : 'officer@email.com'}
+                  value={current.identifier}
+                  onChange={(e) => patchRole(role, { identifier: e.target.value, error: '' })}
                   className="w-full min-h-[44px] px-3 py-2.5 border border-bo rounded-xl text-sm text-ink focus:outline-none focus:border-forest"
                 />
               </div>
 
               <div className="space-y-1.5">
-                <label htmlFor="admin-password" className="text-xs font-semibold text-ink block">
+                <label htmlFor={`${idPrefix}-password`} className="text-xs font-semibold text-ink block">
                   Password
                 </label>
                 <div className="relative">
                   <input
-                    id="admin-password"
-                    type={showPassword ? 'text' : 'password'}
-                    autoComplete="current-password"
+                    id={`${idPrefix}-password`}
+                    name={`${idPrefix}-password`}
+                    type={current.showPassword ? 'text' : 'password'}
+                    autoComplete="new-password"
                     placeholder="Enter your password"
-                    value={password}
-                    onChange={(e) => {
-                      setPassword(e.target.value);
-                      setError('');
-                    }}
+                    value={current.password}
+                    onChange={(e) => patchRole(role, { password: e.target.value, error: '' })}
                     className="w-full min-h-[44px] pl-3 pr-11 py-2.5 border border-bo rounded-xl text-sm text-ink focus:outline-none focus:border-forest"
                   />
                   <button
                     type="button"
-                    onClick={() => setShowPassword((prev) => !prev)}
-                    aria-label={showPassword ? 'Hide password' : 'Show password'}
+                    onClick={() => patchRole(role, { showPassword: !current.showPassword })}
+                    aria-label={current.showPassword ? 'Hide password' : 'Show password'}
                     className="absolute right-1.5 top-1/2 -translate-y-1/2 w-9 h-9 inline-flex items-center justify-center text-mu hover:text-ink cursor-pointer"
                   >
-                    {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                    {current.showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
                   </button>
                 </div>
               </div>
 
-              {error && (
+              {current.error && (
                 <div role="alert" className="rounded-xl border border-red-200 bg-red-50 px-3 py-2.5 text-xs text-red-800 font-medium">
-                  {error}
+                  {current.error}
                 </div>
               )}
 
               <button
                 type="submit"
-                disabled={busy}
+                disabled={current.busy}
                 className="w-full min-h-[44px] bg-forest hover:bg-leaf disabled:opacity-60 text-white py-2.5 px-4 rounded-xl text-sm font-semibold inline-flex items-center justify-center gap-2 transition-colors cursor-pointer"
               >
-                <span>{busy ? 'Checking & sending code…' : 'Continue & Send Code'}</span>
-                {!busy && <ArrowRight className="w-4 h-4" />}
+                <span>{current.busy ? 'Sending verification code…' : 'Continue & Send Code'}</span>
+                {!current.busy && <ArrowRight className="w-4 h-4" />}
               </button>
 
               <p className="text-xs text-mu leading-relaxed text-center">
-                A 6-digit email verification code is required after signing in.
+                Sign in with either role independently. A 6-digit email code completes sign-in.
               </p>
             </form>
           )}
 
-          {step === 2 && (
-            <form onSubmit={handleStep2Submit} className="space-y-4">
+          {current.step === 2 && (
+            <form key={`${role}-step2`} onSubmit={handleStep2Submit} className="space-y-4">
               <div className="flex items-start gap-2.5 text-xs text-ink bg-slate-50 border border-bo rounded-xl px-3.5 py-3">
                 <MailCheck className="w-4 h-4 text-forest shrink-0 mt-0.5" />
                 <div className="space-y-0.5 min-w-0">
                   <p className="font-semibold">Check your email inbox</p>
                   <p className="text-mu leading-relaxed">
-                    {otpNotice || `We sent a 6-digit verification code to ${maskedEmail || 'your approved email'}.`}
+                    {current.otpNotice || `We sent a 6-digit verification code to ${current.maskedEmail || 'your approved email'}.`}
                   </p>
                 </div>
               </div>
 
               <div className="space-y-1.5">
-                <label htmlFor="admin-otp" className="text-xs font-semibold text-ink block">
+                <label htmlFor={`${idPrefix}-otp`} className="text-xs font-semibold text-ink block">
                   6-Digit Verification Code
                 </label>
                 <input
-                  id="admin-otp"
+                  id={`${idPrefix}-otp`}
                   ref={otpInputRef}
                   type="text"
                   inputMode="numeric"
                   autoComplete="one-time-code"
                   placeholder="000000"
                   maxLength={6}
-                  value={otpCode}
-                  onChange={(e) => {
-                    setOtpCode(e.target.value.replace(/\D/g, '').slice(0, 6));
-                    setError('');
-                  }}
+                  value={current.otpCode}
+                  onChange={(e) =>
+                    patchRole(role, {
+                      otpCode: e.target.value.replace(/\D/g, '').slice(0, 6),
+                      error: '',
+                    })
+                  }
                   className="w-full min-h-[52px] px-4 py-3 border border-bo rounded-xl text-2xl font-bold tracking-[0.28em] text-center font-mono tabular-nums text-ink focus:outline-none focus:border-forest"
                 />
               </div>
 
-              {error && (
+              {current.error && (
                 <div role="alert" className="rounded-xl border border-red-200 bg-red-50 px-3 py-2.5 text-xs text-red-800 font-medium">
-                  {error}
+                  {current.error}
                 </div>
               )}
 
               <button
                 type="submit"
-                disabled={busy || otpCode.length !== 6}
+                disabled={current.busy || current.otpCode.length !== 6}
                 className="w-full min-h-[44px] bg-forest hover:bg-leaf disabled:opacity-60 text-white py-2.5 px-4 rounded-xl text-sm font-semibold transition-colors cursor-pointer"
               >
-                {busy ? 'Verifying…' : 'Verify & Sign In'}
+                {current.busy ? 'Verifying…' : 'Verify & Sign In'}
               </button>
 
               <div className="flex items-center justify-between gap-2 pt-1 text-xs">
                 <button
                   type="button"
-                  onClick={() => {
-                    setStep(1);
-                    setChallengeToken('');
-                    setOtpCode('');
-                    setOtpNotice('');
-                    setError('');
-                  }}
+                  onClick={() =>
+                    patchRole(role, {
+                      step: 1,
+                      challengeToken: '',
+                      otpCode: '',
+                      otpNotice: '',
+                      error: '',
+                    })
+                  }
                   className="inline-flex items-center gap-1.5 text-mu hover:text-ink font-semibold min-h-[40px] cursor-pointer"
                 >
                   <ArrowLeft className="w-3.5 h-3.5" />
@@ -485,11 +558,15 @@ export const AdminLoginModal: React.FC<AdminLoginModalProps> = ({
                 </button>
                 <button
                   type="button"
-                  disabled={cooldown > 0 || resending}
+                  disabled={current.cooldown > 0 || current.resending}
                   onClick={() => void handleResendCode()}
                   className="text-forest hover:underline disabled:text-mu disabled:no-underline font-semibold min-h-[40px] tabular-nums cursor-pointer"
                 >
-                  {resending ? 'Sending…' : cooldown > 0 ? `Resend code in ${cooldown}s` : 'Resend code'}
+                  {current.resending
+                    ? 'Sending…'
+                    : current.cooldown > 0
+                      ? `Resend code in ${current.cooldown}s`
+                      : 'Resend code'}
                 </button>
               </div>
             </form>
