@@ -956,6 +956,7 @@ export default function App() {
   const [signupUsername, setSignupUsername] = useState('');
   const [signupPassword, setSignupPassword] = useState('');
   const [signupWallet, setSignupWallet] = useState('');
+  const [signupAutofillLocked, setSignupAutofillLocked] = useState(true);
   const [signupOtpInput, setSignupOtpInput] = useState('');
   const [signupOtpSent, setSignupOtpSent] = useState(false);
   const [signupError, setSignupError] = useState('');
@@ -9572,79 +9573,123 @@ export default function App() {
                   </div>
                 )}
 
-                <div className="space-y-3">
+                <form
+                  autoComplete="off"
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    void handleSendSignupOtp();
+                  }}
+                  className="space-y-3"
+                >
                   <div className="space-y-1">
-                    <label className="text-xs text-mu font-semibold block">Full Name</label>
+                    <label htmlFor="cdf-signup-name" className="text-xs text-mu font-semibold block">Full Name</label>
                     <input
+                      id="cdf-signup-name"
+                      name="cdf-signup-full-name"
                       type="text"
+                      autoComplete="off"
+                      readOnly={signupAutofillLocked}
+                      onFocus={() => setSignupAutofillLocked(false)}
+                      onPointerDown={() => setSignupAutofillLocked(false)}
                       placeholder="e.g. Mary Mwansa"
                       value={signupName}
                       onChange={(e) => setSignupName(e.target.value)}
-                      className="w-full px-3 py-2 border border-bo rounded-xl text-sm focus:outline-none focus:border-amber-500"
+                      className="w-full px-3 py-2 border border-bo rounded-xl text-sm placeholder:text-slate-400 focus:outline-none focus:border-amber-500"
                     />
                   </div>
                   <div className="space-y-1">
-                    <label className="text-xs text-mu font-semibold block">Email Address</label>
+                    <label htmlFor="cdf-signup-email" className="text-xs text-mu font-semibold block">Email Address</label>
                     <input
+                      id="cdf-signup-email"
+                      name="cdf-signup-email-addr"
                       type="email"
                       inputMode="email"
+                      autoComplete="off"
                       autoCapitalize="none"
                       autoCorrect="off"
                       spellCheck={false}
+                      readOnly={signupAutofillLocked}
+                      onFocus={() => setSignupAutofillLocked(false)}
+                      onPointerDown={() => setSignupAutofillLocked(false)}
                       placeholder="e.g. mary@example.com"
                       value={signupEmail}
                       onChange={(e) => setSignupEmail(e.target.value)}
-                      className="w-full px-3 py-2 border border-bo rounded-xl text-sm focus:outline-none focus:border-amber-500"
+                      className="w-full px-3 py-2 border border-bo rounded-xl text-sm placeholder:text-slate-400 focus:outline-none focus:border-amber-500"
                     />
                   </div>
                   <div className="space-y-1">
-                    <label className="text-xs text-mu font-semibold block">Username (for quick login later — optional, defaults to your email prefix)</label>
+                    <label htmlFor="cdf-signup-username" className="text-xs text-mu font-semibold block">Username (for quick login later — optional, defaults to your email prefix)</label>
                     <input
+                      id="cdf-signup-username"
+                      name="cdf-signup-user-handle"
                       type="text"
+                      autoComplete="off"
+                      autoCapitalize="none"
+                      autoCorrect="off"
+                      spellCheck={false}
+                      readOnly={signupAutofillLocked}
+                      onFocus={() => setSignupAutofillLocked(false)}
+                      onPointerDown={() => setSignupAutofillLocked(false)}
                       placeholder="e.g. mary_mwansa"
                       value={signupUsername}
                       onChange={(e) => setSignupUsername(e.target.value)}
-                      className="w-full px-3 py-2 border border-bo rounded-xl text-sm focus:outline-none focus:border-amber-500"
+                      className="w-full px-3 py-2 border border-bo rounded-xl text-sm placeholder:text-slate-400 focus:outline-none focus:border-amber-500"
                     />
                   </div>
                   <div className="space-y-1">
-                    <label className="text-xs text-mu font-semibold block">Password (min 8 chars)</label>
+                    <label htmlFor="cdf-signup-password" className="text-xs text-mu font-semibold block">Password (min 8 chars)</label>
                     <input
+                      id="cdf-signup-password"
+                      name="cdf-signup-new-pw"
                       type="password"
-                      placeholder="••••••••"
+                      autoComplete="new-password"
+                      readOnly={signupAutofillLocked}
+                      onFocus={() => setSignupAutofillLocked(false)}
+                      onPointerDown={() => setSignupAutofillLocked(false)}
+                      placeholder="Minimum 8 characters"
                       value={signupPassword}
                       onChange={(e) => setSignupPassword(e.target.value)}
-                      className="w-full px-3 py-2 border border-bo rounded-xl text-sm focus:outline-none focus:border-amber-500"
+                      className="w-full px-3 py-2 border border-bo rounded-xl text-sm placeholder:text-slate-400 focus:outline-none focus:border-amber-500"
                     />
                   </div>
                   <div className="space-y-1">
-                    <label className="text-xs text-mu font-semibold block">Paying Wallet / Account Number (for audit match)</label>
+                    <label htmlFor="cdf-signup-wallet" className="text-xs text-mu font-semibold block">Paying Wallet / Account Number (for audit match)</label>
                     <input
+                      id="cdf-signup-wallet"
+                      name="cdf-signup-wallet-num"
                       type="text"
+                      autoComplete="off"
+                      readOnly={signupAutofillLocked}
+                      onFocus={() => setSignupAutofillLocked(false)}
+                      onPointerDown={() => setSignupAutofillLocked(false)}
                       placeholder="e.g. MoMo Number 096xxxxxxx"
                       value={signupWallet}
                       onChange={(e) => setSignupWallet(e.target.value)}
-                      className="w-full px-3 py-2 border border-bo rounded-xl text-sm focus:outline-none focus:border-amber-500"
+                      className="w-full px-3 py-2 border border-bo rounded-xl text-sm placeholder:text-slate-400 focus:outline-none focus:border-amber-500"
                     />
                   </div>
-                </div>
 
-                {signupError && <div className="text-xs text-red-600 bg-red-50 p-3 rounded-lg font-medium">{signupError}</div>}
+                  {signupError && <div className="text-xs text-red-600 bg-red-50 p-3 rounded-lg font-medium">{signupError}</div>}
 
-                <div className="flex gap-2 pt-2">
-                  <button
-                    onClick={() => setPricingStep(2)}
-                    className="flex-1 bg-white border border-bo text-ink rounded-xl py-2.5 text-xs font-semibold cursor-pointer"
-                  >
-                    Back
-                  </button>
-                  <button
-                    onClick={handleSendSignupOtp}
-                    className="flex-1 bg-amber-600 hover:bg-amber-500 text-white rounded-xl py-2.5 text-xs font-semibold cursor-pointer"
-                  >
-                    Sign Up
-                  </button>
-                </div>
+                  <div className="flex gap-2 pt-2">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSignupAutofillLocked(true);
+                        setPricingStep(2);
+                      }}
+                      className="flex-1 bg-white border border-bo text-ink rounded-xl py-2.5 text-xs font-semibold cursor-pointer"
+                    >
+                      Back
+                    </button>
+                    <button
+                      type="submit"
+                      className="flex-1 bg-amber-600 hover:bg-amber-500 text-white rounded-xl py-2.5 text-xs font-semibold cursor-pointer"
+                    >
+                      Sign Up
+                    </button>
+                  </div>
+                </form>
               </div>
             )}
 

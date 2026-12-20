@@ -25,10 +25,14 @@ export const CitizenLoginModal: React.FC<CitizenLoginModalProps> = ({
   const [identifier, setIdentifier] = useState('');
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
+  const [autofillLocked, setAutofillLocked] = useState(true);
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
 
   useEffect(() => {
+    setIdentifier('');
+    setPassword('');
+    setAutofillLocked(true);
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') onClose();
     };
@@ -88,52 +92,63 @@ export const CitizenLoginModal: React.FC<CitizenLoginModalProps> = ({
           </button>
         </div>
 
-        <form onSubmit={handleSubmit} className="p-5 space-y-4">
+        <form onSubmit={handleSubmit} autoComplete="off" className="p-5 space-y-4">
           <p className="text-xs text-mu leading-relaxed">
             Sign in with the email or username and password you used when creating your account.
           </p>
 
           <div className="space-y-1.5">
-            <label htmlFor="citizen-identifier" className="text-xs font-semibold text-ink block">
+            <label htmlFor="citizen-signin-id" className="text-xs font-semibold text-ink block">
               Email or Username
             </label>
             <input
-              id="citizen-identifier"
+              id="citizen-signin-id"
+              name="cdf-citizen-signin-id"
               type="text"
-              autoComplete="username"
+              autoComplete="off"
               autoCapitalize="none"
               autoCorrect="off"
               spellCheck={false}
-              placeholder="name@example.com or username"
+              readOnly={autofillLocked}
+              onFocus={() => setAutofillLocked(false)}
+              onPointerDown={() => setAutofillLocked(false)}
+              placeholder="e.g. mary@example.com or mary_mwansa"
               value={identifier}
               onChange={(e) => {
                 setIdentifier(e.target.value);
                 setError('');
               }}
-              className="w-full min-h-[44px] px-3 py-2.5 border border-bo rounded-xl text-sm text-ink focus:outline-none focus:border-forest"
+              className="w-full min-h-[44px] px-3 py-2.5 border border-bo rounded-xl text-sm text-ink placeholder:text-slate-400 focus:outline-none focus:border-forest"
             />
           </div>
 
           <div className="space-y-1.5">
-            <label htmlFor="citizen-password" className="text-xs font-semibold text-ink block">
+            <label htmlFor="citizen-signin-pw" className="text-xs font-semibold text-ink block">
               Password
             </label>
             <div className="relative">
               <input
-                id="citizen-password"
+                id="citizen-signin-pw"
+                name="cdf-citizen-signin-pw"
                 type={showPassword ? 'text' : 'password'}
-                autoComplete="current-password"
+                autoComplete="new-password"
+                readOnly={autofillLocked}
+                onFocus={() => setAutofillLocked(false)}
+                onPointerDown={() => setAutofillLocked(false)}
                 placeholder="Enter your password"
                 value={password}
                 onChange={(e) => {
                   setPassword(e.target.value);
                   setError('');
                 }}
-                className="w-full min-h-[44px] pl-3 pr-11 py-2.5 border border-bo rounded-xl text-sm text-ink focus:outline-none focus:border-forest"
+                className="w-full min-h-[44px] pl-3 pr-11 py-2.5 border border-bo rounded-xl text-sm text-ink placeholder:text-slate-400 focus:outline-none focus:border-forest"
               />
               <button
                 type="button"
-                onClick={() => setShowPassword((prev) => !prev)}
+                onClick={() => {
+                  setAutofillLocked(false);
+                  setShowPassword((prev) => !prev);
+                }}
                 aria-label={showPassword ? 'Hide password' : 'Show password'}
                 className="absolute right-1.5 top-1/2 -translate-y-1/2 w-9 h-9 inline-flex items-center justify-center text-mu hover:text-ink cursor-pointer"
               >
