@@ -652,14 +652,30 @@ describe('server security cryptography & vault', () => {
     const wrongConst = findRenderAdminByCredentials(accounts, 'Constituency Admin', 'lead@kabwata.gov.zm', 'KabPass#2026', 'Munali');
     assert.equal(wrongConst.ok, false);
 
-    // Missing email or password return NOT_READY
+    // Missing email or password return NOT_READY internally with uniform generic message
     const missingEmail = findRenderAdminByCredentials(accounts, 'Constituency Admin', 'munali.lead', 'MunPass#2026', 'Munali');
     assert.equal(missingEmail.ok, false);
-    if (!missingEmail.ok) assert.equal(missingEmail.code, 'NOT_READY');
+    if (!missingEmail.ok) {
+      assert.equal(missingEmail.code, 'NOT_READY');
+      assert.equal(missingEmail.error, 'Invalid credentials.');
+    }
 
     const missingPw = findRenderAdminByCredentials(accounts, 'Constituency Admin', 'matero@gov.zm', 'Anything', 'Matero');
     assert.equal(missingPw.ok, false);
-    if (!missingPw.ok) assert.equal(missingPw.code, 'NOT_READY');
+    if (!missingPw.ok) {
+      assert.equal(missingPw.code, 'NOT_READY');
+      assert.equal(missingPw.error, 'Invalid credentials.');
+    }
+
+    // Outer quotes around Render env values are stripped safely
+    const quoted = loadRenderAdminAccounts({
+      adminUsername: '"nat.admin"',
+      adminPasscode: '"QuotedPass#1"',
+      adminEmail: '"nat@cdf.gov.zm"',
+      constituencyAccountsRaw: '"Kabwata:kab.admin:kab@gov.zm:KabPass#9"',
+    });
+    assert.equal(findRenderAdminByCredentials(quoted, 'Admin', 'nat.admin', 'QuotedPass#1').ok, true);
+    assert.equal(findRenderAdminByCredentials(quoted, 'Constituency Admin', 'kab.admin', 'KabPass#9', 'Kabwata').ok, true);
   });
 
   it('revokes Render admin sessions immediately when removed, disabled, or password/email changes', () => {

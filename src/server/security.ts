@@ -117,19 +117,32 @@ const SIMPLE_EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
  * Legacy CONSTITUENCY_ADMIN_ALLOWLIST (Constituency:email) entries appear as read-only
  * "needs_password" rows so they cannot sign in until a username and password are set in Render.
  */
+function stripOuterQuotes(raw: string): string {
+  const trimmed = String(raw || "").trim();
+  if (
+    trimmed.length >= 2 &&
+    ((trimmed.startsWith('"') && trimmed.endsWith('"')) ||
+      (trimmed.startsWith("'") && trimmed.endsWith("'")))
+  ) {
+    return trimmed.slice(1, -1).trim();
+  }
+  return trimmed;
+}
+
 export function loadRenderAdminAccounts(env?: RenderAdminEnvInput): RenderAdminRecord[] {
   const accounts: RenderAdminRecord[] = [];
 
   // 1. National Administrator
-  const displayUsername = String(env?.adminUsername ?? process.env.ADMIN_USERNAME ?? "admin").trim() || "admin";
+  const displayUsername =
+    stripOuterQuotes(env?.adminUsername ?? process.env.ADMIN_USERNAME ?? "admin") || "admin";
   const username = displayUsername.toLowerCase();
-  const password = String(env?.adminPasscode ?? process.env.ADMIN_PASSCODE ?? "").trim();
-  const email = String(
+  const password = stripOuterQuotes(env?.adminPasscode ?? process.env.ADMIN_PASSCODE ?? "");
+  const email = stripOuterQuotes(
     env?.adminEmail ?? process.env.ADMIN_EMAIL ?? env?.emailAdminTo ?? process.env.EMAIL_ADMIN_TO ?? ""
-  )
-    .trim()
-    .toLowerCase();
-  const name = String(env?.adminName ?? process.env.ADMIN_NAME ?? "National Administrator").trim() || "National Administrator";
+  ).toLowerCase();
+  const name =
+    stripOuterQuotes(env?.adminName ?? process.env.ADMIN_NAME ?? "National Administrator") ||
+    "National Administrator";
   const validEmail = SIMPLE_EMAIL_RE.test(email) ? email : "";
 
   if (password || validEmail) {
@@ -148,7 +161,9 @@ export function loadRenderAdminAccounts(env?: RenderAdminEnvInput): RenderAdminR
   }
 
   // 2. Constituency Administrators (CONSTITUENCY_ADMIN_ACCOUNTS = Constituency:username:email:password)
-  const rawAccounts = String(env?.constituencyAccountsRaw ?? process.env.CONSTITUENCY_ADMIN_ACCOUNTS ?? "");
+  const rawAccounts = stripOuterQuotes(
+    env?.constituencyAccountsRaw ?? process.env.CONSTITUENCY_ADMIN_ACCOUNTS ?? ""
+  );
   const coveredKeys = new Set<string>();
   const seenAccountIds = new Set<string>();
 
@@ -191,7 +206,9 @@ export function loadRenderAdminAccounts(env?: RenderAdminEnvInput): RenderAdminR
   }
 
   // 3. Legacy read-only allowlist rows (cannot sign in until username & password exist in CONSTITUENCY_ADMIN_ACCOUNTS)
-  const rawLegacy = String(env?.constituencyAllowlistRaw ?? process.env.CONSTITUENCY_ADMIN_ALLOWLIST ?? "");
+  const rawLegacy = stripOuterQuotes(
+    env?.constituencyAllowlistRaw ?? process.env.CONSTITUENCY_ADMIN_ALLOWLIST ?? ""
+  );
   for (const entry of parseEnvConstituencyAllowlist(rawLegacy)) {
     const pairKey = `${entry.constituencyKey}::${entry.email}`;
     if (coveredKeys.has(pairKey)) continue;
@@ -270,7 +287,7 @@ export function findRenderAdminByCredentials(
     return {
       ok: false,
       code: "INVALID_CREDENTIALS",
-      error: "Credentials do not match any preloaded administrator account.",
+      error: "Invalid credentials.",
     };
   }
 
@@ -278,25 +295,18 @@ export function findRenderAdminByCredentials(
   const ordered = [...candidates].sort((a, b) => (a.status === "ready" ? -1 : b.status === "ready" ? 1 : 0));
   const candidate = ordered[0];
 
-  if (candidate.status === "needs_password") {
+  if (candidate.status === "needs_password" || candidate.status === "needs_email") {
     return {
       ok: false,
       code: "NOT_READY",
-      error: "This account does not have a preloaded password configured on the server yet. Update it in Render.",
-    };
-  }
-  if (candidate.status === "needs_email") {
-    return {
-      ok: false,
-      code: "NOT_READY",
-      error: "This account does not have a preloaded verification email configured on the server yet. Update it in Render.",
+      error: "Invalid credentials.",
     };
   }
   if (!verifySecretConstantTime(cleanPw, candidate.password)) {
     return {
       ok: false,
       code: "INVALID_CREDENTIALS",
-      error: "Credentials do not match any preloaded administrator account.",
+      error: "Invalid credentials.",
     };
   }
 
@@ -316,7 +326,7 @@ export function evaluateRenderAdminSession(
     return {
       active: false,
       code: "ACCOUNT_REMOVED",
-      error: "This administrator role is no longer active. Contact the National Administrator.",
+      error: "Your session is no longer active. Please sign in again.",
     };
   }
 
@@ -333,14 +343,14 @@ export function evaluateRenderAdminSession(
     return {
       active: false,
       code: "ACCOUNT_REMOVED",
-      error: "This account is no longer preloaded in Render. Contact the National Administrator.",
+      error: "Your session is no longer active. Please sign in again.",
     };
   }
   if (record.status !== "ready") {
     return {
       active: false,
       code: "ACCOUNT_DISABLED",
-      error: "This account is missing required login settings in Render. Contact the National Administrator.",
+      error: "Your session is no longer active. Contact the administrator.",
     };
   }
   const expectedFp = computeRenderCredentialFingerprint(record);
@@ -348,7 +358,7 @@ export function evaluateRenderAdminSession(
     return {
       active: false,
       code: "CREDENTIALS_CHANGED",
-      error: "Your administrator credentials were updated in Render. Please sign in again.",
+      error: "Your credentials were updated. Please sign in again.",
     };
   }
 

@@ -127,7 +127,7 @@ export const AdminLoginModal: React.FC<AdminLoginModalProps> = ({
         setPassword('');
         setStep(2);
       } else {
-        setError(data?.error || result.error || 'Could not verify credentials.');
+        setError(data?.error || 'Invalid credentials.');
         if (result.status === 429 && data?.retryAfterSeconds) {
           setCooldown(Math.max(1, Number(data.retryAfterSeconds)));
         }
@@ -221,7 +221,7 @@ export const AdminLoginModal: React.FC<AdminLoginModalProps> = ({
           signedInUser.constituency || ''
         );
       } else {
-        setError(data?.error || result.error || 'Incorrect or expired verification code.');
+        setError(data?.error || 'Invalid or expired verification code.');
         if (
           data?.locked ||
           data?.code === 'CHALLENGE_EXPIRED' ||
@@ -256,7 +256,7 @@ export const AdminLoginModal: React.FC<AdminLoginModalProps> = ({
                 Administrator Sign In
               </h3>
               <p className="text-xs text-mu leading-snug">
-                Step {step} of 2 · {step === 1 ? 'Verify preloaded credentials' : 'Verify email code'}
+                Step {step} of 2 · {step === 1 ? 'Enter credentials' : 'Verify email code'}
               </p>
             </div>
           </div>
@@ -416,7 +416,7 @@ export const AdminLoginModal: React.FC<AdminLoginModalProps> = ({
               </button>
 
               <p className="text-xs text-mu leading-relaxed text-center">
-                A 6-digit verification code is always required after checking your credentials.
+                A 6-digit email verification code is required after signing in.
               </p>
             </form>
           )}
@@ -498,7 +498,7 @@ export const AdminLoginModal: React.FC<AdminLoginModalProps> = ({
           {/* Subtle Footer */}
           <div className="pt-3 border-t border-bo space-y-2 text-center">
             <p className="text-[11px] text-mu leading-relaxed">
-              Administrator accounts and passwords are managed centrally on the server.
+              Authorized administrators only.
             </p>
             {onSwitchToCitizenLogin && (
               <button

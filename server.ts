@@ -664,7 +664,7 @@ async function startServer() {
       if (!cleanId || !password) {
         return res.status(400).json({
           ok: false,
-          error: "Enter your preloaded username or email and password.",
+          error: "Enter your username or email and password.",
         });
       }
       if (requestedRole === "Constituency Admin" && !constituency) {
@@ -681,7 +681,7 @@ async function startServer() {
         return res.status(429).json({
           ok: false,
           code: "ACCOUNT_LOCKED",
-          error: `Too many failed attempts. Account temporarily locked for ${Math.ceil(lockState.retryAfterSeconds / 60)} minute(s).`,
+          error: "Too many attempts. Please try again later.",
         });
       }
 
@@ -689,15 +689,17 @@ async function startServer() {
       const lookup = findRenderAdminByCredentials(accounts, requestedRole, identifier, password, constituency);
       if (lookup.ok === false) {
         if (lookup.code === "NOT_READY") {
-          return res.status(403).json({ ok: false, code: lookup.code, error: lookup.error });
+          console.warn(
+            `[Auth] Admin sign-in blocked (role=${requestedRole}): matched entry is missing password or email in environment configuration.`
+          );
         }
         const fail = loginLockout.recordFailure(lockoutKey);
         return res.status(401).json({
           ok: false,
           code: "INVALID_CREDENTIALS",
           error: fail.locked
-            ? "Account temporarily locked for 15 minutes after repeated failed attempts."
-            : `${lookup.error} (${fail.remainingAttempts} attempt(s) before lockout).`,
+            ? "Too many attempts. Please try again later."
+            : "Invalid credentials.",
         });
       }
 
@@ -730,7 +732,7 @@ async function startServer() {
         return res.status(503).json({
           ok: false,
           code: "EMAIL_UNAVAILABLE",
-          error: "Verification email could not be sent right now. Check email delivery settings on the server.",
+          error: "Could not send verification code right now. Please try again later.",
         });
       }
 
@@ -886,7 +888,9 @@ async function startServer() {
         return res.status(401).json({
           ok: false,
           code: verified.locked ? "OTP_LOCKED" : "INVALID_OTP",
-          error: verified.error,
+          error: verified.locked
+            ? "Too many attempts. Please sign in again."
+            : "Invalid or expired verification code.",
           locked: verified.locked,
         });
       }
@@ -2550,7 +2554,17 @@ Rules:
   }
 
   app.listen(PORT, "0.0.0.0", () => {
-    console.log(`CDF Tracker Server running on http://localhost:${PORT}`);
+    const bootAccounts = loadRenderAdminAccounts();
+    const natReady = bootAccounts.some((a) => a.role === "Admin" && a.status === "ready");
+    const constReady = bootAccounts.filter((a) => a.role === "Constituency Admin" && a.status === "ready").length;
+    const constIncomplete = bootAccounts.filter((a) => a.role === "Constituency Admin" && a.status !== "ready").length;
+    const emailReady = Boolean(
+      (process.env.SMTP_HOST?.trim() && process.env.SMTP_USER?.trim() && process.env.SMTP_PASS?.trim()) ||
+        process.env.RESEND_API_KEY?.trim()
+    );
+    console.log(
+      `CDF Tracker Server running on http://localhost:${PORT} [auth: national=${natReady ? "ready" : "missing"}, constituency_ready=${constReady}, constituency_incomplete=${constIncomplete}, email=${emailReady ? "ready" : "missing"}]`
+    );
   });
 }
 
