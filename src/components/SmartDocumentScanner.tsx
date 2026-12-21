@@ -18,6 +18,7 @@ import {
   formatZambianNrc,
   normalizeTrackingSearchQuery,
 } from '../lib/trackingCode';
+import { resolvePublicDashboardBaseUrl } from '../lib/statusTracker';
 
 export type SmartScanContext = 'tracking' | 'application' | 'receipt' | 'tender';
 
@@ -439,8 +440,8 @@ export const SmartDocumentScanner: React.FC<SmartDocumentScannerProps> = ({
           setScanResult(null);
           setOpen(true);
         }}
-        className={`inline-flex items-center justify-center gap-1.5 rounded-lg border border-bo bg-slate-50 hover:bg-emerald-50 hover:border-forest/50 text-ink font-semibold transition-colors cursor-pointer whitespace-nowrap shrink-0 no-print ${
-          compact ? 'px-2.5 py-1.5 text-[11px]' : 'px-3.5 py-2.5 text-xs'
+        className={`inline-flex items-center justify-center gap-1.5 rounded-lg border border-bo bg-slate-50 hover:bg-emerald-50 hover:border-forest/50 active:scale-[0.98] text-ink font-semibold transition-all cursor-pointer whitespace-nowrap shrink-0 no-print ${
+          compact ? 'min-h-[36px] px-2.5 py-1.5 text-[11px]' : 'min-h-[44px] px-3.5 py-2.5 text-xs'
         }`}
       >
         <ScanLine className="w-3.5 h-3.5 text-forest shrink-0" />
@@ -449,7 +450,7 @@ export const SmartDocumentScanner: React.FC<SmartDocumentScannerProps> = ({
 
       {open && typeof document !== 'undefined' && createPortal(
         <div
-          className="fixed inset-0 z-[110] bg-slate-950/70 backdrop-blur-[2px] flex items-center justify-center p-4 animate-modal-backdrop"
+          className="fixed inset-0 z-[110] bg-slate-950/75 backdrop-blur-[2px] flex items-end sm:items-center justify-center p-0 sm:p-4 animate-modal-backdrop"
           role="dialog"
           aria-modal="true"
           aria-label={resolvedTitle}
@@ -460,17 +461,20 @@ export const SmartDocumentScanner: React.FC<SmartDocumentScannerProps> = ({
           }}
         >
           <div
-            className="w-full max-w-2xl bg-white rounded-xl border border-bo shadow-2xl overflow-hidden max-h-[92vh] flex flex-col animate-modal-panel"
+            className="w-full max-w-2xl bg-white rounded-t-2xl sm:rounded-2xl border border-bo shadow-2xl overflow-hidden max-h-[92dvh] flex flex-col animate-modal-panel"
             onClick={(e) => e.stopPropagation()}
           >
+            <div className="sm:hidden pt-2 pb-1 bg-slate-900 flex justify-center shrink-0" aria-hidden="true">
+              <span className="w-10 h-1 rounded-full bg-slate-600" />
+            </div>
             {/* Header */}
-            <div className="px-5 py-4 bg-slate-900 text-white flex items-start justify-between gap-3 shrink-0">
-              <div className="space-y-0.5">
+            <div className="px-4 sm:px-5 py-3.5 sm:py-4 bg-slate-900 text-white flex items-start justify-between gap-3 shrink-0">
+              <div className="space-y-0.5 min-w-0">
                 <div className="flex items-center gap-2 text-[11px] font-mono font-semibold text-emerald-300 uppercase tracking-wider">
                   <ScanLine className="w-3.5 h-3.5 shrink-0" />
                   <span>Smart Verification &amp; Document OCR</span>
                 </div>
-                <h3 className="font-serif font-bold text-lg text-white">{resolvedTitle}</h3>
+                <h3 className="font-serif font-bold text-base sm:text-lg text-white leading-snug">{resolvedTitle}</h3>
                 <p className="text-xs text-slate-300">{resolvedSubtitle}</p>
               </div>
               <button
@@ -480,45 +484,55 @@ export const SmartDocumentScanner: React.FC<SmartDocumentScannerProps> = ({
                   setOpen(false);
                 }}
                 aria-label="Close smart scanner"
-                className="p-1.5 rounded-lg text-slate-300 hover:text-white hover:bg-slate-800 cursor-pointer shrink-0"
+                className="min-w-[40px] min-h-[40px] inline-flex items-center justify-center rounded-lg text-slate-300 hover:text-white hover:bg-slate-800 cursor-pointer shrink-0"
               >
-                <X className="w-4 h-4" />
+                <X className="w-5 h-5" />
               </button>
             </div>
 
             {/* Body */}
-            <div className="p-5 space-y-4 overflow-y-auto">
+            <div className="p-4 sm:p-5 space-y-4 overflow-y-auto overscroll-contain pb-[max(1.25rem,env(safe-area-inset-bottom))]">
               {/* Mode Switcher */}
-              <div className="flex flex-wrap gap-1 p-1 bg-slate-100 border border-bo rounded-lg text-xs">
+              <div
+                role="tablist"
+                aria-label="Document scanner input mode"
+                className="flex overflow-x-auto tab-scrollbar gap-1 p-1 bg-slate-100 border border-bo rounded-lg text-xs"
+              >
                 <button
                   type="button"
+                  role="tab"
+                  aria-selected={mode === 'upload'}
                   onClick={() => setMode('upload')}
-                  className={`flex-1 py-2 px-3 rounded-md font-semibold inline-flex items-center justify-center gap-1.5 cursor-pointer whitespace-nowrap ${
+                  className={`flex-1 min-h-[44px] sm:min-h-[38px] py-2 px-3 rounded-md font-semibold inline-flex items-center justify-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0 transition-colors ${
                     mode === 'upload' ? 'bg-white text-forest shadow-sm' : 'text-mu hover:text-ink'
                   }`}
                 >
-                  <Upload className="w-3.5 h-3.5" />
-                  <span>Upload NRC / Doc / PDF</span>
+                  <Upload className="w-3.5 h-3.5 shrink-0" />
+                  <span>Upload NRC / Doc</span>
                 </button>
                 <button
                   type="button"
+                  role="tab"
+                  aria-selected={mode === 'camera'}
                   onClick={() => setMode('camera')}
-                  className={`flex-1 py-2 px-3 rounded-md font-semibold inline-flex items-center justify-center gap-1.5 cursor-pointer whitespace-nowrap ${
+                  className={`flex-1 min-h-[44px] sm:min-h-[38px] py-2 px-3 rounded-md font-semibold inline-flex items-center justify-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0 transition-colors ${
                     mode === 'camera' ? 'bg-white text-forest shadow-sm' : 'text-mu hover:text-ink'
                   }`}
                 >
-                  <Camera className="w-3.5 h-3.5" />
-                  <span>Camera QR &amp; Card Scan</span>
+                  <Camera className="w-3.5 h-3.5 shrink-0" />
+                  <span>Camera QR Scan</span>
                 </button>
                 <button
                   type="button"
+                  role="tab"
+                  aria-selected={mode === 'paste'}
                   onClick={() => setMode('paste')}
-                  className={`flex-1 py-2 px-3 rounded-md font-semibold inline-flex items-center justify-center gap-1.5 cursor-pointer whitespace-nowrap ${
+                  className={`flex-1 min-h-[44px] sm:min-h-[38px] py-2 px-3 rounded-md font-semibold inline-flex items-center justify-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0 transition-colors ${
                     mode === 'paste' ? 'bg-white text-forest shadow-sm' : 'text-mu hover:text-ink'
                   }`}
                 >
-                  <ClipboardPaste className="w-3.5 h-3.5" />
-                  <span>Paste QR Link / Text</span>
+                  <ClipboardPaste className="w-3.5 h-3.5 shrink-0" />
+                  <span>Paste QR Link</span>
                 </button>
               </div>
 
@@ -623,7 +637,7 @@ export const SmartDocumentScanner: React.FC<SmartDocumentScannerProps> = ({
                     rows={4}
                     value={pastedText}
                     onChange={(e) => setPastedText(e.target.value)}
-                    placeholder="e.g. http://zambia-cdf-tracker-system.netlify.app/dashboard?track=TRK-REQ-010-A5WP or Applicant Mwansa Chola NRC 234561/10/1 Phone 0977451209"
+                    placeholder={`e.g. ${resolvePublicDashboardBaseUrl()}?track=TRK-REQ-010-A5WP or Applicant Mwansa Chola NRC 234561/10/1 Phone 0977451209`}
                     className="w-full p-3 border border-bo rounded-lg text-xs font-mono bg-slate-50 focus:bg-white focus:outline-none focus:border-forest"
                   />
                   <div className="flex flex-wrap items-center justify-end gap-2">

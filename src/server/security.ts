@@ -1668,16 +1668,20 @@ export function createRestrictiveCorsMiddleware(port: number): express.RequestHa
     .map((o) => o.trim().replace(/\/+$/, ""))
     .filter(Boolean);
   const appUrl = (process.env.APP_URL || "").trim().replace(/\/+$/, "");
+  const publicAppUrl = (process.env.VITE_PUBLIC_APP_URL || process.env.PUBLIC_APP_URL || "")
+    .trim()
+    .replace(/\/+$/, "");
+  // Set ALLOWED_ORIGINS or VITE_PUBLIC_APP_URL on Render to your exact Cloudflare Workers/Pages domain.
   const allowedSet = new Set<string>([
     ...configured,
     ...(appUrl ? [appUrl] : []),
+    ...(publicAppUrl ? [publicAppUrl] : []),
     `http://localhost:${port}`,
     `http://127.0.0.1:${port}`,
     "http://localhost",
     "https://localhost",
     "capacitor://localhost",
-    "https://zambia-cdf-tracker-system.netlify.app",
-    "http://zambia-cdf-tracker-system.netlify.app",
+    "https://zambia-cdf-tracker.kabandal386.workers.dev",
     "https://ais-pre-iw33kgityouqvxwqlr5nxc-212864734033.europe-west1.run.app",
     "https://ais-dev-iw33kgityouqvxwqlr5nxc-212864734033.europe-west1.run.app",
   ]);

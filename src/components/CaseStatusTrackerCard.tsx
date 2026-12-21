@@ -1,9 +1,10 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowRight,
   CheckCircle2,
   Clock,
   FileCheck2,
+  FileSpreadsheet,
   Landmark,
   QrCode,
   Search,
@@ -20,6 +21,8 @@ import {
   TrackedSubmissionKind,
   TrackedSubmissionResult,
 } from '../lib/statusTracker';
+import { normalizeTrackingSearchQuery } from '../lib/trackingCode';
+import { CaseLedgerModal } from './CaseLedgerModal';
 import { QrVerificationPass } from './QrVerificationPass';
 import { SmartDocumentScanner, SmartScanResult } from './SmartDocumentScanner';
 
@@ -32,6 +35,7 @@ interface CaseStatusTrackerCardProps {
   recentRefs: RecentSubmissionRef[];
   externalTrackRef?: string | null;
   onOpenLiveDashboard?: (refId: string) => void;
+  onInspectProject?: (project: Project) => void;
   title?: string;
   subtitle?: string;
 }
@@ -44,6 +48,21 @@ const KIND_LABEL: Record<TrackedSubmissionKind, string> = {
   project: 'CDF Registry Project',
 };
 
+function findLinkedProject(item: TrackedSubmissionResult, projects: Project[]): Project | null {
+  if (!projects || projects.length === 0) return null;
+  if (item.kind === 'project') {
+    return projects.find((p) => p.id === item.id) || null;
+  }
+  if (item.linkedProjectId) {
+    const byLinked = projects.find((p) => p.id === item.linkedProjectId);
+    if (byLinked) return byLinked;
+  }
+  if (item.kind === 'request') {
+    return projects.find((p) => p.sourceRequestId === item.id) || null;
+  }
+  return null;
+}
+
 export const CaseStatusTrackerCard: React.FC<CaseStatusTrackerCardProps> = ({
   applications,
   requests,
@@ -53,19 +72,39 @@ export const CaseStatusTrackerCard: React.FC<CaseStatusTrackerCardProps> = ({
   recentRefs,
   externalTrackRef,
   onOpenLiveDashboard,
+  onInspectProject,
   title = 'Track Application, Request, Tender Bid, Project & Report Status',
-  subtitle = 'Check real-time approval status (Approved, Rejected, or Under Review), system presence, and desk progression using your Tracking Code (TRK-...), Reference ID, QR Pass, NRC/TPIN, or Email.',
+  subtitle = 'Check real-time approval status (Approved, Rejected, or Under Review) and open the Project Ledger Sheet · Synchronized Registry for any Tracking Code (TRK-...), Reference ID, QR Pass, NRC/TPIN, or Email.',
 }) => {
   const [query, setQuery] = useState(externalTrackRef || '');
   const [submittedQuery, setSubmittedQuery] = useState(externalTrackRef || '');
+  const [emptySubmitWarning, setEmptySubmitWarning] = useState(false);
   const [scanCandidateQueries, setScanCandidateQueries] = useState<string[] | null>(null);
   const [lastScanInfo, setLastScanInfo] = useState<SmartScanResult | null>(null);
   const [openQrById, setOpenQrById] = useState<Record<string, boolean>>({});
+  const [activeLedgerItem, setActiveLedgerItem] = useState<TrackedSubmissionResult | null>(null);
+  const lastAutoOpenedRef = useRef<string | null>(null);
+  const resultsAnchorRef = useRef<HTMLDivElement | null>(null);
+
+  const openLedgerForResult = useCallback(
+    (item: TrackedSubmissionResult) => {
+      const linkedProj = findLinkedProject(item, projects);
+      if (linkedProj && onInspectProject) {
+        setActiveLedgerItem(null);
+        onInspectProject(linkedProj);
+        return;
+      }
+      setActiveLedgerItem(item);
+    },
+    [projects, onInspectProject]
+  );
 
   useEffect(() => {
     if (externalTrackRef && externalTrackRef.trim()) {
-      setQuery(externalTrackRef.trim());
-      setSubmittedQuery(externalTrackRef.trim());
+      const clean = normalizeTrackingSearchQuery(externalTrackRef.trim());
+      setQuery(clean);
+      setSubmittedQuery(clean);
+      setEmptySubmitWarning(false);
       setScanCandidateQueries(null);
       setLastScanInfo(null);
     }
@@ -86,32 +125,74 @@ export const CaseStatusTrackerCard: React.FC<CaseStatusTrackerCardProps> = ({
     return items;
   }, [recentRefs, applications, requests, reports, tenderBids, projects]);
 
+  const stores = useMemo(
+    () => ({ applications, requests, reports, tenderBids, projects }),
+    [applications, requests, reports, tenderBids, projects]
+  );
+
   const results: TrackedSubmissionResult[] = useMemo(() => {
     if (scanCandidateQueries && scanCandidateQueries.length > 0) {
-      return lookupCitizenSubmissionsMulti(scanCandidateQueries, {
-        applications,
-        requests,
-        reports,
-        tenderBids,
-        projects,
-      }).results;
+      return lookupCitizenSubmissionsMulti(scanCandidateQueries, stores).results;
     }
     if (!submittedQuery.trim()) return [];
-    return lookupCitizenSubmissions(submittedQuery, { applications, requests, reports, tenderBids, projects });
-  }, [submittedQuery, scanCandidateQueries, applications, requests, reports, tenderBids, projects]);
+    return lookupCitizenSubmissions(submittedQuery, stores);
+  }, [submittedQuery, scanCandidateQueries, stores]);
+
+  // Auto-open Project Ledger Sheet when landing from a QR ?track= deep link once data hydrates
+  useEffect(() => {
+    const rawExt = (externalTrackRef || '').trim();
+    if (!rawExt) return;
+    const key = normalizeTrackingSearchQuery(rawExt).toLowerCase();
+    if (!key || lastAutoOpenedRef.current === key) return;
+    const matched = lookupCitizenSubmissions(rawExt, stores);
+    if (matched.length === 0) return;
+    lastAutoOpenedRef.current = key;
+    openLedgerForResult(matched[0]);
+  }, [externalTrackRef, stores, openLedgerForResult]);
+
+  const runLookupAndOpenLedger = (rawInput: string) => {
+    const trimmed = rawInput.trim();
+    if (!trimmed) {
+      setEmptySubmitWarning(true);
+      setSubmittedQuery('');
+      return;
+    }
+    const clean = normalizeTrackingSearchQuery(trimmed);
+    setEmptySubmitWarning(false);
+    setScanCandidateQueries(null);
+    setLastScanInfo(null);
+    setQuery(clean);
+    setSubmittedQuery(clean);
+
+    const found = lookupCitizenSubmissions(clean, stores);
+    if (found.length === 1) {
+      openLedgerForResult(found[0]);
+    } else if (found.length > 1) {
+      const lower = clean.toLowerCase();
+      const exactMatch = found.find(
+        (r) => r.trackingCode.toLowerCase() === lower || r.id.toLowerCase() === lower
+      );
+      if (exactMatch) {
+        openLedgerForResult(exactMatch);
+      } else {
+        window.setTimeout(() => {
+          resultsAnchorRef.current?.scrollIntoView?.({ behavior: 'smooth', block: 'nearest' });
+        }, 60);
+      }
+    } else {
+      window.setTimeout(() => {
+        resultsAnchorRef.current?.scrollIntoView?.({ behavior: 'smooth', block: 'nearest' });
+      }, 60);
+    }
+  };
 
   const handleSearch = (e: React.FormEvent) => {
     e.preventDefault();
-    setScanCandidateQueries(null);
-    setLastScanInfo(null);
-    setSubmittedQuery(query.trim());
+    runLookupAndOpenLedger(query);
   };
 
   const handleQuickLookup = (id: string) => {
-    setScanCandidateQueries(null);
-    setLastScanInfo(null);
-    setQuery(id);
-    setSubmittedQuery(id);
+    runLookupAndOpenLedger(id);
   };
 
   const handleSmartScanApplied = (scan: SmartScanResult) => {
@@ -126,31 +207,32 @@ export const CaseStatusTrackerCard: React.FC<CaseStatusTrackerCardProps> = ({
       scan.suggestedQuery,
     ].filter((v) => v && v.trim().length >= 3);
 
-    const multi = lookupCitizenSubmissionsMulti(candidates, {
-      applications,
-      requests,
-      reports,
-      tenderBids,
-      projects,
-    });
+    const multi = lookupCitizenSubmissionsMulti(candidates, stores);
     const displayQuery = multi.matchedQuery || scan.suggestedQuery || candidates[0] || '';
+    setEmptySubmitWarning(false);
     setLastScanInfo(scan);
     setScanCandidateQueries(candidates.length > 0 ? candidates : null);
     setQuery(displayQuery);
     setSubmittedQuery(displayQuery);
+
+    if (multi.results.length >= 1) {
+      openLedgerForResult(multi.results[0]);
+    }
   };
 
   const handleClear = () => {
     setQuery('');
     setSubmittedQuery('');
+    setEmptySubmitWarning(false);
     setScanCandidateQueries(null);
     setLastScanInfo(null);
+    setActiveLedgerItem(null);
   };
 
   return (
     <section
       data-testid="citizen-case-status-tracker"
-      className="bg-white border border-bo rounded-xl p-6 space-y-5"
+      className="bg-white border border-bo rounded-xl p-4 sm:p-6 space-y-4 sm:space-y-5"
     >
       <div className="flex flex-wrap items-start justify-between gap-3 border-b border-bo pb-4">
         <div className="space-y-1">
@@ -175,22 +257,25 @@ export const CaseStatusTrackerCard: React.FC<CaseStatusTrackerCardProps> = ({
             id="citizen-case-tracker-input"
             type="text"
             value={query}
-            onChange={(e) => setQuery(e.target.value)}
+            onChange={(e) => {
+              setQuery(e.target.value);
+              if (emptySubmitWarning) setEmptySubmitWarning(false);
+            }}
             placeholder="Enter Tracking Code (TRK-...), Reference ID (APP-001, REQ-001, P001), NRC/TPIN, or Email"
-            className="w-full pl-9 pr-9 py-2.5 border border-bo rounded-lg text-xs text-ink bg-slate-50 focus:bg-white focus:outline-none focus:border-forest"
+            className="w-full min-h-[44px] pl-9 pr-10 py-2.5 border border-bo rounded-lg text-xs sm:text-sm text-ink bg-slate-50 focus:bg-white focus:outline-none focus:border-forest"
           />
           {query && (
             <button
               type="button"
               onClick={handleClear}
               aria-label="Clear status lookup query"
-              className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 text-mu hover:text-ink cursor-pointer"
+              className="absolute right-1.5 top-1/2 -translate-y-1/2 min-w-[36px] min-h-[36px] inline-flex items-center justify-center rounded-md text-mu hover:text-ink hover:bg-slate-200/70 cursor-pointer"
             >
-              <X className="w-3.5 h-3.5" />
+              <X className="w-4 h-4" />
             </button>
           )}
         </div>
-        <div className="flex flex-wrap items-center gap-2 shrink-0">
+        <div className="grid grid-cols-1 sm:flex sm:flex-wrap items-stretch sm:items-center gap-2 shrink-0">
           <SmartDocumentScanner
             scanContext="tracking"
             buttonLabel="Scan NRC / Doc / QR"
@@ -198,13 +283,19 @@ export const CaseStatusTrackerCard: React.FC<CaseStatusTrackerCardProps> = ({
           />
           <button
             type="submit"
-            className="px-4 py-2.5 rounded-lg bg-forest hover:bg-leaf text-white text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap shrink-0 inline-flex items-center justify-center gap-1.5"
+            className="min-h-[44px] px-4 py-2.5 rounded-lg bg-forest hover:bg-leaf active:scale-[0.98] text-white text-xs font-semibold transition-all cursor-pointer whitespace-nowrap shrink-0 inline-flex items-center justify-center gap-1.5"
           >
             <span>Check Case Status</span>
             <ArrowRight className="w-3.5 h-3.5" />
           </button>
         </div>
       </form>
+
+      {emptySubmitWarning && (
+        <p className="text-xs text-amber-800 bg-amber-50 border border-amber-200 rounded-lg px-3.5 py-2.5">
+          Enter a Tracking Code (for example <span className="font-mono font-semibold">TRK-P001-...</span>), Reference ID (<span className="font-mono font-semibold">P001</span>, <span className="font-mono font-semibold">APP-001</span>, <span className="font-mono font-semibold">REQ-001</span>), NRC/TPIN, or Email to open its Project Ledger Sheet.
+        </p>
+      )}
 
       {lastScanInfo && (
         <div
@@ -233,8 +324,8 @@ export const CaseStatusTrackerCard: React.FC<CaseStatusTrackerCardProps> = ({
       )}
 
       {(recentRefs.length > 0 || sampleRefs.length > 0) && (
-        <div className="flex flex-wrap items-center gap-2 text-xs no-print">
-          <span className="text-mu font-medium">
+        <div className="flex items-center gap-2 text-xs no-print overflow-x-auto tab-scrollbar pb-1">
+          <span className="text-mu font-medium whitespace-nowrap shrink-0">
             {recentRefs.length > 0 ? 'Your saved references:' : 'Quick lookup:'}
           </span>
           {sampleRefs.map((refItem) => (
@@ -242,7 +333,7 @@ export const CaseStatusTrackerCard: React.FC<CaseStatusTrackerCardProps> = ({
               key={refItem.id}
               type="button"
               onClick={() => handleQuickLookup(refItem.id)}
-              className="px-2.5 py-1 rounded-md border border-bo bg-slate-50 hover:bg-slate-100 text-ink font-mono text-[11px] transition-colors cursor-pointer whitespace-nowrap shrink-0"
+              className="min-h-[36px] px-3 py-1.5 rounded-md border border-bo bg-slate-50 hover:bg-emerald-50 hover:border-forest/40 active:scale-[0.98] text-ink font-mono text-[11px] transition-all cursor-pointer whitespace-nowrap shrink-0"
             >
               {refItem.label}
             </button>
@@ -251,19 +342,37 @@ export const CaseStatusTrackerCard: React.FC<CaseStatusTrackerCardProps> = ({
       )}
 
       {submittedQuery && (
-        <div className="border-t border-bo pt-4 space-y-4">
+        <div ref={resultsAnchorRef} className="border-t border-bo pt-4 space-y-4">
           {submittedQuery.length < 3 ? (
             <p className="text-xs text-amber-800 bg-amber-50 border border-amber-200 rounded-lg px-3.5 py-2.5">
-              Enter at least 3 characters (Reference ID, full NRC, or Email address) to search.
+              Enter at least 3 characters (Tracking Code, Reference ID, full NRC, or Email address) to search.
             </p>
           ) : results.length === 0 ? (
-            <div className="text-xs text-mu bg-slate-50 border border-bo rounded-lg px-4 py-3.5">
-              No matching record found for <span className="font-mono font-semibold text-ink">&ldquo;{submittedQuery}&rdquo;</span>. Verify your exact Reference ID (such as <span className="font-mono">APP-001</span> or <span className="font-mono">REQ-001</span>) or full NRC / email.
+            <div className="text-xs text-mu bg-slate-50 border border-bo rounded-lg px-4 py-3.5 space-y-2">
+              <p>
+                No matching record found for <span className="font-mono font-semibold text-ink">&ldquo;{submittedQuery}&rdquo;</span>. Verify your exact Tracking Code (for example <span className="font-mono">TRK-P001-...</span>), Reference ID (<span className="font-mono">P001</span>, <span className="font-mono">APP-001</span>, or <span className="font-mono">REQ-001</span>), NRC/TPIN, or Email.
+              </p>
+              {sampleRefs.length > 0 && (
+                <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+                  <span className="text-[11px] font-medium text-ink">Try a live record:</span>
+                  {sampleRefs.slice(0, 3).map((refItem) => (
+                    <button
+                      key={`hint-${refItem.id}`}
+                      type="button"
+                      onClick={() => handleQuickLookup(refItem.id)}
+                      className="px-2 py-1 rounded border border-bo bg-white hover:bg-emerald-50 hover:border-forest/40 font-mono text-[11px] text-forest cursor-pointer"
+                    >
+                      {refItem.id}
+                    </button>
+                  ))}
+                </div>
+              )}
             </div>
           ) : (
             <div className="divide-y divide-bo border border-bo rounded-lg bg-slate-50/40">
               {results.map((item) => {
                 const decision = resolveCitizenDecisionBadge(item.status, item.pipelineStage);
+                const linkedProj = findLinkedProject(item, projects);
                 const qrExpanded = Boolean(openQrById[item.id] ?? (results.length === 1 && externalTrackRef));
                 const bannerStyle =
                   decision.category === 'Approved'
@@ -279,7 +388,7 @@ export const CaseStatusTrackerCard: React.FC<CaseStatusTrackerCardProps> = ({
                       data-testid={`live-decision-banner-${item.id}`}
                       className={`border rounded-lg px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs ${bannerStyle}`}
                     >
-                      <div className="flex items-center gap-2">
+                      <div className="flex items-center gap-2 min-w-0">
                         {decision.category === 'Approved' ? (
                           <CheckCircle2 className="w-4 h-4 text-emerald-700 shrink-0" />
                         ) : decision.category === 'Rejected' ? (
@@ -287,7 +396,7 @@ export const CaseStatusTrackerCard: React.FC<CaseStatusTrackerCardProps> = ({
                         ) : (
                           <Clock className="w-4 h-4 text-amber-700 shrink-0" />
                         )}
-                        <div>
+                        <div className="min-w-0">
                           <strong className="font-mono uppercase tracking-wider">
                             {decision.category}
                           </strong>
@@ -295,19 +404,31 @@ export const CaseStatusTrackerCard: React.FC<CaseStatusTrackerCardProps> = ({
                           <span>{decision.headline}</span>
                         </div>
                       </div>
-                      <button
-                        type="button"
-                        onClick={() =>
-                          setOpenQrById((prev) => ({
-                            ...prev,
-                            [item.id]: !qrExpanded,
-                          }))
-                        }
-                        className="px-2.5 py-1 rounded-md border border-current/25 bg-white/80 hover:bg-white text-[11px] font-semibold inline-flex items-center gap-1.5 cursor-pointer no-print"
-                      >
-                        <QrCode className="w-3.5 h-3.5 shrink-0" />
-                        <span>{qrExpanded ? 'Hide QR Pass' : 'Show / Print QR Pass'}</span>
-                      </button>
+                      <div className="flex flex-wrap items-center gap-2 no-print">
+                        <button
+                          type="button"
+                          data-testid={`open-ledger-sheet-${item.id}`}
+                          onClick={() => openLedgerForResult(item)}
+                          className="min-h-[40px] sm:min-h-[34px] px-3 py-1.5 rounded-md bg-slate-900 hover:bg-slate-800 text-white active:scale-[0.98] text-[11px] font-semibold inline-flex items-center gap-1.5 cursor-pointer transition-all whitespace-nowrap"
+                        >
+                          <FileSpreadsheet className="w-3.5 h-3.5 shrink-0 text-emerald-300" />
+                          <span>{linkedProj ? 'Open Project Ledger Sheet' : 'Open Ledger Sheet'}</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setOpenQrById((prev) => ({
+                              ...prev,
+                              [item.id]: !qrExpanded,
+                            }))
+                          }
+                          aria-expanded={qrExpanded}
+                          className="min-h-[40px] sm:min-h-[34px] px-3 py-1.5 rounded-md border border-current/25 bg-white/85 hover:bg-white active:scale-[0.98] text-[11px] font-semibold inline-flex items-center gap-1.5 cursor-pointer transition-all whitespace-nowrap"
+                        >
+                          <QrCode className="w-3.5 h-3.5 shrink-0" />
+                          <span>{qrExpanded ? 'Hide QR Pass' : 'Show / Print QR Pass'}</span>
+                        </button>
+                      </div>
                     </div>
 
                     {item.adminDecisionNote && (
@@ -336,7 +457,13 @@ export const CaseStatusTrackerCard: React.FC<CaseStatusTrackerCardProps> = ({
                           <span aria-hidden="true">·</span>
                           <span className="font-mono tabular-nums">{item.date}</span>
                         </div>
-                        <h4 className="font-semibold text-sm text-ink truncate">{item.title}</h4>
+                        <button
+                          type="button"
+                          onClick={() => openLedgerForResult(item)}
+                          className="font-semibold text-sm text-ink hover:text-forest hover:underline text-left cursor-pointer block truncate max-w-full"
+                        >
+                          {item.title}
+                        </button>
                       </div>
                       <div className="text-right shrink-0">
                         <span
@@ -437,6 +564,23 @@ export const CaseStatusTrackerCard: React.FC<CaseStatusTrackerCardProps> = ({
             </div>
           )}
         </div>
+      )}
+
+      {activeLedgerItem && (
+        <CaseLedgerModal
+          item={activeLedgerItem}
+          linkedProject={findLinkedProject(activeLedgerItem, projects)}
+          onOpenLinkedProject={
+            onInspectProject
+              ? (proj) => {
+                  setActiveLedgerItem(null);
+                  onInspectProject(proj);
+                }
+              : undefined
+          }
+          onOpenLiveDashboard={onOpenLiveDashboard}
+          onClose={() => setActiveLedgerItem(null)}
+        />
       )}
     </section>
   );

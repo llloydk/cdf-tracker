@@ -230,7 +230,7 @@ test('buildMergedSupportTrackers preserves all applicant NRC, phone, email & cat
   assert.equal(
     matchesSupportTrackerQuery(
       reqComputed,
-      `http://zambia-cdf-tracker-system.netlify.app/dashboard?track=${fullReqCode}`
+      `https://zambia-cdf-tracker.kabandal386.workers.dev/dashboard?track=${fullReqCode}`
     ),
     true
   );

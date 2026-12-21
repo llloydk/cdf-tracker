@@ -359,14 +359,20 @@ export default function App() {
     return parseTrackingRefFromUrl(window.location.search, window.location.pathname);
   });
 
-  // Navigation & Tabs (persisted in sessionStorage so mobile camera/picker tab reloads resume seamlessly)
+  // Navigation & Tabs (persisted in sessionStorage + synced with URL ?tab= / /dashboard?track= for all devices)
   const [activeTab, setActiveTab] = useState<'projects' | 'constituencies' | 'ward_meetings' | 'contractors' | 'analytics' | 'report' | 'requests' | 'announcements' | 'support' | 'dashboard' | 'pricing' | 'admin'>(() => {
     try {
-      if (
-        typeof window !== 'undefined' &&
-        isDashboardRouteInUrl(window.location.search, window.location.pathname)
-      ) {
-        return 'dashboard';
+      if (typeof window !== 'undefined') {
+        if (isDashboardRouteInUrl(window.location.search, window.location.pathname)) {
+          return 'dashboard';
+        }
+        const urlTab = new URLSearchParams(window.location.search).get('tab');
+        if (
+          urlTab &&
+          ['projects', 'constituencies', 'ward_meetings', 'contractors', 'analytics', 'report', 'requests', 'announcements', 'support', 'dashboard', 'pricing'].includes(urlTab)
+        ) {
+          return urlTab as any;
+        }
       }
       const saved = sessionStorage.getItem('cdf_active_tab');
       if (
@@ -381,7 +387,7 @@ export default function App() {
     } catch {}
     return 'projects';
   });
-  const [showMobileNav, setShowMobileNav] = useState(true);
+  const [showMobileNav, setShowMobileNav] = useState(false);
   const tabsScrollRef = useRef<HTMLDivElement | null>(null);
   const [canScrollTabsLeft, setCanScrollTabsLeft] = useState(false);
   const [canScrollTabsRight, setCanScrollTabsRight] = useState(false);
@@ -398,6 +404,30 @@ export default function App() {
     const el = tabsScrollRef.current;
     if (!el) return;
     el.scrollBy({ left: delta, behavior: 'smooth' });
+  }, []);
+
+  const handleTabRailKeyDown = useCallback((e: React.KeyboardEvent<HTMLDivElement>) => {
+    const keys = ['ArrowRight', 'ArrowLeft', 'Home', 'End'];
+    if (!keys.includes(e.key)) return;
+    const container = e.currentTarget;
+    const buttons: HTMLButtonElement[] = Array.from(
+      container.querySelectorAll<HTMLButtonElement>('[role="tab"]')
+    );
+    if (buttons.length === 0) return;
+    const currentIndex = buttons.findIndex((btn) => btn === document.activeElement);
+    let nextIndex = currentIndex;
+    if (e.key === 'ArrowRight') nextIndex = currentIndex < 0 ? 0 : (currentIndex + 1) % buttons.length;
+    else if (e.key === 'ArrowLeft') nextIndex = currentIndex < 0 ? buttons.length - 1 : (currentIndex - 1 + buttons.length) % buttons.length;
+    else if (e.key === 'Home') nextIndex = 0;
+    else if (e.key === 'End') nextIndex = buttons.length - 1;
+    e.preventDefault();
+    const targetBtn = buttons[nextIndex];
+    if (!targetBtn) return;
+    targetBtn.focus();
+    targetBtn.click();
+    if (typeof targetBtn.scrollIntoView === 'function') {
+      targetBtn.scrollIntoView({ behavior: 'smooth', inline: 'nearest', block: 'nearest' });
+    }
   }, []);
   const [appToast, setAppToast] = useState<{ type: 'success' | 'error' | 'info'; message: string } | null>(null);
   const showToast = (message: string, type: 'success' | 'error' | 'info' = 'info') => {
@@ -1517,10 +1547,62 @@ export default function App() {
     }
   }, [mergedAllProjects, currentUser]);
 
-  // Persist tab & modal state so mobile activity/camera switches resume on the exact view
+  // Persist tab state & sync shareable URL query parameter so tabs/QR links work across devices
   useEffect(() => {
     try { sessionStorage.setItem('cdf_active_tab', activeTab); } catch {}
-  }, [activeTab]);
+    setShowMobileNav(false);
+    if (typeof window === 'undefined') return;
+    try {
+      const url = new URL(window.location.href);
+      if (activeTab === 'dashboard') {
+        url.pathname = '/dashboard';
+        url.searchParams.delete('tab');
+        if (externalTrackRef) url.searchParams.set('track', externalTrackRef);
+      } else if (activeTab === 'admin') {
+        // Keep admin route out of shareable public URLs
+        return;
+      } else {
+        if (url.pathname.replace(/\/+$/, '').toLowerCase().startsWith('/dashboard')) {
+          url.pathname = '/';
+        }
+        url.searchParams.delete('track');
+        if (activeTab === 'projects') {
+          url.searchParams.delete('tab');
+        } else {
+          url.searchParams.set('tab', activeTab);
+        }
+      }
+      const nextUrl = `${url.pathname}${url.search}${url.hash}`;
+      const curUrl = `${window.location.pathname}${window.location.search}${window.location.hash}`;
+      if (nextUrl !== curUrl) {
+        window.history.replaceState({}, '', nextUrl);
+      }
+    } catch {}
+  }, [activeTab, externalTrackRef]);
+
+  // Support browser back/forward navigation & dynamic QR route changes
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const onPopState = () => {
+      const trackRef = parseTrackingRefFromUrl(window.location.search, window.location.pathname);
+      if (trackRef || isDashboardRouteInUrl(window.location.search, window.location.pathname)) {
+        setExternalTrackRef(trackRef);
+        setActiveTab('dashboard');
+        return;
+      }
+      const urlTab = new URLSearchParams(window.location.search).get('tab');
+      if (
+        urlTab &&
+        ['projects', 'constituencies', 'ward_meetings', 'contractors', 'analytics', 'report', 'requests', 'announcements', 'support', 'pricing'].includes(urlTab)
+      ) {
+        setActiveTab(urlTab as any);
+      } else {
+        setActiveTab('projects');
+      }
+    };
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
+  }, []);
 
   // Keep top tab scrollbar and arrow controls synced with viewport width & visible tabs
   useEffect(() => {
@@ -7392,10 +7474,11 @@ export default function App() {
 
             <button
               type="button"
-              onClick={() => setShowMobileNav(!showMobileNav)}
-              aria-label={showMobileNav ? 'Hide navigation menu' : 'Show navigation menu'}
+              onClick={() => setShowMobileNav((prev) => !prev)}
+              aria-label={showMobileNav ? 'Close all sections menu' : 'Open all sections menu'}
               aria-expanded={showMobileNav}
-              className="md:hidden p-2 rounded-lg text-slate-300 hover:text-white hover:bg-slate-800 transition-colors cursor-pointer"
+              aria-controls="mobile-sections-drawer"
+              className="md:hidden min-w-[44px] min-h-[44px] inline-flex items-center justify-center rounded-lg text-slate-300 hover:text-white hover:bg-slate-800 active:scale-[0.96] transition-all cursor-pointer"
             >
               {showMobileNav ? <X className="w-5 h-5" /> : <Menu className="w-5 h-5" />}
             </button>
@@ -7434,97 +7517,124 @@ export default function App() {
         )}
       </AnimatePresence>
 
-      {/* WORKSPACE TAB RAIL */}
+      {/* WORKSPACE TAB RAIL (scrollable on all devices + keyboard arrow navigation + mobile All-Sections drawer) */}
       <nav
         aria-label="Primary portal sections"
-        className={`bg-white border-b border-bo sticky top-16 z-40 transition-colors ${
-          showMobileNav ? 'block' : 'hidden md:block'
-        }`}
+        className="bg-white border-b border-bo sticky top-16 z-40 transition-colors"
       >
         <div className="max-w-7xl mx-auto relative flex items-center">
           {canScrollTabsLeft && (
-            <button
-              type="button"
-              onClick={() => scrollTabsBy(-220)}
-              aria-label="Scroll navigation tabs left"
-              className="shrink-0 px-2 py-3 bg-white border-r border-bo text-slate-600 hover:text-ink hover:bg-slate-50 transition-colors cursor-pointer z-10"
-            >
-              <ChevronLeft className="w-4 h-4" />
-            </button>
+            <>
+              <button
+                type="button"
+                onClick={() => scrollTabsBy(-240)}
+                aria-label="Scroll navigation tabs left"
+                className="shrink-0 min-w-[40px] min-h-[44px] inline-flex items-center justify-center bg-white border-r border-bo text-slate-600 hover:text-ink hover:bg-slate-50 active:bg-slate-100 transition-colors cursor-pointer z-20"
+              >
+                <ChevronLeft className="w-4 h-4" />
+              </button>
+              <div
+                aria-hidden="true"
+                className="pointer-events-none absolute left-10 top-0 bottom-0 w-6 bg-gradient-to-r from-white to-transparent z-10"
+              />
+            </>
           )}
           <div
             ref={tabsScrollRef}
             onScroll={updateTabScrollButtons}
-            className="flex-1 overflow-x-auto tab-scrollbar scroll-smooth"
+            className="flex-1 overflow-x-auto tab-scrollbar scroll-smooth overscroll-x-contain"
           >
-            <div className="px-3 md:px-6 flex flex-row items-center gap-1 min-w-max">
+            <div
+              role="tablist"
+              aria-label="Portal section tabs"
+              onKeyDown={handleTabRailKeyDown}
+              className="px-2 sm:px-3 md:px-6 flex flex-row items-center gap-0.5 sm:gap-1 min-w-max"
+            >
               <button
+                type="button"
+                role="tab"
+                aria-selected={activeTab === 'projects'}
                 data-tab-id="projects"
                 onClick={() => setActiveTab('projects')}
-                className={`flex items-center gap-1.5 px-3 py-3 text-xs sm:text-sm border-b-2 whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
+                className={`min-h-[44px] flex items-center gap-1.5 px-3 py-2.5 text-xs sm:text-sm border-b-2 whitespace-nowrap shrink-0 transition-colors cursor-pointer active:bg-slate-100 ${
                   activeTab === 'projects'
-                    ? 'border-forest text-forest font-semibold'
-                    : 'border-transparent text-mu hover:text-ink font-medium'
+                    ? 'border-forest text-forest bg-emerald-50/50 font-semibold'
+                    : 'border-transparent text-mu hover:text-ink hover:bg-slate-50 font-medium'
                 }`}
               >
                 <FileText className="w-4 h-4 shrink-0" />
                 <span>Projects</span>
               </button>
               <button
+                type="button"
+                role="tab"
+                aria-selected={activeTab === 'constituencies'}
                 data-tab-id="constituencies"
                 onClick={() => setActiveTab('constituencies')}
-                className={`flex items-center gap-1.5 px-3 py-3 text-xs sm:text-sm border-b-2 whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
+                className={`min-h-[44px] flex items-center gap-1.5 px-3 py-2.5 text-xs sm:text-sm border-b-2 whitespace-nowrap shrink-0 transition-colors cursor-pointer active:bg-slate-100 ${
                   activeTab === 'constituencies'
-                    ? 'border-forest text-forest font-semibold'
-                    : 'border-transparent text-mu hover:text-ink font-medium'
+                    ? 'border-forest text-forest bg-emerald-50/50 font-semibold'
+                    : 'border-transparent text-mu hover:text-ink hover:bg-slate-50 font-medium'
                 }`}
               >
                 <MapPin className="w-4 h-4 shrink-0" />
                 <span>Constituencies &amp; Rankings</span>
               </button>
               <button
+                type="button"
+                role="tab"
+                aria-selected={activeTab === 'ward_meetings'}
                 data-tab-id="ward_meetings"
                 onClick={() => setActiveTab('ward_meetings')}
-                className={`flex items-center gap-1.5 px-3 py-3 text-xs sm:text-sm border-b-2 whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
+                className={`min-h-[44px] flex items-center gap-1.5 px-3 py-2.5 text-xs sm:text-sm border-b-2 whitespace-nowrap shrink-0 transition-colors cursor-pointer active:bg-slate-100 ${
                   activeTab === 'ward_meetings'
-                    ? 'border-forest text-forest font-semibold'
-                    : 'border-transparent text-mu hover:text-ink font-medium'
+                    ? 'border-forest text-forest bg-emerald-50/50 font-semibold'
+                    : 'border-transparent text-mu hover:text-ink hover:bg-slate-50 font-medium'
                 }`}
               >
                 <Calendar className="w-4 h-4 shrink-0" />
                 <span>Ward Meetings</span>
               </button>
               <button
+                type="button"
+                role="tab"
+                aria-selected={activeTab === 'contractors'}
                 data-tab-id="contractors"
                 onClick={() => setActiveTab('contractors')}
-                className={`flex items-center gap-1.5 px-3 py-3 text-xs sm:text-sm border-b-2 whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
+                className={`min-h-[44px] flex items-center gap-1.5 px-3 py-2.5 text-xs sm:text-sm border-b-2 whitespace-nowrap shrink-0 transition-colors cursor-pointer active:bg-slate-100 ${
                   activeTab === 'contractors'
-                    ? 'border-forest text-forest font-semibold'
-                    : 'border-transparent text-mu hover:text-ink font-medium'
+                    ? 'border-forest text-forest bg-emerald-50/50 font-semibold'
+                    : 'border-transparent text-mu hover:text-ink hover:bg-slate-50 font-medium'
                 }`}
               >
                 <Building2 className="w-4 h-4 shrink-0" />
                 <span>Contractors</span>
               </button>
               <button
+                type="button"
+                role="tab"
+                aria-selected={activeTab === 'analytics'}
                 data-tab-id="analytics"
                 onClick={() => setActiveTab('analytics')}
-                className={`flex items-center gap-1.5 px-3 py-3 text-xs sm:text-sm border-b-2 whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
+                className={`min-h-[44px] flex items-center gap-1.5 px-3 py-2.5 text-xs sm:text-sm border-b-2 whitespace-nowrap shrink-0 transition-colors cursor-pointer active:bg-slate-100 ${
                   activeTab === 'analytics'
-                    ? 'border-forest text-forest font-semibold'
-                    : 'border-transparent text-mu hover:text-ink font-medium'
+                    ? 'border-forest text-forest bg-emerald-50/50 font-semibold'
+                    : 'border-transparent text-mu hover:text-ink hover:bg-slate-50 font-medium'
                 }`}
               >
                 <BarChart3 className="w-4 h-4 shrink-0" />
                 <span>Analytics</span>
               </button>
               <button
+                type="button"
+                role="tab"
+                aria-selected={activeTab === 'announcements'}
                 data-tab-id="announcements"
                 onClick={() => setActiveTab('announcements')}
-                className={`flex items-center gap-1.5 px-3 py-3 text-xs sm:text-sm border-b-2 whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
+                className={`min-h-[44px] flex items-center gap-1.5 px-3 py-2.5 text-xs sm:text-sm border-b-2 whitespace-nowrap shrink-0 transition-colors cursor-pointer active:bg-slate-100 ${
                   activeTab === 'announcements'
-                    ? 'border-forest text-forest font-semibold'
-                    : 'border-transparent text-mu hover:text-ink font-medium'
+                    ? 'border-forest text-forest bg-emerald-50/50 font-semibold'
+                    : 'border-transparent text-mu hover:text-ink hover:bg-slate-50 font-medium'
                 }`}
               >
                 <Megaphone className="w-4 h-4 shrink-0" />
@@ -7537,62 +7647,75 @@ export default function App() {
               <span className="h-5 w-px bg-bo mx-1 shrink-0" aria-hidden="true" />
 
               <button
+                type="button"
+                role="tab"
+                aria-selected={activeTab === 'support'}
                 data-tab-id="support"
                 onClick={() => setActiveTab('support')}
-                className={`flex items-center gap-1.5 px-3 py-3 text-xs sm:text-sm border-b-2 whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
+                className={`min-h-[44px] flex items-center gap-1.5 px-3 py-2.5 text-xs sm:text-sm border-b-2 whitespace-nowrap shrink-0 transition-colors cursor-pointer active:bg-slate-100 ${
                   activeTab === 'support'
-                    ? 'border-forest text-forest font-semibold'
-                    : 'border-transparent text-mu hover:text-ink font-medium'
+                    ? 'border-forest text-forest bg-emerald-50/50 font-semibold'
+                    : 'border-transparent text-mu hover:text-ink hover:bg-slate-50 font-medium'
                 }`}
               >
                 <HandHeart className="w-4 h-4 shrink-0" />
                 <span>Apply Support</span>
               </button>
-              {(citizenAccount || currentUser) && (
-                <button
-                  data-tab-id="dashboard"
-                  onClick={() => setActiveTab('dashboard')}
-                  className={`flex items-center gap-1.5 px-3 py-3 text-xs sm:text-sm border-b-2 whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
-                    activeTab === 'dashboard'
-                      ? 'border-forest text-forest font-semibold'
-                      : 'border-transparent text-mu hover:text-ink font-medium'
-                  }`}
-                >
-                  <LayoutDashboard className="w-4 h-4 shrink-0" />
-                  <span>My Dashboard</span>
-                </button>
-              )}
               <button
+                type="button"
+                role="tab"
+                aria-selected={activeTab === 'dashboard'}
+                data-tab-id="dashboard"
+                onClick={() => setActiveTab('dashboard')}
+                className={`min-h-[44px] flex items-center gap-1.5 px-3 py-2.5 text-xs sm:text-sm border-b-2 whitespace-nowrap shrink-0 transition-colors cursor-pointer active:bg-slate-100 ${
+                  activeTab === 'dashboard'
+                    ? 'border-forest text-forest bg-emerald-50/50 font-semibold'
+                    : 'border-transparent text-mu hover:text-ink hover:bg-slate-50 font-medium'
+                }`}
+              >
+                <LayoutDashboard className="w-4 h-4 shrink-0" />
+                <span>{(citizenAccount || currentUser) ? 'My Dashboard' : 'Track QR'}</span>
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={activeTab === 'requests'}
                 data-tab-id="requests"
                 onClick={() => setActiveTab('requests')}
-                className={`flex items-center gap-1.5 px-3 py-3 text-xs sm:text-sm border-b-2 whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
+                className={`min-h-[44px] flex items-center gap-1.5 px-3 py-2.5 text-xs sm:text-sm border-b-2 whitespace-nowrap shrink-0 transition-colors cursor-pointer active:bg-slate-100 ${
                   activeTab === 'requests'
-                    ? 'border-forest text-forest font-semibold'
-                    : 'border-transparent text-mu hover:text-ink font-medium'
+                    ? 'border-forest text-forest bg-emerald-50/50 font-semibold'
+                    : 'border-transparent text-mu hover:text-ink hover:bg-slate-50 font-medium'
                 }`}
               >
                 <Lightbulb className="w-4 h-4 shrink-0" />
                 <span>Request Project</span>
               </button>
               <button
+                type="button"
+                role="tab"
+                aria-selected={activeTab === 'report'}
                 data-tab-id="report"
                 onClick={() => setActiveTab('report')}
-                className={`flex items-center gap-1.5 px-3 py-3 text-xs sm:text-sm border-b-2 whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
+                className={`min-h-[44px] flex items-center gap-1.5 px-3 py-2.5 text-xs sm:text-sm border-b-2 whitespace-nowrap shrink-0 transition-colors cursor-pointer active:bg-slate-100 ${
                   activeTab === 'report'
-                    ? 'border-red-700 text-red-700 font-semibold'
-                    : 'border-transparent text-mu hover:text-ink font-medium'
+                    ? 'border-red-700 text-red-700 bg-red-50/60 font-semibold'
+                    : 'border-transparent text-mu hover:text-ink hover:bg-slate-50 font-medium'
                 }`}
               >
                 <ShieldAlert className="w-4 h-4 shrink-0" />
                 <span>Report Misuse</span>
               </button>
               <button
+                type="button"
+                role="tab"
+                aria-selected={activeTab === 'pricing'}
                 data-tab-id="pricing"
                 onClick={() => setActiveTab('pricing')}
-                className={`flex items-center gap-1.5 px-3 py-3 text-xs sm:text-sm border-b-2 whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
+                className={`min-h-[44px] flex items-center gap-1.5 px-3 py-2.5 text-xs sm:text-sm border-b-2 whitespace-nowrap shrink-0 transition-colors cursor-pointer active:bg-slate-100 ${
                   activeTab === 'pricing'
-                    ? 'border-forest text-forest font-semibold'
-                    : 'border-transparent text-mu hover:text-ink font-medium'
+                    ? 'border-forest text-forest bg-emerald-50/50 font-semibold'
+                    : 'border-transparent text-mu hover:text-ink hover:bg-slate-50 font-medium'
                 }`}
               >
                 <Gem className="w-4 h-4 shrink-0" />
@@ -7602,12 +7725,15 @@ export default function App() {
                 <>
                   <span className="h-5 w-px bg-bo mx-1 shrink-0" aria-hidden="true" />
                   <button
+                    type="button"
+                    role="tab"
+                    aria-selected={activeTab === 'admin'}
                     data-tab-id="admin"
                     onClick={() => setActiveTab('admin')}
-                    className={`flex items-center gap-1.5 px-3 py-3 text-xs sm:text-sm border-b-2 whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
+                    className={`min-h-[44px] flex items-center gap-1.5 px-3 py-2.5 text-xs sm:text-sm border-b-2 whitespace-nowrap shrink-0 transition-colors cursor-pointer active:bg-slate-100 ${
                       activeTab === 'admin'
-                        ? 'border-forest text-forest font-semibold'
-                        : 'border-transparent text-mu hover:text-ink font-medium'
+                        ? 'border-forest text-forest bg-emerald-50/50 font-semibold'
+                        : 'border-transparent text-mu hover:text-ink hover:bg-slate-50 font-medium'
                     }`}
                   >
                     <Shield className="w-4 h-4 shrink-0" />
@@ -7623,16 +7749,77 @@ export default function App() {
             </div>
           </div>
           {canScrollTabsRight && (
-            <button
-              type="button"
-              onClick={() => scrollTabsBy(220)}
-              aria-label="Scroll navigation tabs right"
-              className="shrink-0 px-2 py-3 bg-white border-l border-bo text-slate-600 hover:text-ink hover:bg-slate-50 transition-colors cursor-pointer z-10"
-            >
-              <ChevronRight className="w-4 h-4" />
-            </button>
+            <>
+              <div
+                aria-hidden="true"
+                className="pointer-events-none absolute right-10 top-0 bottom-0 w-6 bg-gradient-to-l from-white to-transparent z-10"
+              />
+              <button
+                type="button"
+                onClick={() => scrollTabsBy(240)}
+                aria-label="Scroll navigation tabs right"
+                className="shrink-0 min-w-[40px] min-h-[44px] inline-flex items-center justify-center bg-white border-l border-bo text-slate-600 hover:text-ink hover:bg-slate-50 active:bg-slate-100 transition-colors cursor-pointer z-20"
+              >
+                <ChevronRight className="w-4 h-4" />
+              </button>
+            </>
           )}
         </div>
+
+        {/* Mobile All-Sections Quick-Jump Drawer */}
+        <AnimatePresence>
+          {showMobileNav && (
+            <motion.div
+              id="mobile-sections-drawer"
+              initial={{ opacity: 0, height: 0 }}
+              animate={{ opacity: 1, height: 'auto' }}
+              exit={{ opacity: 0, height: 0 }}
+              transition={{ duration: 0.18, ease: [0.22, 1, 0.36, 1] }}
+              className="md:hidden border-t border-bo bg-slate-50 overflow-hidden"
+            >
+              <div className="p-3 grid grid-cols-2 gap-2">
+                {([
+                  { id: 'projects', label: 'Projects', icon: FileText },
+                  { id: 'constituencies', label: 'Constituencies', icon: MapPin },
+                  { id: 'ward_meetings', label: 'Ward Meetings', icon: Calendar },
+                  { id: 'contractors', label: 'Contractors', icon: Building2 },
+                  { id: 'analytics', label: 'Analytics', icon: BarChart3 },
+                  { id: 'announcements', label: `Announcements${activeAnnouncements.length ? ` (${activeAnnouncements.length})` : ''}`, icon: Megaphone },
+                  { id: 'support', label: 'Apply Support', icon: HandHeart },
+                  { id: 'dashboard', label: (citizenAccount || currentUser) ? 'My Dashboard' : 'Track QR Pass', icon: LayoutDashboard },
+                  { id: 'requests', label: 'Request Project', icon: Lightbulb },
+                  { id: 'report', label: 'Report Misuse', icon: ShieldAlert },
+                  { id: 'pricing', label: 'Pricing', icon: Gem },
+                  ...(currentUser ? [{ id: 'admin', label: 'Admin Console', icon: Shield }] : []),
+                ] as const).map((item) => {
+                  const Icon = item.icon;
+                  const isActive = activeTab === item.id;
+                  return (
+                    <button
+                      key={item.id}
+                      type="button"
+                      onClick={() => {
+                        setActiveTab(item.id as any);
+                        setShowMobileNav(false);
+                        window.scrollTo({ top: 0, behavior: 'smooth' });
+                      }}
+                      className={`min-h-[44px] px-3 py-2 rounded-lg border text-xs font-semibold flex items-center gap-2 text-left transition-all active:scale-[0.98] cursor-pointer ${
+                        isActive
+                          ? item.id === 'report'
+                            ? 'bg-red-700 text-white border-red-700'
+                            : 'bg-forest text-white border-forest'
+                          : 'bg-white text-ink border-bo hover:bg-emerald-50'
+                      }`}
+                    >
+                      <Icon className="w-4 h-4 shrink-0" />
+                      <span className="truncate">{item.label}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            </motion.div>
+          )}
+        </AnimatePresence>
       </nav>
 
       {/* OFFLINE PWA, QUEUE SYNC, WATCHLIST & LOW-BANDWIDTH BAR */}
@@ -9882,6 +10069,7 @@ export default function App() {
                   recentRefs={recentSubmissionRefs}
                   externalTrackRef={externalTrackRef}
                   onOpenLiveDashboard={openLiveStatusDashboard}
+                  onInspectProject={(proj) => setSelectedProject(proj)}
                 />
               </div>
             </div>
@@ -10612,8 +10800,10 @@ export default function App() {
                   <button
                     key={tabId}
                     type="button"
+                    role="tab"
+                    aria-selected={isActive}
                     onClick={() => setAdminSubTab(tabId)}
-                    className={`px-3.5 py-2 text-xs font-semibold border-b-2 -mb-px whitespace-nowrap transition-colors cursor-pointer inline-flex items-center gap-1.5 shrink-0 ${
+                    className={`min-h-[44px] sm:min-h-[40px] px-3.5 py-2 text-xs font-semibold border-b-2 -mb-px whitespace-nowrap transition-colors cursor-pointer inline-flex items-center gap-1.5 shrink-0 active:bg-slate-100 ${
                       isActive
                         ? 'border-forest text-forest bg-forest/5'
                         : 'border-transparent text-mu hover:text-ink hover:bg-bg/40'
@@ -10690,7 +10880,12 @@ export default function App() {
 
                   {/* Contextual Cluster Sub-Tab Rail (only 3-6 relevant tabs shown at once) */}
                   {activeCluster && (
-                    <div className="px-3 flex overflow-x-auto md:flex-wrap custom-scrollbar border-b border-bo gap-1 bg-white">
+                    <div
+                      role="tablist"
+                      aria-label={`${activeCluster.label} sub-tabs`}
+                      onKeyDown={handleTabRailKeyDown}
+                      className="px-2 sm:px-3 flex overflow-x-auto md:flex-wrap tab-scrollbar border-b border-bo gap-1 bg-white overscroll-x-contain"
+                    >
                       {activeCluster.tabs.map((tabId) => renderSubTabBtn(tabId))}
                     </div>
                   )}
@@ -14103,7 +14298,7 @@ export default function App() {
 
       {/* DYNAMIC PROJECT LEDGER MODAL (CITIZEN + ADMIN VIEW) */}
       {selectedProject && (() => {
-        const liveProject = allProjects.find((item) => item.id === selectedProject.id) || selectedProject;
+        const liveProject = mergedAllProjects.find((item) => item.id === selectedProject.id) || selectedProject;
         return (
           <ProjectLedgerModal
             project={liveProject}

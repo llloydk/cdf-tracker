@@ -25,8 +25,43 @@ export { generateTrackingCode, getRecordTrackingCode };
 
 export type TrackedSubmissionKind = 'application' | 'request' | 'report' | 'tender' | 'project';
 
-export const PUBLIC_DASHBOARD_QR_BASE_URL =
-  'http://zambia-cdf-tracker-system.netlify.app/dashboard';
+export const DEFAULT_CLOUDFLARE_APP_ORIGIN =
+  'https://zambia-cdf-tracker.kabandal386.workers.dev';
+
+export const DEFAULT_CLOUDFLARE_DASHBOARD_BASE_URL =
+  `${DEFAULT_CLOUDFLARE_APP_ORIGIN}/dashboard`;
+
+function sanitizeBaseOrigin(raw?: string): string {
+  const clean = (raw || '').trim().replace(/\/+$/, '');
+  if (!clean) return '';
+  try {
+    const parsed = new URL(clean);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return '';
+    return parsed.origin;
+  } catch {
+    return '';
+  }
+}
+
+/**
+ * Resolves the public `/dashboard` base URL used when generating QR verification links.
+ * Always directs scans straight to `https://zambia-cdf-tracker.kabandal386.workers.dev/dashboard`
+ * unless explicitly overridden with `VITE_PUBLIC_APP_URL`.
+ */
+export function resolvePublicDashboardBaseUrl(): string {
+  const viteEnvUrl =
+    typeof import.meta !== 'undefined' && (import.meta as any).env?.VITE_PUBLIC_APP_URL;
+  const nodeEnvUrl =
+    typeof process !== 'undefined' ? process.env?.VITE_PUBLIC_APP_URL : '';
+  const configuredOrigin = sanitizeBaseOrigin(viteEnvUrl || nodeEnvUrl);
+  if (configuredOrigin) {
+    return `${configuredOrigin}/dashboard`;
+  }
+
+  return DEFAULT_CLOUDFLARE_DASHBOARD_BASE_URL;
+}
+
+export const PUBLIC_DASHBOARD_QR_BASE_URL = resolvePublicDashboardBaseUrl();
 
 export interface TrackedSubmissionResult {
   kind: TrackedSubmissionKind;
@@ -529,13 +564,18 @@ export function resolveCitizenDecisionBadge(
 }
 
 /**
- * Generates the direct QR verification URL pointing to the Netlify `/dashboard`
+ * Generates the direct QR verification URL pointing to the Cloudflare `/dashboard`
  * route with the record's unique tracking code (`?track=<CODE>`).
  */
-export function buildTrackingDeepLinkUrl(refId: string, explicitTrackingCode?: string): string {
+export function buildTrackingDeepLinkUrl(
+  refId: string,
+  explicitTrackingCode?: string,
+  baseUrlOverride?: string
+): string {
   const cleanId = (refId || '').trim();
   const code = getRecordTrackingCode(cleanId, explicitTrackingCode);
-  return `${PUBLIC_DASHBOARD_QR_BASE_URL}?track=${encodeURIComponent(code)}`;
+  const baseUrl = (baseUrlOverride || resolvePublicDashboardBaseUrl()).replace(/\/+$/, '');
+  return `${baseUrl}?track=${encodeURIComponent(code)}`;
 }
 
 export function parseTrackingRefFromUrl(search: string, pathname?: string): string | null {

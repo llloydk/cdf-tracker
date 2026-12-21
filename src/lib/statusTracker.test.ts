@@ -23,7 +23,7 @@ describe('statusTracker', () => {
     assert.equal(maskContact('0977123456'), '097•••456');
   });
 
-  it('generates distinct tracking codes and Netlify /dashboard QR URLs per record', () => {
+  it('generates distinct tracking codes and Cloudflare /dashboard QR URLs per record', () => {
     const codeA = generateTrackingCode('APP-001');
     const codeB = generateTrackingCode('APP-002');
     const codeReq = generateTrackingCode('REQ-010');
@@ -40,8 +40,16 @@ describe('statusTracker', () => {
     const urlB = buildTrackingDeepLinkUrl('APP-002');
     assert.equal(urlA, `${PUBLIC_DASHBOARD_QR_BASE_URL}?track=${encodeURIComponent(codeA)}`);
     assert.equal(urlB, `${PUBLIC_DASHBOARD_QR_BASE_URL}?track=${encodeURIComponent(codeB)}`);
-    assert.ok(urlA.startsWith('http://zambia-cdf-tracker-system.netlify.app/dashboard?track='));
+    assert.ok(urlA.startsWith('https://zambia-cdf-tracker.kabandal386.workers.dev/dashboard?track='));
+    assert.ok(!urlA.includes('netlify.app'));
     assert.notEqual(urlA, urlB);
+
+    const overrideUrl = buildTrackingDeepLinkUrl(
+      'APP-001',
+      codeA,
+      'https://my-cdf.example.workers.dev/dashboard'
+    );
+    assert.equal(overrideUrl, `https://my-cdf.example.workers.dev/dashboard?track=${encodeURIComponent(codeA)}`);
 
     assert.equal(getRecordTrackingCode('APP-001', 'TRK-CUSTOM-99'), 'TRK-CUSTOM-99');
   });
@@ -136,11 +144,14 @@ describe('statusTracker', () => {
     assert.equal(byTrackingCode.length, 1);
     assert.equal(byTrackingCode[0].id, 'APP-001');
 
-    // Full canonical code TRK-REQ-010-A5WP, prefix TRK-REQ-010, raw REQ-010, and full QR URL all match REQ-010
+    // Full canonical code TRK-REQ-010-A5WP, prefix TRK-REQ-010, raw REQ-010, Cloudflare QR URL, and legacy Netlify QR URL all match REQ-010
     for (const q of [
       'REQ-010',
+      'REF: REQ-010',
       'TRK-REQ-010',
       'TRK-REQ-010-A5WP',
+      'CODE: TRK-REQ-010-A5WP',
+      'https://zambia-cdf-tracker.kabandal386.workers.dev/dashboard?track=TRK-REQ-010-A5WP',
       'http://zambia-cdf-tracker-system.netlify.app/dashboard?track=TRK-REQ-010-A5WP',
     ]) {
       const found = lookupCitizenSubmissions(q, { applications, requests, reports, projects });
@@ -171,7 +182,7 @@ describe('statusTracker', () => {
 
   it('extracts NRC, tracking codes, TPINs, phone, email, and receipt info from scanned text', () => {
     const sample =
-      'Verify pass at http://zambia-cdf-tracker-system.netlify.app/dashboard?track=TRK-REQ-010-A5WP | Applicant NRC 234561 10 1 | TPIN 1004201379 | INV-ZCR-4410 | K45,500 | Call +260 977 451 209 or mwansa@cdf.zm';
+      'Verify pass at https://zambia-cdf-tracker.kabandal386.workers.dev/dashboard?track=TRK-REQ-010-A5WP | Applicant NRC 234561 10 1 | TPIN 1004201379 | INV-ZCR-4410 | K45,500 | Call +260 977 451 209 or mwansa@cdf.zm';
     const entities = extractSmartTrackingEntities(sample);
     assert.deepEqual(entities.trackingCodes, ['TRK-REQ-010-A5WP']);
     assert.ok(entities.referenceIds.includes('REQ-010'));

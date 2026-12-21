@@ -331,6 +331,7 @@ export const CitizenDashboardPanel: React.FC<CitizenDashboardPanelProps> = ({
           recentRefs={recentRefs}
           externalTrackRef={externalTrackRef}
           onOpenLiveDashboard={onOpenLiveDashboard}
+          onInspectProject={onInspectProject}
           title="Instant Application & Tracking Code Lookup"
           subtitle="Verify any record in the Zambia CDF system by unique Tracking Code (TRK-...), Reference ID, NRC/TPIN, or Email and view its direct QR verification pass."
         />

@@ -46,11 +46,16 @@ export function normalizePhoneDigitsSearch(phone?: string): string {
 /**
  * Normalizes a citizen/admin tracking search string:
  * - Extracts `?track=...` / `?ref=...` or `/dashboard/...` if a full QR URL was pasted
- * - Trims wrapping quotes/brackets and whitespace
+ * - Strips wrapping quotes/brackets, whitespace, and pasted labels like `CODE:`, `REF:`, `ID:`, `TRACK:`, `NRC:`, `TPIN:`
  */
 export function normalizeTrackingSearchQuery(rawQuery: string): string {
   let trimmed = (rawQuery || '').trim().replace(/^["'`(<[]+|["'`>\])]+$/g, '');
   if (!trimmed) return '';
+
+  // Strip common labels copied from verification passes, emails, or SMS confirmations
+  trimmed = trimmed
+    .replace(/^(?:tracking\s*(?:code|no|number|#)|code|ref(?:erence)?(?:\s*id)?|id|track|nrc(?:\s*no)?|tpin)\s*[:#\-]?\s+/i, '')
+    .trim();
 
   if (/^https?:\/\//i.test(trimmed) || /[?&](track|ref)=/i.test(trimmed) || /\/dashboard\/[^/?#]+/i.test(trimmed)) {
     try {
