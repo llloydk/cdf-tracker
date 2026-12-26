@@ -109,128 +109,172 @@ const DEF_PAYMENT_METHODS: PaymentMethod[] = [
   {id:'natsave',name:'NATSAVE',          icon:'🏦', color:'#1B3A6B', detailLabel:'Account Number', detail:'0000000000', note:'Account name: Zambia CDF Tracker.'},
 ];
 
-export async function seedDatabase() {
+const SEED_CHECK_KEY = 'cdf_seed_verified_at_v2';
+const SEED_CHECK_TTL_MS = 24 * 60 * 60 * 1000;
+let seedInFlight: Promise<void> | null = null;
+
+function isSeedRecentlyVerified(): boolean {
+  if (typeof window === 'undefined') return false;
   try {
-    const projectsCol = collection(db, 'projects');
-    let projectSnapshot;
-    try {
-      projectSnapshot = await getDocs(projectsCol);
-    } catch (e) {
-      if (isNetworkOfflineError(e)) return;
-      handleFirestoreError(e, OperationType.GET, 'projects');
-      return;
-    }
+    const raw = window.localStorage.getItem(SEED_CHECK_KEY);
+    if (!raw) return false;
+    const ts = Number(raw);
+    return Number.isFinite(ts) && Date.now() - ts < SEED_CHECK_TTL_MS;
+  } catch {
+    return false;
+  }
+}
 
-    if (projectSnapshot.empty) {
-      console.log('Seeding projects to Firestore...');
-      const batch = writeBatch(db);
-      DEF_PROJECTS.forEach((proj) => {
-        const ref = doc(db, 'projects', proj.id);
-        batch.set(ref, proj);
-      });
+function markSeedVerified(): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(SEED_CHECK_KEY, String(Date.now()));
+  } catch {
+    // ignore storage errors
+  }
+}
+
+export async function seedDatabase(force = false) {
+  if (!force && isSeedRecentlyVerified()) {
+    return;
+  }
+  if (seedInFlight) {
+    return seedInFlight;
+  }
+
+  seedInFlight = (async () => {
+    try {
+      const projectsCol = collection(db, 'projects');
+      let projectSnapshot;
       try {
-        await batch.commit();
+        projectSnapshot = await getDocs(projectsCol);
       } catch (e) {
-        handleFirestoreError(e, OperationType.WRITE, 'projects');
+        if (isNetworkOfflineError(e)) return;
+        handleFirestoreError(e, OperationType.GET, 'projects');
+        return;
       }
-      console.log('Successfully seeded projects!');
-    } else {
-      // Self-heal: a PREVIOUS seed (e.g. before the constituency-coverage
-      // expansion below existed) may have only covered a subset of
-      // constituencies. Top up any constituency that still has zero
-      // projects — without touching or duplicating anything already there,
-      // including real projects an admin has since added by hand.
-      const existingConstituencies = new Set<string>();
-      projectSnapshot.forEach((d) => {
-        const data = d.data() as Project;
-        if (data.constituency) existingConstituencies.add(normalizeConstituencyKey(data.constituency));
-      });
-      const gapFillers = DEF_PROJECTS.filter(
-        (p) => !existingConstituencies.has(normalizeConstituencyKey(p.constituency))
-      );
-      if (gapFillers.length > 0) {
-        console.log(`Topping up ${gapFillers.length} constituencies with no projects yet...`);
-        for (let i = 0; i < gapFillers.length; i += 400) {
-          const chunk = gapFillers.slice(i, i + 400);
-          const batch = writeBatch(db);
-          chunk.forEach((proj) => {
-            const ref = doc(db, 'projects', proj.id);
-            batch.set(ref, proj);
-          });
-          try {
-            await batch.commit();
-          } catch (e) {
-            handleFirestoreError(e, OperationType.WRITE, 'projects');
-          }
-        }
-        console.log('Successfully topped up missing-constituency projects!');
-      }
-    }
 
-    const payCol = collection(db, 'paymentMethods');
-    let paySnapshot;
-    try {
-      paySnapshot = await getDocs(payCol);
-    } catch (e) {
-      if (isNetworkOfflineError(e)) return;
-      handleFirestoreError(e, OperationType.GET, 'paymentMethods');
-      return;
-    }
-
-    if (paySnapshot.empty) {
-      console.log('Seeding payment methods to Firestore...');
-      const batch = writeBatch(db);
-      DEF_PAYMENT_METHODS.forEach((pm) => {
-        const ref = doc(db, 'paymentMethods', pm.id);
-        batch.set(ref, pm);
-      });
-      try {
-        await batch.commit();
-      } catch (e) {
-        handleFirestoreError(e, OperationType.WRITE, 'paymentMethods');
-      }
-      console.log('Successfully seeded payment methods!');
-    }
-
-    const constCol = collection(db, 'constituencies');
-    let constSnapshot;
-    try {
-      constSnapshot = await getDocs(constCol);
-    } catch (e) {
-      if (isNetworkOfflineError(e)) return;
-      handleFirestoreError(e, OperationType.GET, 'constituencies');
-      return;
-    }
-
-    const existingConstKeys = new Set<string>();
-    constSnapshot.forEach((d) => {
-      const data = d.data() as { name?: string };
-      const key = normalizeConstituencyKey(data.name || d.id);
-      if (key) existingConstKeys.add(key);
-    });
-    const missingConstituencies = ALL_CONSTITUENCIES_ENRICHED.filter(
-      (c) => !existingConstKeys.has(normalizeConstituencyKey(c.name))
-    );
-    if (missingConstituencies.length > 0) {
-      console.log(`Seeding ${missingConstituencies.length} canonical constituencies to Firestore...`);
-      for (let i = 0; i < missingConstituencies.length; i += 400) {
-        const chunk = missingConstituencies.slice(i, i + 400);
+      if (projectSnapshot.empty) {
+        console.log('Seeding projects to Firestore...');
         const batch = writeBatch(db);
-        chunk.forEach((c) => {
-          const ref = doc(db, 'constituencies', c.name);
-          batch.set(ref, c, { merge: true });
+        DEF_PROJECTS.forEach((proj) => {
+          const ref = doc(db, 'projects', proj.id);
+          batch.set(ref, proj);
         });
         try {
           await batch.commit();
         } catch (e) {
-          handleFirestoreError(e, OperationType.WRITE, 'constituencies');
+          if (isNetworkOfflineError(e)) return;
+          handleFirestoreError(e, OperationType.WRITE, 'projects');
+        }
+        console.log('Successfully seeded projects!');
+      } else {
+        // Self-heal: a PREVIOUS seed (e.g. before the constituency-coverage
+        // expansion below existed) may have only covered a subset of
+        // constituencies. Top up any constituency that still has zero
+        // projects — without touching or duplicating anything already there,
+        // including real projects an admin has since added by hand.
+        const existingConstituencies = new Set<string>();
+        projectSnapshot.forEach((d) => {
+          const data = d.data() as Project;
+          if (data.constituency) existingConstituencies.add(normalizeConstituencyKey(data.constituency));
+        });
+        const gapFillers = DEF_PROJECTS.filter(
+          (p) => !existingConstituencies.has(normalizeConstituencyKey(p.constituency))
+        );
+        if (gapFillers.length > 0) {
+          console.log(`Topping up ${gapFillers.length} constituencies with no projects yet...`);
+          for (let i = 0; i < gapFillers.length; i += 400) {
+            const chunk = gapFillers.slice(i, i + 400);
+            const batch = writeBatch(db);
+            chunk.forEach((proj) => {
+              const ref = doc(db, 'projects', proj.id);
+              batch.set(ref, proj);
+            });
+            try {
+              await batch.commit();
+            } catch (e) {
+              if (isNetworkOfflineError(e)) return;
+              handleFirestoreError(e, OperationType.WRITE, 'projects');
+            }
+          }
+          console.log('Successfully topped up missing-constituency projects!');
         }
       }
-      console.log('Successfully seeded canonical constituencies!');
+
+      const payCol = collection(db, 'paymentMethods');
+      let paySnapshot;
+      try {
+        paySnapshot = await getDocs(payCol);
+      } catch (e) {
+        if (isNetworkOfflineError(e)) return;
+        handleFirestoreError(e, OperationType.GET, 'paymentMethods');
+        return;
+      }
+
+      if (paySnapshot.empty) {
+        console.log('Seeding payment methods to Firestore...');
+        const batch = writeBatch(db);
+        DEF_PAYMENT_METHODS.forEach((pm) => {
+          const ref = doc(db, 'paymentMethods', pm.id);
+          batch.set(ref, pm);
+        });
+        try {
+          await batch.commit();
+        } catch (e) {
+          if (isNetworkOfflineError(e)) return;
+          handleFirestoreError(e, OperationType.WRITE, 'paymentMethods');
+        }
+        console.log('Successfully seeded payment methods!');
+      }
+
+      const constCol = collection(db, 'constituencies');
+      let constSnapshot;
+      try {
+        constSnapshot = await getDocs(constCol);
+      } catch (e) {
+        if (isNetworkOfflineError(e)) return;
+        handleFirestoreError(e, OperationType.GET, 'constituencies');
+        return;
+      }
+
+      const existingConstKeys = new Set<string>();
+      constSnapshot.forEach((d) => {
+        const data = d.data() as { name?: string };
+        const key = normalizeConstituencyKey(data.name || d.id);
+        if (key) existingConstKeys.add(key);
+      });
+      const missingConstituencies = ALL_CONSTITUENCIES_ENRICHED.filter(
+        (c) => !existingConstKeys.has(normalizeConstituencyKey(c.name))
+      );
+      if (missingConstituencies.length > 0) {
+        console.log(`Seeding ${missingConstituencies.length} canonical constituencies to Firestore...`);
+        for (let i = 0; i < missingConstituencies.length; i += 400) {
+          const chunk = missingConstituencies.slice(i, i + 400);
+          const batch = writeBatch(db);
+          chunk.forEach((c) => {
+            const ref = doc(db, 'constituencies', c.name);
+            batch.set(ref, c, { merge: true });
+          });
+          try {
+            await batch.commit();
+          } catch (e) {
+            if (isNetworkOfflineError(e)) return;
+            handleFirestoreError(e, OperationType.WRITE, 'constituencies');
+          }
+        }
+        console.log('Successfully seeded canonical constituencies!');
+      }
+
+      markSeedVerified();
+    } catch (error) {
+      if (isNetworkOfflineError(error)) return;
+      console.error('Error seeding database:', error);
+      handleFirestoreError(error, OperationType.WRITE, 'projects');
+    } finally {
+      seedInFlight = null;
     }
-  } catch (error) {
-    if (isNetworkOfflineError(error)) return;
-    console.error('Error seeding database:', error);
-    handleFirestoreError(error, OperationType.WRITE, 'projects');
-  }
+  })();
+
+  return seedInFlight;
 }

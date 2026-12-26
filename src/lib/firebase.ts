@@ -6,6 +6,9 @@ import {
   getDocFromServer,
   getFirestore,
   initializeFirestore,
+  memoryLocalCache,
+  persistentLocalCache,
+  persistentMultipleTabManager,
 } from 'firebase/firestore';
 import firebaseConfig from '../../firebase-applet-config.json';
 
@@ -15,20 +18,50 @@ const app = getApps().length > 0 ? getApp() : initializeApp(firebaseConfig);
 // Initialize Firebase Auth
 export const auth = getAuth(app);
 
-// Initialize Firestore with automatic long-polling detection so proxies,
-// mobile networks, and strict firewalls don't hang on WebChannel for 10s.
+// Force HTTPS long-polling so proxied previews, strict firewalls, and mobile
+// networks never stall on WebChannel streaming past Firestore's 10s watch timer.
+// Also enable persistent IndexedDB caching (with memory fallback) so repeat
+// loads stay responsive even on flaky connections.
 const databaseId = firebaseConfig.firestoreDatabaseId || '(default)';
-let firestoreDb: Firestore;
-try {
-  firestoreDb = initializeFirestore(
-    app,
-    { experimentalAutoDetectLongPolling: true },
-    databaseId
-  );
-} catch {
-  firestoreDb = getFirestore(app, databaseId);
+
+function createFirestoreInstance(): Firestore {
+  const canUseIndexedDb =
+    typeof window !== 'undefined' && typeof window.indexedDB !== 'undefined';
+
+  if (canUseIndexedDb) {
+    try {
+      return initializeFirestore(
+        app,
+        {
+          experimentalForceLongPolling: true,
+          experimentalLongPollingOptions: { timeoutSeconds: 20 },
+          localCache: persistentLocalCache({
+            tabManager: persistentMultipleTabManager(),
+          }),
+        },
+        databaseId
+      );
+    } catch {
+      // Fall through to memory cache if IndexedDB is restricted (e.g. private iframe)
+    }
+  }
+
+  try {
+    return initializeFirestore(
+      app,
+      {
+        experimentalForceLongPolling: true,
+        experimentalLongPollingOptions: { timeoutSeconds: 20 },
+        localCache: memoryLocalCache(),
+      },
+      databaseId
+    );
+  } catch {
+    return getFirestore(app, databaseId);
+  }
 }
-export const db = firestoreDb;
+
+export const db = createFirestoreInstance();
 
 async function testConnection() {
   if (typeof navigator !== 'undefined' && navigator.onLine === false) {
@@ -37,24 +70,27 @@ async function testConnection() {
   try {
     await getDocFromServer(doc(db, 'test', 'connection'));
   } catch (error) {
-    if (error instanceof Error && error.message.includes('the client is offline')) {
-      // Retry once after long-polling transport finishes negotiating
-      await new Promise((r) => setTimeout(r, 2500));
-      try {
-        await getDocFromServer(doc(db, 'test', 'connection'));
-      } catch (retryError) {
-        if (
-          retryError instanceof Error &&
-          retryError.message.includes('the client is offline') &&
-          (typeof navigator === 'undefined' || navigator.onLine !== false)
-        ) {
-          console.warn('Firestore operating in offline cache mode until backend responds.');
-        }
-      }
+    const code = (error as { code?: string } | null)?.code || '';
+    const msg = error instanceof Error ? error.message : String(error || '');
+    // permission-denied confirms Cloud Firestore IS reachable and responding promptly
+    if (code === 'permission-denied' || /permission/i.test(msg)) {
+      return;
+    }
+    if (
+      (code === 'unavailable' ||
+        /client is offline|could not reach|didn't respond/i.test(msg)) &&
+      (typeof navigator === 'undefined' || navigator.onLine !== false)
+    ) {
+      console.warn('Firestore operating in offline cache mode until backend responds.');
     }
   }
 }
-testConnection();
+
+if (typeof window !== 'undefined') {
+  window.setTimeout(() => {
+    void testConnection();
+  }, 1500);
+}
 
 export enum OperationType {
   CREATE = 'create',

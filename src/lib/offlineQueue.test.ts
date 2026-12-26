@@ -94,6 +94,8 @@ describe('offlineQueue and snapshot cache', () => {
     assert.equal(getSavedLowBandwidthMode(storage), true);
 
     assert.equal(isNetworkOfflineError({ code: 'unavailable', message: 'Failed to get document because the client is offline.' }), true);
+    assert.equal(isNetworkOfflineError(new Error("Could not reach Cloud Firestore backend. Backend didn't respond within 10 seconds.")), true);
+    assert.equal(isNetworkOfflineError({ code: 'deadline-exceeded', message: 'Request exceeded deadline' }), true);
     assert.equal(isNetworkOfflineError(new Error('Permission denied')), false);
   });
 });

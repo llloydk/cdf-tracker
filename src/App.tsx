@@ -2,7 +2,10 @@ import React, { useState, useEffect, useRef, useMemo, useCallback, useDeferredVa
 import { AnimatePresence, MotionConfig, motion } from 'motion/react';
 import {
   collection,
+  limit,
   onSnapshot,
+  orderBy,
+  query,
   doc,
   setDoc,
   addDoc,
@@ -1201,11 +1204,19 @@ export default function App() {
   }>>({});
   const dirtyConstNamesRef = useRef<Record<string, boolean>>({});
 
-  // Load and seed database on initial mount
+  // Load real-time Firestore collections with staggered secondary listeners and lazy seeding
   useEffect(() => {
-    seedDatabase();
+    let seedTriggered = false;
+    const maybeSeedFromServerSnapshot = (
+      fromCache: boolean,
+      isMissingData: boolean
+    ) => {
+      if (fromCache || seedTriggered || !isMissingData) return;
+      seedTriggered = true;
+      void seedDatabase(true);
+    };
 
-    // Listen to real-time updates for projects
+    // Core public dashboard listeners attach immediately so initial load finishes fast
     const unsubscribeProjects = onSnapshot(collection(db, 'projects'), (snapshot) => {
       const items: Project[] = [];
       snapshot.forEach((doc) => { items.push(doc.data() as Project); });
@@ -1215,6 +1226,7 @@ export default function App() {
       if (saveOfflineSnapshotCache({ projects: hydrated })) {
         setOfflineCachedAt(new Date().toISOString());
       }
+      maybeSeedFromServerSnapshot(snapshot.metadata.fromCache, items.length === 0);
     }, (error) => {
       if (!isNetworkOfflineError(error)) handleFirestoreError(error, OperationType.GET, 'projects');
     });
@@ -1239,17 +1251,6 @@ export default function App() {
       if (!isNetworkOfflineError(error)) handleFirestoreError(error, OperationType.GET, 'requests');
     });
 
-    // Listen to real-time updates for deleted_requests archive
-    const unsubscribeDeletedRequests = onSnapshot(collection(db, 'deleted_requests'), (snapshot) => {
-      const items: DeletedProjectRequest[] = [];
-      snapshot.forEach((doc) => { items.push(doc.data() as DeletedProjectRequest); });
-      items.sort((a, b) => (b.deletedAt || '').localeCompare(a.deletedAt || ''));
-      setAllDeletedRequests(items);
-      saveOfflineSnapshotCache({ deletedRequests: items });
-    }, (error) => {
-      if (!isNetworkOfflineError(error)) handleFirestoreError(error, OperationType.GET, 'deleted_requests');
-    });
-
     // Listen to real-time updates for payment methods
     const unsubscribePayment = onSnapshot(collection(db, 'paymentMethods'), (snapshot) => {
       const items: PaymentMethod[] = [];
@@ -1257,6 +1258,7 @@ export default function App() {
         items.push(doc.data() as PaymentMethod);
       });
       setPaymentMethods(items);
+      maybeSeedFromServerSnapshot(snapshot.metadata.fromCache, items.length === 0);
     }, (error) => {
       if (!isNetworkOfflineError(error)) handleFirestoreError(error, OperationType.GET, 'paymentMethods');
     });
@@ -1281,6 +1283,10 @@ export default function App() {
       });
       // Always update — including edge cases where count may temporarily drop
       setDbConstituencies(items);
+      maybeSeedFromServerSnapshot(
+        snapshot.metadata.fromCache,
+        items.length < ALL_CONSTITUENCIES_ENRICHED.length
+      );
     }, (error) => {
       if (!isNetworkOfflineError(error)) handleFirestoreError(error, OperationType.GET, 'constituencies');
     });
@@ -1315,100 +1321,141 @@ export default function App() {
       if (!isNetworkOfflineError(error)) handleFirestoreError(error, OperationType.GET, 'applications');
     });
 
-    // Listen to real-time updates for platform activity logs
-    const unsubscribeUpdates = onSnapshot(collection(db, 'updates'), (snapshot) => {
-      const items: LiveUpdate[] = [];
-      snapshot.forEach((doc) => {
-        items.push(doc.data() as LiveUpdate);
-      });
-      items.sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime());
-      setLiveUpdates(items);
-    }, (error) => {
-      if (!isNetworkOfflineError(error)) handleFirestoreError(error, OperationType.GET, 'updates');
-    });
+    // Attach secondary listeners after a brief yield so the core Firestore watch
+    // handshake completes quickly instead of contending across 20 simultaneous streams.
+    const secondaryUnsubs: Array<() => void> = [];
+    const secondaryTimer = window.setTimeout(() => {
+      // Listen to real-time updates for deleted_requests archive
+      secondaryUnsubs.push(
+        onSnapshot(collection(db, 'deleted_requests'), (snapshot) => {
+          const items: DeletedProjectRequest[] = [];
+          snapshot.forEach((doc) => { items.push(doc.data() as DeletedProjectRequest); });
+          items.sort((a, b) => (b.deletedAt || '').localeCompare(a.deletedAt || ''));
+          setAllDeletedRequests(items);
+          saveOfflineSnapshotCache({ deletedRequests: items });
+        }, (error) => {
+          if (!isNetworkOfflineError(error)) handleFirestoreError(error, OperationType.GET, 'deleted_requests');
+        })
+      );
 
-    // Listen to GRZ iCDFMIS collections (WDC Committees, Appraisals, Contracts/IPCs, Cashbook Vouchers)
-    const unsubscribeCommittees = onSnapshot(collection(db, 'icdfmis_committees'), (snapshot) => {
-      const items: WdcCommittee[] = [];
-      snapshot.forEach((d) => { items.push(d.data() as WdcCommittee); });
-      setDbIcdfmisCommittees(items);
-    }, (error) => {
-      if (!isNetworkOfflineError(error)) handleFirestoreError(error, OperationType.GET, 'icdfmis_committees');
-    });
+      // Listen to latest 150 platform activity logs (bounded to avoid unbounded growth)
+      const updatesQuery = query(collection(db, 'updates'), orderBy('timestamp', 'desc'), limit(150));
+      secondaryUnsubs.push(
+        onSnapshot(updatesQuery, (snapshot) => {
+          const items: LiveUpdate[] = [];
+          snapshot.forEach((doc) => {
+            items.push(doc.data() as LiveUpdate);
+          });
+          items.sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime());
+          setLiveUpdates(items);
+        }, (error) => {
+          if (!isNetworkOfflineError(error)) handleFirestoreError(error, OperationType.GET, 'updates');
+        })
+      );
 
-    const unsubscribeAppraisals = onSnapshot(collection(db, 'icdfmis_appraisals'), (snapshot) => {
-      const items: AppraisalRecord[] = [];
-      snapshot.forEach((d) => { items.push(d.data() as AppraisalRecord); });
-      setDbIcdfmisAppraisals(items);
-    }, (error) => {
-      if (!isNetworkOfflineError(error)) handleFirestoreError(error, OperationType.GET, 'icdfmis_appraisals');
-    });
+      // Listen to GRZ iCDFMIS collections (WDC Committees, Appraisals, Contracts/IPCs, Cashbook Vouchers)
+      secondaryUnsubs.push(
+        onSnapshot(collection(db, 'icdfmis_committees'), (snapshot) => {
+          const items: WdcCommittee[] = [];
+          snapshot.forEach((d) => { items.push(d.data() as WdcCommittee); });
+          setDbIcdfmisCommittees(items);
+        }, (error) => {
+          if (!isNetworkOfflineError(error)) handleFirestoreError(error, OperationType.GET, 'icdfmis_committees');
+        })
+      );
 
-    const unsubscribeContracts = onSnapshot(collection(db, 'icdfmis_contracts'), (snapshot) => {
-      const items: ContractIpcRecord[] = [];
-      snapshot.forEach((d) => { items.push(d.data() as ContractIpcRecord); });
-      setDbIcdfmisContracts(items);
-    }, (error) => {
-      if (!isNetworkOfflineError(error)) handleFirestoreError(error, OperationType.GET, 'icdfmis_contracts');
-    });
+      secondaryUnsubs.push(
+        onSnapshot(collection(db, 'icdfmis_appraisals'), (snapshot) => {
+          const items: AppraisalRecord[] = [];
+          snapshot.forEach((d) => { items.push(d.data() as AppraisalRecord); });
+          setDbIcdfmisAppraisals(items);
+        }, (error) => {
+          if (!isNetworkOfflineError(error)) handleFirestoreError(error, OperationType.GET, 'icdfmis_appraisals');
+        })
+      );
 
-    const unsubscribeVouchers = onSnapshot(collection(db, 'icdfmis_vouchers'), (snapshot) => {
-      const items: CashbookVoucherRecord[] = [];
-      snapshot.forEach((d) => { items.push(d.data() as CashbookVoucherRecord); });
-      items.sort((a, b) => (b.date || '').localeCompare(a.date || ''));
-      setDbIcdfmisVouchers(items);
-    }, (error) => {
-      if (!isNetworkOfflineError(error)) handleFirestoreError(error, OperationType.GET, 'icdfmis_vouchers');
-    });
+      secondaryUnsubs.push(
+        onSnapshot(collection(db, 'icdfmis_contracts'), (snapshot) => {
+          const items: ContractIpcRecord[] = [];
+          snapshot.forEach((d) => { items.push(d.data() as ContractIpcRecord); });
+          setDbIcdfmisContracts(items);
+        }, (error) => {
+          if (!isNetworkOfflineError(error)) handleFirestoreError(error, OperationType.GET, 'icdfmis_contracts');
+        })
+      );
 
-    const unsubscribeSupportTrackers = onSnapshot(collection(db, 'icdfmis_support_trackers'), (snapshot) => {
-      const items: SupportFundTrackerRecord[] = [];
-      snapshot.forEach((d) => { items.push(d.data() as SupportFundTrackerRecord); });
-      setDbIcdfmisSupportTrackers(items);
-    }, (error) => {
-      if (!isNetworkOfflineError(error)) handleFirestoreError(error, OperationType.GET, 'icdfmis_support_trackers');
-    });
+      secondaryUnsubs.push(
+        onSnapshot(collection(db, 'icdfmis_vouchers'), (snapshot) => {
+          const items: CashbookVoucherRecord[] = [];
+          snapshot.forEach((d) => { items.push(d.data() as CashbookVoucherRecord); });
+          items.sort((a, b) => (b.date || '').localeCompare(a.date || ''));
+          setDbIcdfmisVouchers(items);
+        }, (error) => {
+          if (!isNetworkOfflineError(error)) handleFirestoreError(error, OperationType.GET, 'icdfmis_vouchers');
+        })
+      );
 
-    const unsubscribeSuppliers = onSnapshot(collection(db, 'icdfmis_suppliers'), (snapshot) => {
-      const items: IcdfmisSupplierAccount[] = [];
-      snapshot.forEach((d) => { items.push(d.data() as IcdfmisSupplierAccount); });
-      setDbIcdfmisSuppliers(items);
-    }, (error) => {
-      if (!isNetworkOfflineError(error)) handleFirestoreError(error, OperationType.GET, 'icdfmis_suppliers');
-    });
+      secondaryUnsubs.push(
+        onSnapshot(collection(db, 'icdfmis_support_trackers'), (snapshot) => {
+          const items: SupportFundTrackerRecord[] = [];
+          snapshot.forEach((d) => { items.push(d.data() as SupportFundTrackerRecord); });
+          setDbIcdfmisSupportTrackers(items);
+        }, (error) => {
+          if (!isNetworkOfflineError(error)) handleFirestoreError(error, OperationType.GET, 'icdfmis_support_trackers');
+        })
+      );
 
-    const unsubscribeRequisitions = onSnapshot(collection(db, 'icdfmis_requisitions'), (snapshot) => {
-      const items: IcdfmisRequisitionRecord[] = [];
-      snapshot.forEach((d) => { items.push(d.data() as IcdfmisRequisitionRecord); });
-      items.sort((a, b) => (b.date || '').localeCompare(a.date || ''));
-      setDbIcdfmisRequisitions(items);
-    }, (error) => {
-      if (!isNetworkOfflineError(error)) handleFirestoreError(error, OperationType.GET, 'icdfmis_requisitions');
-    });
+      secondaryUnsubs.push(
+        onSnapshot(collection(db, 'icdfmis_suppliers'), (snapshot) => {
+          const items: IcdfmisSupplierAccount[] = [];
+          snapshot.forEach((d) => { items.push(d.data() as IcdfmisSupplierAccount); });
+          setDbIcdfmisSuppliers(items);
+        }, (error) => {
+          if (!isNetworkOfflineError(error)) handleFirestoreError(error, OperationType.GET, 'icdfmis_suppliers');
+        })
+      );
 
-    const unsubscribeBursaries = onSnapshot(collection(db, 'icdfmis_bursary_schedules'), (snapshot) => {
-      const items: IcdfmisBursaryScheduleRecord[] = [];
-      snapshot.forEach((d) => { items.push(d.data() as IcdfmisBursaryScheduleRecord); });
-      setDbIcdfmisBursaries(items);
-    }, (error) => {
-      if (!isNetworkOfflineError(error)) handleFirestoreError(error, OperationType.GET, 'icdfmis_bursary_schedules');
-    });
+      secondaryUnsubs.push(
+        onSnapshot(collection(db, 'icdfmis_requisitions'), (snapshot) => {
+          const items: IcdfmisRequisitionRecord[] = [];
+          snapshot.forEach((d) => { items.push(d.data() as IcdfmisRequisitionRecord); });
+          items.sort((a, b) => (b.date || '').localeCompare(a.date || ''));
+          setDbIcdfmisRequisitions(items);
+        }, (error) => {
+          if (!isNetworkOfflineError(error)) handleFirestoreError(error, OperationType.GET, 'icdfmis_requisitions');
+        })
+      );
 
-    const unsubscribeWorkflows = onSnapshot(collection(db, 'icdfmis_process_workflows'), (snapshot) => {
-      const items: IcdfmisProcessWorkflowRecord[] = [];
-      snapshot.forEach((d) => { items.push(d.data() as IcdfmisProcessWorkflowRecord); });
-      setDbIcdfmisWorkflows(items);
-    }, (error) => {
-      if (!isNetworkOfflineError(error)) handleFirestoreError(error, OperationType.GET, 'icdfmis_process_workflows');
-    });
+      secondaryUnsubs.push(
+        onSnapshot(collection(db, 'icdfmis_bursary_schedules'), (snapshot) => {
+          const items: IcdfmisBursaryScheduleRecord[] = [];
+          snapshot.forEach((d) => { items.push(d.data() as IcdfmisBursaryScheduleRecord); });
+          setDbIcdfmisBursaries(items);
+        }, (error) => {
+          if (!isNetworkOfflineError(error)) handleFirestoreError(error, OperationType.GET, 'icdfmis_bursary_schedules');
+        })
+      );
 
-    const unsubscribeWardMeetings = onSnapshot(collection(db, 'ward_meetings'), (snapshot) => {
-      const items: WardMeeting[] = [];
-      snapshot.forEach((d) => { items.push(d.data() as WardMeeting); });
-      setDbWardMeetings(items);
-    }, (error) => {
-      if (!isNetworkOfflineError(error)) handleFirestoreError(error, OperationType.GET, 'ward_meetings');
-    });
+      secondaryUnsubs.push(
+        onSnapshot(collection(db, 'icdfmis_process_workflows'), (snapshot) => {
+          const items: IcdfmisProcessWorkflowRecord[] = [];
+          snapshot.forEach((d) => { items.push(d.data() as IcdfmisProcessWorkflowRecord); });
+          setDbIcdfmisWorkflows(items);
+        }, (error) => {
+          if (!isNetworkOfflineError(error)) handleFirestoreError(error, OperationType.GET, 'icdfmis_process_workflows');
+        })
+      );
+
+      secondaryUnsubs.push(
+        onSnapshot(collection(db, 'ward_meetings'), (snapshot) => {
+          const items: WardMeeting[] = [];
+          snapshot.forEach((d) => { items.push(d.data() as WardMeeting); });
+          setDbWardMeetings(items);
+        }, (error) => {
+          if (!isNetworkOfflineError(error)) handleFirestoreError(error, OperationType.GET, 'ward_meetings');
+        })
+      );
+    }, 180);
 
     // Purge any legacy client-stored session objects so credentials/roles cannot be spoofed in localStorage
     try {
@@ -1417,26 +1464,16 @@ export default function App() {
     } catch {}
 
     return () => {
+      window.clearTimeout(secondaryTimer);
       unsubscribeProjects();
       unsubscribeReports();
       unsubscribeRequests();
-      unsubscribeDeletedRequests();
       unsubscribePayment();
       unsubscribeConstituencies();
       unsubscribeApplications();
       unsubscribeAnnouncements();
       unsubscribeTenderBids();
-      unsubscribeUpdates();
-      unsubscribeCommittees();
-      unsubscribeAppraisals();
-      unsubscribeContracts();
-      unsubscribeVouchers();
-      unsubscribeSupportTrackers();
-      unsubscribeSuppliers();
-      unsubscribeRequisitions();
-      unsubscribeBursaries();
-      unsubscribeWorkflows();
-      unsubscribeWardMeetings();
+      secondaryUnsubs.forEach((unsub) => unsub());
     };
   }, []);
 

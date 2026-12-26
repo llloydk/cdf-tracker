@@ -170,7 +170,8 @@ export function isNetworkOfflineError(error: unknown): boolean {
   const code = (error as { code?: string } | null)?.code || '';
   return (
     code === 'unavailable' ||
-    /offline|unavailable|network|failed to fetch|timed out|client is offline/i.test(msg)
+    code === 'deadline-exceeded' ||
+    /offline|unavailable|network|failed to fetch|timed out|client is offline|could not reach|didn't respond|deadline[-_ ]exceeded/i.test(msg)
   );
 }
 
