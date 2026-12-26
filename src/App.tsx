@@ -7459,42 +7459,43 @@ export default function App() {
 
   return (
     <MotionConfig reducedMotion="user">
-    <div className="min-h-screen flex flex-col font-sans bg-bg text-ink selection:bg-pale">
+    <div className="min-h-screen flex flex-col font-sans bg-bg text-ink selection:bg-pale overflow-x-clip">
 
       {/* TOPBAR */}
       <header className="bg-slate-900 border-b border-slate-800 text-white sticky top-0 z-50">
-        <div className="max-w-7xl mx-auto px-4 md:px-6 h-16 flex items-center justify-between gap-4">
-          <div className="flex items-center gap-3 min-w-0">
+        <div className="max-w-7xl mx-auto px-3 sm:px-4 md:px-6 h-16 flex items-center justify-between gap-2 sm:gap-4 min-w-0">
+          <div className="flex items-center gap-2 sm:gap-3 min-w-0">
             <div className="w-8 h-8 bg-forest rounded-lg flex items-center justify-center shrink-0">
               <Landmark className="w-4 h-4 text-emerald-200" />
             </div>
-            <h1 className="font-serif font-bold text-base md:text-lg tracking-tight text-white whitespace-nowrap shrink-0">
+            <h1 className="font-serif font-bold text-sm sm:text-base md:text-lg tracking-tight text-white truncate min-w-0">
               Zambia CDF Tracker
             </h1>
           </div>
 
-          <div className="flex items-center gap-3 shrink-0">
+          <div className="flex items-center gap-1.5 sm:gap-3 shrink-0">
             {citizenAccount && (
               <button
                 onClick={() => setActiveTab('dashboard')}
-                className="bg-slate-800 hover:bg-slate-700 text-slate-100 border border-slate-700 rounded-lg px-3 py-1.5 text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer transition-colors whitespace-nowrap shrink-0"
+                className="bg-slate-800 hover:bg-slate-700 text-slate-100 border border-slate-700 rounded-lg px-2 sm:px-3 py-1.5 text-xs font-medium inline-flex items-center gap-1 sm:gap-1.5 cursor-pointer transition-colors whitespace-nowrap shrink-0 max-w-[116px] sm:max-w-none"
               >
-                <User className="w-3.5 h-3.5 text-emerald-400" />
-                <span>{citizenAccount.name.split(' ')[0]}</span>
-                {citizenAccount.premium && <Gem className="w-3 h-3 text-amber-400" />}
+                <User className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                <span className="truncate">{citizenAccount.name.split(' ')[0]}</span>
+                {citizenAccount.premium && <Gem className="w-3 h-3 text-amber-400 shrink-0" />}
               </button>
             )}
 
             {currentUser ? (
-              <div className="flex items-center gap-2">
+              <div className="flex items-center gap-1.5 sm:gap-2">
                 <span className="hidden sm:inline-flex items-center gap-1.5 text-xs font-medium text-emerald-300 whitespace-nowrap">
                   <Shield className="w-3.5 h-3.5" />
                   <span>{currentUser.role}{currentUser.constituency ? ` · ${currentUser.constituency}` : ''}</span>
                 </span>
                 <button
                   onClick={handleSystemLogout}
-                  className="text-slate-300 hover:text-white px-2.5 py-1.5 hover:bg-slate-800 rounded-lg transition-colors text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0"
+                  className="text-slate-300 hover:text-white px-2 sm:px-2.5 py-1.5 hover:bg-slate-800 rounded-lg transition-colors text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0 min-h-[40px] sm:min-h-0"
                   title="Sign Out"
+                  aria-label="Sign Out"
                 >
                   <LogOut className="w-3.5 h-3.5" />
                   <span className="hidden sm:inline">Sign Out</span>
@@ -7503,7 +7504,7 @@ export default function App() {
             ) : (
               <button
                 onClick={() => setShowLoginModal(true)}
-                className="bg-forest hover:bg-leaf text-white font-semibold text-xs rounded-lg px-4 py-2 transition-colors cursor-pointer whitespace-nowrap shrink-0"
+                className="bg-forest hover:bg-leaf text-white font-semibold text-xs rounded-lg px-3 sm:px-4 py-2 transition-colors cursor-pointer whitespace-nowrap shrink-0 min-h-[40px] sm:min-h-0"
               >
                 Sign In
               </button>
