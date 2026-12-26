@@ -50,6 +50,8 @@ interface SmartDocumentScannerProps {
   modalTitle?: string;
   modalSubtitle?: string;
   compact?: boolean;
+  /** Restricts scanner copy and preview fields to open public CDF project QR codes. */
+  publicOnly?: boolean;
   onApplyScan: (result: SmartScanResult) => void;
 }
 
@@ -132,6 +134,7 @@ export const SmartDocumentScanner: React.FC<SmartDocumentScannerProps> = ({
   modalTitle,
   modalSubtitle,
   compact = false,
+  publicOnly = false,
   onApplyScan,
 }) => {
   const [open, setOpen] = useState(false);
@@ -418,7 +421,9 @@ export const SmartDocumentScanner: React.FC<SmartDocumentScannerProps> = ({
         ? 'Smart Supplier Receipt & Invoice Scanner'
         : scanContext === 'tender'
           ? 'Smart Contractor TPIN, PACRA & NCC Scanner'
-          : 'Smart NRC, QR Pass & Document Tracking Scanner');
+          : publicOnly
+            ? 'Public Project QR Code Scanner'
+            : 'Smart NRC, QR Pass & Document Tracking Scanner');
 
   const resolvedSubtitle =
     modalSubtitle ||
@@ -428,7 +433,9 @@ export const SmartDocumentScanner: React.FC<SmartDocumentScannerProps> = ({
         ? 'Scan a supplier tax invoice or cash receipt to populate supplier name, receipt number, date, and ZMW amount.'
         : scanContext === 'tender'
           ? 'Scan a ZRA Tax Clearance, PACRA certificate, or NCC card to extract contractor details.'
-          : 'Scan a Zambian NRC, printed QR verification pass, CDF letter, or supplier receipt to look up live system records immediately.');
+          : publicOnly
+            ? 'Scan a public CDF project QR pass or paste a project link to inspect open registry records. Other people’s personal requests, reports, applications, and bids are private.'
+            : 'Scan a Zambian NRC, printed QR verification pass, CDF letter, or supplier receipt to look up live system records immediately.');
 
   return (
     <>
@@ -508,7 +515,7 @@ export const SmartDocumentScanner: React.FC<SmartDocumentScannerProps> = ({
                   }`}
                 >
                   <Upload className="w-3.5 h-3.5 shrink-0" />
-                  <span>Upload NRC / Doc</span>
+                  <span>{publicOnly ? 'Upload QR Pass' : 'Upload NRC / Doc'}</span>
                 </button>
                 <button
                   type="button"
@@ -552,10 +559,14 @@ export const SmartDocumentScanner: React.FC<SmartDocumentScannerProps> = ({
                   </div>
                   <div className="space-y-1">
                     <p className="text-xs font-semibold text-ink">
-                      Select an NRC photo, QR pass screenshot, school admission slip, or supplier invoice (JPG, PNG, PDF)
+                      {publicOnly
+                        ? 'Select a screenshot or photo of an open CDF project QR pass (JPG, PNG, PDF)'
+                        : 'Select an NRC photo, QR pass screenshot, school admission slip, or supplier invoice (JPG, PNG, PDF)'}
                     </p>
                     <p className="text-[11px] text-mu">
-                      Printed QR passes are decoded locally first; NRC numbers, names, tracking codes, and receipt totals are read automatically.
+                      {publicOnly
+                        ? 'Public QR passes are decoded directly on your device. Personal requests, reports, and applications belonging to other people are blocked for privacy.'
+                        : 'Printed QR passes are decoded locally first; NRC numbers, names, tracking codes, and receipt totals are read automatically.'}
                     </p>
                   </div>
                   <button
@@ -584,7 +595,9 @@ export const SmartDocumentScanner: React.FC<SmartDocumentScannerProps> = ({
                       <div className="text-center p-4 space-y-2">
                         <QrCode className="w-8 h-8 text-emerald-400 mx-auto" />
                         <p className="text-xs text-slate-300">
-                          Point your camera at a Zambia CDF QR Verification Pass or a clear Zambian NRC / receipt.
+                          {publicOnly
+                            ? 'Point your camera at a public Zambia CDF project QR code to open its live ledger.'
+                            : 'Point your camera at a Zambia CDF QR Verification Pass or a clear Zambian NRC / receipt.'}
                         </p>
                         <button
                           type="button"
@@ -600,8 +613,10 @@ export const SmartDocumentScanner: React.FC<SmartDocumentScannerProps> = ({
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <span className="text-[11px] text-mu">
                         {qrSupported
-                          ? 'Auto-detecting QR codes live. Click Capture Frame to read printed NRCs or receipts.'
-                          : 'Hold the document steady and click Capture Frame to extract NRC & tracking details.'}
+                          ? publicOnly
+                            ? 'Auto-detecting public project QR codes live.'
+                            : 'Auto-detecting QR codes live. Click Capture Frame to read printed NRCs or receipts.'
+                          : 'Hold the QR code steady and click Capture & Extract.'}
                       </span>
                       <div className="flex items-center gap-2">
                         <button
@@ -630,14 +645,20 @@ export const SmartDocumentScanner: React.FC<SmartDocumentScannerProps> = ({
               {mode === 'paste' && (
                 <div className="space-y-2.5">
                   <label htmlFor="smart-scan-paste-area" className="text-xs font-semibold text-ink block">
-                    Paste QR URL, SMS Confirmation, NRC Text, or Letter Excerpt
+                    {publicOnly
+                      ? 'Paste a Public Project QR URL or Project Code'
+                      : 'Paste QR URL, SMS Confirmation, NRC Text, or Letter Excerpt'}
                   </label>
                   <textarea
                     id="smart-scan-paste-area"
                     rows={4}
                     value={pastedText}
                     onChange={(e) => setPastedText(e.target.value)}
-                    placeholder={`e.g. ${resolvePublicDashboardBaseUrl()}?track=TRK-REQ-010-A5WP or Applicant Mwansa Chola NRC 234561/10/1 Phone 0977451209`}
+                    placeholder={
+                      publicOnly
+                        ? `e.g. ${resolvePublicDashboardBaseUrl()}?track=TRK-P001-XXXX or P001`
+                        : `e.g. ${resolvePublicDashboardBaseUrl()}?track=TRK-REQ-010-A5WP or Applicant Mwansa Chola NRC 234561/10/1 Phone 0977451209`
+                    }
                     className="w-full p-3 border border-bo rounded-lg text-xs font-mono bg-slate-50 focus:bg-white focus:outline-none focus:border-forest"
                   />
                   <div className="flex flex-wrap items-center justify-end gap-2">
@@ -647,7 +668,7 @@ export const SmartDocumentScanner: React.FC<SmartDocumentScannerProps> = ({
                       onClick={() => handleSmartTextParse(false)}
                       className="px-3.5 py-2 rounded-lg bg-forest hover:bg-leaf disabled:opacity-60 text-white text-xs font-semibold cursor-pointer"
                     >
-                      Extract Tracking &amp; NRC Fields
+                      {publicOnly ? 'Extract Project Code' : 'Extract Tracking & NRC Fields'}
                     </button>
                     <button
                       type="button"
@@ -696,31 +717,31 @@ export const SmartDocumentScanner: React.FC<SmartDocumentScannerProps> = ({
                         <strong className="font-mono text-ink">{scanResult.referenceIds.join(', ')}</strong>
                       </div>
                     )}
-                    {scanResult.nrc && (
+                    {!publicOnly && scanResult.nrc && (
                       <div>
                         <span className="text-[10px] text-mu block uppercase">NRC Number</span>
                         <strong className="font-mono text-ink">{scanResult.nrc}</strong>
                       </div>
                     )}
-                    {scanResult.fullName && (
+                    {!publicOnly && scanResult.fullName && (
                       <div>
                         <span className="text-[10px] text-mu block uppercase">Full Name</span>
                         <strong className="text-ink">{scanResult.fullName}</strong>
                       </div>
                     )}
-                    {scanResult.phone && (
+                    {!publicOnly && scanResult.phone && (
                       <div>
                         <span className="text-[10px] text-mu block uppercase">Phone</span>
                         <strong className="font-mono text-ink">{scanResult.phone}</strong>
                       </div>
                     )}
-                    {scanResult.email && (
+                    {!publicOnly && scanResult.email && (
                       <div>
                         <span className="text-[10px] text-mu block uppercase">Email</span>
                         <strong className="text-ink break-all">{scanResult.email}</strong>
                       </div>
                     )}
-                    {scanResult.tpin && (
+                    {!publicOnly && scanResult.tpin && (
                       <div>
                         <span className="text-[10px] text-mu block uppercase">ZRA TPIN</span>
                         <strong className="font-mono text-ink">{scanResult.tpin}</strong>

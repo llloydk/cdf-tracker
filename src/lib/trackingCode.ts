@@ -130,10 +130,31 @@ export function matchesRecordSearch(rawQuery: string, fields: RecordSearchFields
     }
   }
 
+  const isTokenBoundaryMatch = (haystack: string, needle: string): boolean => {
+    let idx = haystack.indexOf(needle);
+    while (idx !== -1) {
+      const before = idx === 0 ? '' : haystack[idx - 1];
+      if (idx === 0 || before === '-' || before === '_' || before === '/') {
+        return true;
+      }
+      idx = haystack.indexOf(needle, idx + 1);
+    }
+    return false;
+  };
+
   for (const candidate of idCandidates) {
     const candLower = candidate.toLowerCase();
-    if (candLower === qLower || candLower.includes(qLower)) return true;
-    if (qAlnum.length >= 3 && normalizeAlnum(candidate).includes(qAlnum)) return true;
+    if (candLower === qLower || isTokenBoundaryMatch(candLower, qLower)) return true;
+    if (qAlnum.length >= 3) {
+      const candAlnum = normalizeAlnum(candidate);
+      if (
+        candAlnum === qAlnum ||
+        candAlnum.startsWith(qAlnum) ||
+        candAlnum.startsWith(`trk${qAlnum}`)
+      ) {
+        return true;
+      }
+    }
   }
 
   // Handle searching `TRK-REQ-010-XXXX` even if the suffix hash was copied from another prefix or partial form:

@@ -250,15 +250,126 @@ function getNextGuidance(
   return 'Submission queued. Check back using your Tracking Code, Reference ID, or NRC.';
 }
 
+export interface SubmissionStores {
+  applications: Application[];
+  requests: ProjectRequest[];
+  reports: Report[];
+  tenderBids?: ContractorTenderApplication[];
+  projects?: Project[];
+}
+
+export interface TrackerAccessScope {
+  /** Signed-in admin or constituency officer can verify any record. */
+  isAdminOfficer: boolean;
+  /** Signed-in citizen email (exact case-insensitive match grants access to own records). */
+  viewerEmail?: string | null;
+  /** Record IDs saved locally on the device where the user submitted them. */
+  ownedRefIds?: ReadonlySet<string> | string[];
+}
+
+function toRefIdSet(ownedRefIds?: ReadonlySet<string> | string[]): Set<string> {
+  if (!ownedRefIds) return new Set();
+  if (Array.isArray(ownedRefIds)) {
+    return new Set(ownedRefIds.map((id) => (id || '').trim().toLowerCase()).filter(Boolean));
+  }
+  return new Set(Array.from(ownedRefIds).map((id) => id.trim().toLowerCase()));
+}
+
+/**
+ * Filters record stores according to who is scanning/searching:
+ * - Authorized admin officers can verify all records.
+ * - Public visitors & regular citizens can ALWAYS track open public CDF projects,
+ *   plus ONLY personal applications/requests/reports/tender bids that belong to them
+ *   (matching their signed-in email or saved on the device that submitted them).
+ */
+export function filterStoresForTrackerScope(
+  stores: SubmissionStores,
+  scope: TrackerAccessScope
+): SubmissionStores {
+  if (scope.isAdminOfficer) {
+    return stores;
+  }
+
+  const viewerEmail = (scope.viewerEmail || '').trim().toLowerCase();
+  const ownedIds = toRefIdSet(scope.ownedRefIds);
+
+  const ownsById = (id?: string) => Boolean(id && ownedIds.has(id.trim().toLowerCase()));
+  const ownsByEmail = (email?: string) =>
+    Boolean(viewerEmail && email && email.trim().toLowerCase() === viewerEmail);
+
+  return {
+    projects: stores.projects || [],
+    applications: (stores.applications || []).filter(
+      (app) => ownsById(app.id) || ownsByEmail(app.email)
+    ),
+    requests: (stores.requests || []).filter(
+      (req) => ownsById(req.id) || ownsByEmail(req.submitterEmail)
+    ),
+    reports: (stores.reports || []).filter(
+      (rep) => ownsById(rep.id) || ownsByEmail(rep.email)
+    ),
+    tenderBids: (stores.tenderBids || []).filter(
+      (bid) => ownsById(bid.id) || ownsByEmail(bid.email)
+    ),
+  };
+}
+
+const PRIVATE_REF_PREFIX_RE = /^(?:TRK-)?(?:REQ|RPT|APP|BID)-/i;
+const NRC_PATTERN_RE = /^\d{5,6}\s*[/\-\s]?\s*\d{2}\s*[/\-\s]?\s*\d$/;
+
+/**
+ * Detects when a non-admin visitor tries to look up a personal request, report,
+ * application, or bid that does not belong to them. Never returns any record data.
+ */
+export function isPrivateTrackingQueryBlocked(
+  rawQueryOrCandidates: string | Array<string | null | undefined>,
+  fullStores: SubmissionStores,
+  scopedStores: SubmissionStores,
+  scope: TrackerAccessScope
+): boolean {
+  if (scope.isAdminOfficer) return false;
+
+  const candidates = Array.isArray(rawQueryOrCandidates)
+    ? rawQueryOrCandidates
+    : [rawQueryOrCandidates];
+
+  const scopedKeys = new Set<string>();
+  for (const cand of candidates) {
+    const clean = (cand || '').trim();
+    if (clean.length < 3) continue;
+    for (const r of lookupCitizenSubmissions(clean, scopedStores, { hideProjectSourceRequestIds: true })) {
+      scopedKeys.add(`${r.kind}:${r.id}`);
+    }
+  }
+
+  // If the query legitimately matches an open public project (or the viewer's own submission),
+  // never flag it as blocked even if a hidden private request also links to that public project.
+  if (scopedKeys.size > 0) {
+    return false;
+  }
+
+  for (const cand of candidates) {
+    const clean = normalizeTrackingSearchQuery(cand || '');
+    if (clean.length < 3) continue;
+
+    // Check if the query actually hit a private record that was filtered out by scope
+    const fullHits = lookupCitizenSubmissions(clean, fullStores);
+    const hasBlockedPrivateHit = fullHits.some((hit) => hit.kind !== 'project');
+    if (hasBlockedPrivateHit) return true;
+
+    // Even if not present in current slice, flag obvious personal tracking prefixes / NRCs
+    if (PRIVATE_REF_PREFIX_RE.test(clean) || NRC_PATTERN_RE.test(clean)) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
 export function lookupCitizenSubmissions(
   rawQuery: string,
-  stores: {
-    applications: Application[];
-    requests: ProjectRequest[];
-    reports: Report[];
-    tenderBids?: ContractorTenderApplication[];
-    projects?: Project[];
-  }
+  stores: SubmissionStores,
+  options?: { hideProjectSourceRequestIds?: boolean }
 ): TrackedSubmissionResult[] {
   const normalizedQuery = normalizeTrackingSearchQuery(rawQuery);
   const q = normalizedQuery.trim().toLowerCase();
@@ -406,7 +517,7 @@ export function lookupCitizenSubmissions(
     const matches = matchesRecordSearch(normalizedQuery, {
       id: proj.id,
       trackingCode,
-      extraIds: [proj.sourceRequestId],
+      extraIds: options?.hideProjectSourceRequestIds ? [] : [proj.sourceRequestId],
       textFields: [proj.name, proj.contractor, proj.mp],
     });
 
@@ -445,13 +556,8 @@ export function lookupCitizenSubmissions(
 
 export function lookupCitizenSubmissionsMulti(
   candidateQueries: Array<string | null | undefined>,
-  stores: {
-    applications: Application[];
-    requests: ProjectRequest[];
-    reports: Report[];
-    tenderBids?: ContractorTenderApplication[];
-    projects?: Project[];
-  }
+  stores: SubmissionStores,
+  options?: { hideProjectSourceRequestIds?: boolean }
 ): { matchedQuery: string | null; results: TrackedSubmissionResult[] } {
   const combined: TrackedSubmissionResult[] = [];
   const seen = new Set<string>();
@@ -460,7 +566,7 @@ export function lookupCitizenSubmissionsMulti(
   for (const cand of candidateQueries) {
     const clean = (cand || '').trim();
     if (clean.length < 3) continue;
-    const found = lookupCitizenSubmissions(clean, stores);
+    const found = lookupCitizenSubmissions(clean, stores, options);
     if (found.length > 0 && !matchedQuery) {
       matchedQuery = normalizeTrackingSearchQuery(clean);
     }

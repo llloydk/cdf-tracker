@@ -2,10 +2,12 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   buildTrackingDeepLinkUrl,
+  filterStoresForTrackerScope,
   generateTrackingCode,
   getRecordTrackingCode,
   getSubmissionTimelineSteps,
   isDashboardRouteInUrl,
+  isPrivateTrackingQueryBlocked,
   lookupCitizenSubmissions,
   lookupCitizenSubmissionsMulti,
   maskContact,
@@ -213,6 +215,109 @@ describe('statusTracker', () => {
     assert.equal(steps[0].completed, true);
     assert.equal(steps[1].active, true);
     assert.equal(steps[2].completed, false);
+  });
+
+  it('blocks other people from tracking personal requests, reports, applications, or bids while keeping public projects open', () => {
+    const applications: Application[] = [
+      {
+        id: 'APP-001',
+        category: 'Bursary',
+        applicantName: 'Mwansa Chola',
+        nrc: '223344/10/1',
+        contact: '0977555111',
+        email: 'mwansa@example.com',
+        constituency: 'Matero',
+        amount: '12000',
+        purpose: 'Tuition fee support',
+        date: '2026-10-01',
+        status: 'Approved',
+      },
+    ];
+    const requests: ProjectRequest[] = [
+      {
+        id: 'REQ-010',
+        submitterName: 'Banda',
+        submitterContact: '0966111222',
+        submitterEmail: 'banda@example.com',
+        constituency: 'Kabwata',
+        sector: 'Water',
+        name: 'Kabwata Borehole',
+        cost: '150000',
+        beneficiaries: '500 residents',
+        desc: 'Clean water access',
+        date: '2026-10-05',
+        status: 'Under Review',
+        linkedProjectId: 'P001',
+      },
+    ];
+    const reports: Report[] = [
+      {
+        id: 'RPT-003',
+        constituency: 'Chawama',
+        type: 'Stalled Funded Work',
+        proj: 'Chawama Road',
+        amount: 'K500,000',
+        contact: '0955000999',
+        email: 'tip@example.com',
+        desc: 'No site progress',
+        date: '2026-10-09',
+        status: 'Escalated to ACC',
+        acc: true,
+      },
+    ];
+    const projects: Project[] = [
+      {
+        id: 'P001',
+        sourceRequestId: 'REQ-010',
+        name: 'Kabwata Clinic Maternity Wing',
+        constituency: 'Kabwata',
+        province: 'Lusaka',
+        sector: 'Health',
+        budget: 450000,
+        spent: 225000,
+        pct: 50,
+        status: 'ongoing',
+        mp: 'Hon. Andrew Tayengwa',
+      },
+    ];
+    const fullStores = { applications, requests, reports, projects };
+
+    // Anonymous public scanner visitor (no email, no saved device refs)
+    const publicScope = { isAdminOfficer: false, viewerEmail: null, ownedRefIds: [] };
+    const publicStores = filterStoresForTrackerScope(fullStores, publicScope);
+
+    // Public project IS openly trackable
+    const openProj = lookupCitizenSubmissions('P001', publicStores, { hideProjectSourceRequestIds: true });
+    assert.equal(openProj.length, 1);
+    assert.equal(openProj[0].kind, 'project');
+    assert.equal(isPrivateTrackingQueryBlocked('P001', fullStores, publicStores, publicScope), false);
+
+    // Another person's request, report, application, NRC, and email are strictly BLOCKED
+    for (const q of ['REQ-010', 'TRK-REQ-010-A5WP', 'RPT-003', 'APP-001', '223344/10/1', 'tip@example.com']) {
+      const hits = lookupCitizenSubmissions(q, publicStores, { hideProjectSourceRequestIds: true });
+      assert.equal(hits.length, 0, `Public scanner must NOT return "${q}"`);
+      assert.equal(
+        isPrivateTrackingQueryBlocked(q, fullStores, publicStores, publicScope),
+        true,
+        `Public scanner must flag "${q}" as privacy-blocked`
+      );
+    }
+
+    // Signed-in citizen sees their own APP-001 + public P001, NOT Banda's REQ-010 or anonymous RPT-003
+    const citizenScope = { isAdminOfficer: false, viewerEmail: 'mwansa@example.com', ownedRefIds: [] };
+    const citizenStores = filterStoresForTrackerScope(fullStores, citizenScope);
+    assert.equal(lookupCitizenSubmissions('APP-001', citizenStores, { hideProjectSourceRequestIds: true }).length, 1);
+    assert.equal(lookupCitizenSubmissions('P001', citizenStores, { hideProjectSourceRequestIds: true }).length, 1);
+    assert.equal(lookupCitizenSubmissions('REQ-010', citizenStores, { hideProjectSourceRequestIds: true }).length, 0);
+    assert.equal(lookupCitizenSubmissions('RPT-003', citizenStores, { hideProjectSourceRequestIds: true }).length, 0);
+
+    // Admin officer retains full verification access
+    const adminScope = { isAdminOfficer: true };
+    const adminStores = filterStoresForTrackerScope(fullStores, adminScope);
+    assert.equal(lookupCitizenSubmissions('REQ-010', adminStores).length, 2);
+    assert.equal(lookupCitizenSubmissions('RPT-003', adminStores).length, 1);
+    assert.equal(lookupCitizenSubmissions('APP-001', adminStores).length, 1);
+    assert.equal(isPrivateTrackingQueryBlocked('RPT-003', fullStores, adminStores, adminScope), false);
   });
 });
 

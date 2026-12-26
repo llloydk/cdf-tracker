@@ -10076,7 +10076,7 @@ export default function App() {
                     Live System Application &amp; Project Status
                   </h2>
                   <p className="text-xs text-slate-300">
-                    Sign in as a citizen to unlock your private My Dashboard tab with all your applications and watchlisted projects synced in real time.
+                    Open QR scanning lets anyone verify public CDF projects and open registry records. Other people&apos;s personal requests, reports, applications, and bids are private — sign in to view your own submissions.
                   </p>
                 </div>
                 <div className="flex flex-wrap items-center gap-2 shrink-0">
@@ -10106,6 +10106,12 @@ export default function App() {
                   projects={mergedAllProjects}
                   recentRefs={recentSubmissionRefs}
                   externalTrackRef={externalTrackRef}
+                  accessScope={{
+                    isAdminOfficer: false,
+                    viewerEmail: null,
+                    ownedRefIds: recentSubmissionRefs.map((r) => r.id),
+                  }}
+                  onRequireSignIn={() => setShowCitizenLoginModal(true)}
                   onOpenLiveDashboard={openLiveStatusDashboard}
                   onInspectProject={(proj) => setSelectedProject(proj)}
                 />

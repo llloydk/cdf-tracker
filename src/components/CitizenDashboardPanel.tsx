@@ -330,10 +330,23 @@ export const CitizenDashboardPanel: React.FC<CitizenDashboardPanelProps> = ({
           projects={projects}
           recentRefs={recentRefs}
           externalTrackRef={externalTrackRef}
+          accessScope={{
+            isAdminOfficer: Boolean(currentUser && !citizenAccount),
+            viewerEmail: citizenAccount?.email || null,
+            ownedRefIds: recentRefs.map((r) => r.id),
+          }}
           onOpenLiveDashboard={onOpenLiveDashboard}
           onInspectProject={onInspectProject}
-          title="Instant Application & Tracking Code Lookup"
-          subtitle="Verify any record in the Zambia CDF system by unique Tracking Code (TRK-...), Reference ID, NRC/TPIN, or Email and view its direct QR verification pass."
+          title={
+            currentUser && !citizenAccount
+              ? 'Instant Application & Tracking Code Lookup'
+              : 'Track Open Projects & Your Own Submissions'
+          }
+          subtitle={
+            currentUser && !citizenAccount
+              ? 'Verify any record in the Zambia CDF system by unique Tracking Code (TRK-...), Reference ID, NRC/TPIN, or Email and view its direct QR verification pass.'
+              : 'Look up any public CDF project or check the live status of your own submitted applications, requests, bids, and reports.'
+          }
         />
       </div>
 
